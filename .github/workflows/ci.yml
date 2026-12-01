@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Race tests and vet
+        run: make test-race vet
+      - name: Build Manager and Tool Worker
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build ./cmd/pandbox
+          go build ./cmd/pandbox-tool-worker
+      - name: GELF transport race tests
+        run: go -C gelftransport test -race ./...
+
+  web:
+    name: Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install web dependencies and patched xterm
+        run: make web-install
+      - name: Vitest
+        run: npm --prefix web test
+      - name: Build production web assets
+        run: npm --prefix web run build
+      - name: Lint the OpenAPI schema
+        run: web/node_modules/.bin/redocly lint api/openapi.yaml
+
+  runtime:
+    name: Runtime agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Test the runtime agent
+        # The supervisor creates cgroups and drops to the fixture payload UID.
+        shell: bash
+        run: |
+          source_dir=$(mktemp -d /tmp/pandbox-ci.XXXXXX)
+          trap 'sudo --non-interactive rm -r -- "$source_dir"' EXIT
+          # Payload UID 1000 must be able to traverse the source path.
+          chmod 0755 "$source_dir"
+          git archive HEAD | tar -x -C "$source_dir"
+          log="$RUNNER_TEMP/runtime-agent.tap"
+          sudo --non-interactive env "PATH=$PATH" make -C "$source_dir" agent-test | tee "$log"
+          if grep -Fq '# SKIP writable private cgroup v2 hierarchy required' "$log"; then
+            echo 'Runtime agent cgroup tests must run on the hosted VM.' >&2
+            exit 1
+          fi
+
+  images:
+    name: Images (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build native images with the stock Docker Engine
+        env:
+          BUILDX_BUILDER: default
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          builder=$(docker buildx inspect "$BUILDX_BUILDER")
+          printf '%s\n' "$builder"
+          grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          df -Pk "$RUNNER_TEMP" "$docker_root"
+          trap 'df -Pk "$RUNNER_TEMP" "$docker_root"' EXIT
+          time make docker-images
