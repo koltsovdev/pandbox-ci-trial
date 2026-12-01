@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict
+from http.client import HTTPException
 import os
 from pathlib import Path
 import subprocess
@@ -16,7 +17,9 @@ from release_crypto import SIGNING_SECRET, take_signing_key
 from release_draft import IncompleteDraft, acceptance, draft_release, publish_release, read_proof
 from release_inputs import approved_inputs, verify_sources
 from release_payload import PAYLOAD_PARSE_ERRORS, sha256
-from release_receipts import admit_native, artifact_name, job_output, job_summary, native_downloads, pin_native, verify_run
+from release_receipts import (
+    ArtifactMetadataError, admit_native, artifact_name, job_output, job_summary, native_downloads, pin_native, verify_run,
+)
 from release_registry import PackageWriteRefused, promote_release, verify_promoted
 from release_tag import read_tag
 
@@ -111,6 +114,7 @@ def main():
     parser.add_argument("--platform", choices=PLATFORMS)
     args = parser.parse_args()
     repo = Path.cwd()
+    pin_stage = "tag_verification_failed"
     try:
         signing_key = take_signing_key(os.environ) if args.step == "sign" else None
         if SIGNING_SECRET in os.environ:
@@ -119,12 +123,18 @@ def main():
         token = os.environ.get("GITHUB_TOKEN", "")
         tag = read_tag(repo, os.environ)
         tag.verify_live(repo)
+        pin_stage = "run_verification_failed"
         verify_run(tag)
+        pin_stage = "native_pin_failed"
         perform(repo, tag, args, signing_key, token)
         print(f"Release step passed: {args.step}.")
     except (IncompleteDraft, PackageWriteRefused) as error:
         sys.exit(str(error))
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, *PAYLOAD_PARSE_ERRORS):
+    except ArtifactMetadataError as error:
+        sys.exit(f"Release step failed: {args.step} ({error.code}).")
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, subprocess.SubprocessError, *PAYLOAD_PARSE_ERRORS):
+        if args.step == "pin-native":
+            sys.exit(f"Release step failed: pin-native ({pin_stage}).")
         sys.exit(f"Release step failed: {args.step}.")
 
 
