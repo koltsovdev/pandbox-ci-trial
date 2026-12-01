@@ -11,12 +11,12 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def github_json(path, token):
+def github_json(path, token, *, timeout=30):
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     url = "https://api.github.com" + path
-    with build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=30) as response:
+    with build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=timeout) as response:
         data = response.read(4 * 1024 * 1024 + 1)
     if len(data) > 4 * 1024 * 1024:
         raise ValueError("GitHub response exceeded its release proof budget")

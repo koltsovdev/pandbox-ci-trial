@@ -3,11 +3,13 @@
 from contextlib import ExitStack
 from dataclasses import asdict
 from hashlib import file_digest
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import time
 from urllib.parse import urlencode
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 
@@ -23,6 +25,14 @@ import public_release
 
 MAX_NATIVE_ZIP_BYTES = 3 * 1024 * 1024 * 1024
 MAX_NATIVE_ZIP_ENTRIES = 1024
+ARTIFACT_VISIBILITY_SECONDS = 45
+ARTIFACT_POLL_SECONDS = 2
+
+
+class ArtifactMetadataError(ValueError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
 
 
 def artifact_name(kind, tag, platform=None):
@@ -44,24 +54,65 @@ def verify_run(tag):
         raise ValueError("release run differs from the protected tag attempt")
 
 
-def admit_artifact(tag, kind, platform=None):
+def admit_artifact(tag, kind, platform=None, *, timeout=30, expected_id=None):
     name = artifact_name(kind, tag, platform)
     query = urlencode({"name": name, "per_page": 10})
-    result = github_json(f"{run_path(tag)}/artifacts?{query}", os.environ.get("GITHUB_TOKEN"))
-    artifacts = result.get("artifacts", [])
-    if len(artifacts) != 1:
-        raise ValueError("release artifact is missing or ambiguous")
+    try:
+        result = github_json(f"{run_path(tag)}/artifacts?{query}", os.environ.get("GITHUB_TOKEN"), timeout=timeout)
+    except (OSError, HTTPException):
+        raise ArtifactMetadataError("artifact_lookup_failed", "release artifact metadata lookup failed") from None
+    except ValueError:
+        raise ArtifactMetadataError("artifact_metadata_invalid", "release artifact metadata is invalid") from None
+    artifacts = result.get("artifacts") if isinstance(result, dict) else None
+    if not isinstance(artifacts, list):
+        raise ArtifactMetadataError("artifact_metadata_invalid", "release artifact metadata is invalid")
+    count = result.get("total_count", len(artifacts))
+    if type(count) is not int or count < len(artifacts):
+        raise ArtifactMetadataError("artifact_metadata_invalid", "release artifact count is invalid")
+    if count > 1:
+        raise ArtifactMetadataError("artifact_ambiguous", "release artifact is ambiguous")
+    if not artifacts:
+        raise ArtifactMetadataError("artifact_not_listed", "release artifact is not listed")
     artifact = artifacts[0]
-    run = artifact.get("workflow_run") or {}
-    digest = artifact.get("digest") or ""
+    if not isinstance(artifact, dict):
+        raise ArtifactMetadataError("artifact_metadata_invalid", "release artifact metadata is invalid")
+    run = artifact.get("workflow_run")
     if (artifact.get("name") != name or artifact.get("expired") is not False
             or type(artifact.get("id")) is not int or artifact["id"] <= 0
-            or not digest.startswith("sha256:") or not SHA256.fullmatch(digest[7:])
-            or run.get("id") != tag.run_id or run.get("repository_id") != tag.repository_id
+            or not isinstance(run, dict) or run.get("id") != tag.run_id or run.get("repository_id") != tag.repository_id
             or run.get("head_repository_id") != tag.repository_id
             or run.get("head_sha") not in (tag.source, tag.tag_object)):
-        raise ValueError("release artifact does not belong to this repository and attempt")
+        raise ArtifactMetadataError("artifact_identity_mismatch", "release artifact does not bind this repository and attempt")
+    if expected_id is not None and str(artifact["id"]) != expected_id:
+        raise ArtifactMetadataError("artifact_id_mismatch", "native artifact metadata differs from the upload ID")
+    digest = artifact.get("digest")
+    if digest is None or digest == "":
+        raise ArtifactMetadataError("artifact_digest_not_listed", "release artifact digest is not listed")
+    if not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.fullmatch(digest[7:]):
+        raise ArtifactMetadataError("artifact_metadata_invalid", "release artifact digest is invalid")
     return {"id": artifact["id"], "digest": digest, "name": name}
+
+
+def uploaded_artifact(tag, platform, uploaded_id, uploaded_digest):
+    deadline = time.monotonic() + ARTIFACT_VISIBILITY_SECONDS
+    remaining = ARTIFACT_VISIBILITY_SECONDS
+    while True:
+        try:
+            artifact = admit_artifact(tag, "native", platform, timeout=min(5, remaining), expected_id=uploaded_id)
+        except ArtifactMetadataError as error:
+            if error.code not in ("artifact_not_listed", "artifact_digest_not_listed"):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(ARTIFACT_POLL_SECONDS, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            continue
+        if artifact["digest"] != "sha256:" + uploaded_digest:
+            raise ArtifactMetadataError("digest_mismatch", "native artifact metadata differs from the upload digest")
+        return artifact
 
 
 def job_output(name, value):
@@ -77,9 +128,11 @@ def job_summary(title, fields):
 
 
 def pin_native(tag, platform, root, uploaded_id, uploaded_digest):
-    artifact = admit_artifact(tag, "native", platform)
-    if str(artifact["id"]) != uploaded_id or artifact["digest"] != "sha256:" + uploaded_digest:
-        raise ValueError("native artifact metadata differs from the upload")
+    if (not uploaded_id.isascii() or not uploaded_id.isdecimal() or not 0 < len(uploaded_id) <= 16
+            or str(int(uploaded_id)) != uploaded_id or not 0 < int(uploaded_id) < 2**53
+            or not SHA256.fullmatch(uploaded_digest)):
+        raise ArtifactMetadataError("upload_pin_invalid", "native upload did not provide a valid ID and digest")
+    artifact = uploaded_artifact(tag, platform, uploaded_id, uploaded_digest)
     raw = bounded_file(root / "native-receipt.json", MAX_JSON_BYTES)
     receipt = document(raw)
     if receipt.get("release") != asdict(tag) or receipt.get("platform") != platform:
