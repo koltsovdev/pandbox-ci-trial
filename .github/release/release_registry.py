@@ -1,0 +1,225 @@
+"""Promote and verify native OCI manifests without digest conversion."""
+
+from base64 import b64encode
+import json
+import re
+import shutil
+import subprocess
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+
+from release_ci import NoRedirect
+from release_build import PLATFORMS, REPOSITORIES, ROLES, json_bytes, write_new
+from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, copy_verified, read_image
+from release_receipts import read_native
+from release_inputs import approved_inputs, verify_sources
+import public_release as release
+
+
+REGISTRY = 'https://ghcr.io'
+INDEX = "application/vnd.oci.image.index.v1+json"
+
+
+class PackageWriteRefused(ValueError):
+    def __init__(self, repository):
+        super().__init__(f"GHCR refused Actions writes to {repository}. Check Manage Actions access for this repository.")
+
+
+class Registry:
+    def __init__(self, token, scratch, lock_fd=None):
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+        self.credential = b64encode(('koltsovdev:' + token).encode('ascii')).decode('ascii')
+        self.authfile = scratch / 'ghcr-auth.json'
+        self.scratch = scratch
+        self.lock_fd = lock_fd
+        self.skopeo = shutil.which('skopeo')
+
+    def access_token(self, namespace, *, anonymous=False):
+        scope = f'repository:{namespace}:' + ('pull' if anonymous else 'pull,push')
+        query = urlencode({'service': 'ghcr.io', 'scope': scope})
+        credentials = {} if anonymous else {'Authorization': 'Basic ' + self.credential}
+        with self.opener.open(Request(REGISTRY + '/token?' + query, headers=credentials), timeout=30) as response:
+            body = response.read(64 * 1024 + 1)
+        if len(body) > 64 * 1024:
+            raise ValueError('GHCR token response exceeds its limit')
+        return release.decode_json(body, 'GHCR token')['token']
+
+    def exact_manifest(self, reference, expected, *, anonymous=False, alias=None):
+        namespace, digest = reference.removeprefix('ghcr.io/').split('@')
+        token = self.access_token(namespace, anonymous=anonymous)
+        url = f'{REGISTRY}/v2/{namespace}/manifests/{alias or digest}'
+        request = Request(url, headers={'Authorization': 'Bearer ' + token, 'Accept': expected['mediaType']})
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                data = response.read(expected['size'] + 1)
+                media_type = response.headers.get_content_type()
+        except HTTPError as exc:
+            if exc.code == 404:
+                return False
+            raise
+        if (len(data) != expected['size'] or 'sha256:' + release.sha256(data) != digest
+                or media_type != expected['mediaType']):
+            raise ValueError('GHCR leaf manifest read-back differs from the verified bytes')
+        return True
+
+    def require_write(self, repository, check_before_write):
+        # Start and cancel an empty upload. A registry token or manifest GET
+        # can succeed with pull-only package access.
+        namespace = repository.removeprefix("ghcr.io/")
+        prefix = f"/v2/{namespace}/blobs/uploads/"
+        url = REGISTRY + prefix
+        try:
+            headers = {"Authorization": "Bearer " + self.access_token(namespace)}
+            check_before_write()
+            with self.opener.open(Request(url, data=b"", headers=headers, method="POST"), timeout=30) as reply:
+                location = urljoin(url, reply.headers.get("Location", ""))
+                target = urlsplit(location)
+                upload = target.path.removeprefix(prefix)
+                if (reply.status != 202 or target.scheme != "https" or target.netloc != "ghcr.io"
+                        or not target.path.startswith(prefix) or target.fragment
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", upload)):
+                    raise ValueError("GHCR did not confirm the empty package access probe")
+            check_before_write()
+            with self.opener.open(Request(location, headers=headers, method="DELETE"), timeout=30) as reply:
+                if reply.status != 204:
+                    raise ValueError("GHCR did not confirm cancellation of the empty upload")
+        except HTTPError as error:
+            if error.code in (401, 403, 404):
+                raise PackageWriteRefused(repository) from None
+            raise
+
+    def ensure_index(self, repository, version, manifests, check_before_write):
+        data = json_bytes({
+            "schemaVersion": 2, "mediaType": INDEX,
+            "manifests": [
+                manifests[platform] | {"platform": {"os": "linux", "architecture": platform.split("/")[1]}}
+                for platform in PLATFORMS
+            ],
+        })
+        expected = {"digest": "sha256:" + release.sha256(data), "size": len(data), "mediaType": INDEX}
+        reference = repository + "@" + expected["digest"]
+        if not self.exact_manifest(reference, expected, alias=version):
+            namespace = repository.removeprefix("ghcr.io/")
+            token = self.access_token(namespace)
+            check_before_write()
+            request = Request(f"{REGISTRY}/v2/{namespace}/manifests/{version}", data=data, method="PUT", headers={
+                "Authorization": "Bearer " + token, "Content-Type": INDEX,
+            })
+            with self.opener.open(request, timeout=60) as response:
+                if response.status != 201 or response.headers.get("Docker-Content-Digest") != expected["digest"]:
+                    raise ValueError("GHCR index publication did not match the approved bytes")
+        if not self.exact_manifest(reference, expected, anonymous=True, alias=version):
+            raise ValueError("the release index is not anonymously available")
+        return expected
+
+    def copy(self, layout, selector, reference):
+        if not self.skopeo:
+            raise ValueError('OCI promotion requires skopeo')
+        if not self.authfile.exists():
+            self.authfile.touch(mode=0o600, exist_ok=False)
+            self.authfile.write_text(json.dumps({'auths': {'ghcr.io': {'auth': self.credential}}}))
+            (self.scratch / 'registries.conf').write_text('')
+            (self.scratch / 'registries.d').mkdir(mode=0o700)
+            (self.scratch / 'policy.json').write_text(json.dumps({
+                'default': [{'type': 'reject'}],
+                'transports': {'oci': {'': [{'type': 'insecureAcceptAnything'}]}},
+            }))
+        result = subprocess.run(
+            [self.skopeo, '--registries-conf', str(self.scratch / 'registries.conf'),
+             '--registries.d', str(self.scratch / 'registries.d'), '--policy', str(self.scratch / 'policy.json'),
+             'copy', '--preserve-digests', '--dest-authfile', str(self.authfile),
+             '--dest-tls-verify=true', f'oci:{layout}:{selector}', 'docker://' + reference],
+            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'XDG_CONFIG_HOME': str(self.scratch)},
+            pass_fds=() if self.lock_fd is None else (self.lock_fd,),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=900,
+        )
+        if result.returncode:
+            raise ValueError('digest-preserving GHCR promotion did not complete')
+
+
+def assemble_oci(native_root, tag, signed, target, artifacts):
+    target.mkdir(mode=0o700)
+    (target / "blobs/sha256").mkdir(parents=True)
+    manifests, objects, entries = {}, set(), []
+    for platform in PLATFORMS:
+        directory, native, metadata = read_native(native_root, tag, platform, artifacts[platform])
+        if metadata != signed.receipt["native"][platform] or native["inputs_sha256"] != signed.receipt["inputs_sha256"]:
+            raise ValueError("native staged bytes differ from the signed release admission")
+        store = Layout(directory / "staging")
+        manifests[platform] = {}
+        for role in ROLES:
+            leaf = Descriptor.parse(native["oci"][role]["manifest"], IMAGE_TYPES, MAX_JSON_BYTES)
+            image = read_image(store, leaf, platform)
+            for item in (image.manifest, image.config, *image.layers):
+                if item not in objects:
+                    with (target / item.object_key).open("xb") as output:
+                        copy_verified(store, item, output, manifest=item == leaf)
+                    objects.add(item)
+            selector = platform.replace("/", "-") + "-" + role
+            manifests[platform][role] = selector, leaf.json()
+            entries.append(leaf.json() | {"annotations": {"org.opencontainers.image.ref.name": selector}})
+    write_new(target / "oci-layout", b'{"imageLayoutVersion":"1.0.0"}\n')
+    write_new(target / "index.json", json_bytes({"schemaVersion": 2, "manifests": entries}))
+    return manifests
+
+
+def promote_release(repo, tag, signed, native_root, scratch, token, artifacts):
+    inputs, input_digest = approved_inputs(repo, tag)
+    if input_digest != signed.receipt["inputs_sha256"]:
+        raise ValueError("release input approval changed before promotion")
+    verify_sources(tag, inputs)
+    scratch.mkdir(mode=0o700)
+    registry = Registry(token, scratch)
+
+    def live():
+        tag.verify_live(repo)
+
+    for repository in REPOSITORIES.values():
+        registry.require_write(repository, live)
+    layout = scratch / "layout"
+    manifests = assemble_oci(native_root, tag, signed, layout, artifacts)
+    for platform in PLATFORMS:
+        for role, (selector, leaf) in manifests[platform].items():
+            reference = REPOSITORIES[role] + "@" + leaf["digest"]
+            if not registry.exact_manifest(reference, leaf):
+                live()
+                registry.copy(layout, selector, reference)
+            if not registry.exact_manifest(reference, leaf, anonymous=True):
+                raise ValueError("an exact native release leaf is not anonymously available")
+    indexes = {
+        role: registry.ensure_index(repository, tag.version, {
+            platform: manifests[platform][role][1] for platform in PLATFORMS
+        }, live)
+        for role, repository in REPOSITORIES.items()
+    }
+    return {"manifests": {
+        platform: {role: data[1] for role, data in selected.items()}
+        for platform, selected in manifests.items()
+    }, "indexes": indexes}
+
+
+def verify_promoted(tag, signed, proof):
+    if proof.get("anonymous_ghcr") is not True or set(proof.get("manifests", {})) != set(PLATFORMS):
+        raise ValueError("release promotion has no anonymous readback proof")
+    manifests, indexes = proof["manifests"], proof["indexes"]
+    if set(indexes) != set(ROLES):
+        raise ValueError("release promotion did not cover the expected indexes")
+    registry = Registry("", signed.root)
+    manifest, signatures = signed.read(release.MANIFEST_NAME), signed.read(release.SIGNATURES_NAME)
+    from release_crypto import approved_anchor
+    for platform in PLATFORMS:
+        selected = release.verify_manifest(manifest, signatures, [approved_anchor()], tag.version, platform)
+        if set(manifests[platform]) != set(selected.images):
+            raise ValueError("release promotion omitted a signed image")
+        for role, reference in selected.images.items():
+            leaf = manifests[platform][role]
+            leaf_descriptor = Descriptor.parse(leaf, IMAGE_TYPES, MAX_JSON_BYTES)
+            if reference != REPOSITORIES[role] + "@" + leaf_descriptor.digest or not registry.exact_manifest(
+                reference, leaf, anonymous=True,
+            ):
+                raise ValueError("promoted release no longer matches the signed images")
+    for role, repository in REPOSITORIES.items():
+        index = Descriptor.parse(indexes[role], {INDEX}, MAX_JSON_BYTES)
+        if not registry.exact_manifest(repository + "@" + index.digest, index.json(), anonymous=True, alias=tag.version):
+            raise ValueError("promoted release index is no longer available")

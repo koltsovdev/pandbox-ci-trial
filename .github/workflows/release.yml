@@ -1,0 +1,333 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: public-release-${{ github.repository_id }}
+  cancel-in-progress: false
+
+env:
+  ACCEPTANCE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_EVENT_PATH,GITHUB_REF,GITHUB_REF_TYPE,GITHUB_REF_PROTECTED,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_TOKEN,GITHUB_WORKFLOW_REF,GITHUB_WORKFLOW_SHA,RUNNER_ENVIRONMENT,PANDBOX_SIGNED_RECEIPT
+
+jobs:
+  native:
+    name: Native build and audit (${{ matrix.platform }})
+    if: github.repository_id == '1478543302' || github.repository_id == '1479775932'
+    environment: release-audit
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      amd64: ${{ steps.approval.outputs.amd64 }}
+      arm64: ${{ steps.approval.outputs.arm64 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            artifact: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            artifact: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify protected tag and exact main CI
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release/release_workflow.py guard
+      - id: buildkit
+        run: printf 'image=%s\n' "$(python3 -B deploy/release.py buildkit-image)" >> "$GITHUB_OUTPUT"
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+          driver-opts: image=${{ steps.buildkit.outputs.image }}
+      - name: Build locally on the native VM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          BUILDER: ${{ steps.builder.outputs.name }}
+        run: |
+          python3 -B .github/release/release_native.py build --platform "$PLATFORM" \
+            --builder "$BUILDER" --work "$RUNNER_TEMP/native"
+      - name: Audit the closure before exposing any build bytes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 -B .github/release/release_native.py audit --platform "$PLATFORM" \
+            --work "$RUNNER_TEMP/native" --output "$RUNNER_TEMP/audited"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-native-${{ matrix.artifact }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/audited
+          compression-level: 0
+          if-no-files-found: error
+      - name: Record the native artifact and audit receipt for signing approval
+        id: approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          UPLOADED_ID: ${{ steps.upload.outputs.artifact-id }}
+          UPLOADED_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          python3 -B .github/release/release_workflow.py pin-native --platform "$PLATFORM" \
+            --input "$RUNNER_TEMP/audited"
+
+  sign:
+    name: Sign the verified release
+    needs: native
+    environment: release-signing
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      receipt_sha256: ${{ steps.signed.outputs.receipt_sha256 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use the recorded native approval pins
+        id: native
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_NATIVE_AMD64: ${{ needs.native.outputs.amd64 }}
+          PANDBOX_NATIVE_ARM64: ${{ needs.native.outputs.arm64 }}
+        run: python3 -B .github/release/release_workflow.py admit-native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.native.outputs.ids }}
+          path: ${{ runner.temp }}/receipts/downloads
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Admit both native artifacts and sign with the existing anchor
+        id: signed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_RELEASE_SIGNING_KEY: ${{ secrets.PANDBOX_RELEASE_SIGNING_KEY }}
+          PANDBOX_NATIVE_ADMISSION: ${{ steps.native.outputs.artifacts }}
+        run: |
+          python3 -B .github/release/release_workflow.py sign \
+            --input "$RUNNER_TEMP/receipts" --output "$RUNNER_TEMP/signed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-signed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed
+          compression-level: 0
+          if-no-files-found: error
+
+  promote:
+    name: Promote exact OCI manifests
+    needs: [native, sign]
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use the recorded native approval pins
+        id: native
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_NATIVE_AMD64: ${{ needs.native.outputs.amd64 }}
+          PANDBOX_NATIVE_ARM64: ${{ needs.native.outputs.arm64 }}
+        run: python3 -B .github/release/release_workflow.py admit-native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.native.outputs.ids }}
+          path: ${{ runner.temp }}/receipts/downloads
+          skip-decompress: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-signed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/release-signed-${{ github.run_attempt }}
+          digest-mismatch: error
+      - name: Prepare the digest-preserving OCI client
+        run: |
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+      - name: Verify, promote and read back the staged manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_NATIVE_ADMISSION: ${{ steps.native.outputs.artifacts }}
+          PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+        run: |
+          python3 -B .github/release/release_workflow.py promote --input "$RUNNER_TEMP/receipts" \
+            --work "$RUNNER_TEMP/oci" --output "$RUNNER_TEMP/proof"
+      - if: github.repository_id == '1478543302'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-promoted-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+
+  smoke:
+    name: Clean install (${{ matrix.platform }})
+    if: github.repository_id == '1478543302'
+    needs: [sign, promote]
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            artifact: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            artifact: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-{signed,promoted}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts
+          digest-mismatch: error
+      - name: Install exact signed bytes over loopback and pull anonymously
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+        run: |
+          sudo --non-interactive --preserve-env="$ACCEPTANCE_ENV" \
+            python3 -B .github/release/release_workflow.py smoke --platform "$PLATFORM" \
+            --input "$RUNNER_TEMP/receipts" --output "$RUNNER_TEMP/proof"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/proof"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-smoke-${{ matrix.artifact }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+
+  restore:
+    name: ARM64 update and restore
+    if: github.repository_id == '1478543302'
+    needs: [sign, smoke]
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-{signed,promoted}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts
+          digest-mismatch: error
+      - name: Update the archived v0.1.0 installation and restore its cutoff data
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+        run: |
+          sudo --non-interactive --preserve-env="$ACCEPTANCE_ENV" \
+            python3 -B .github/release/release_workflow.py restore \
+            --input "$RUNNER_TEMP/receipts" --output "$RUNNER_TEMP/proof"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/proof"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-restore-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+
+  draft:
+    name: Create and verify the authenticated draft
+    if: github.repository_id == '1478543302'
+    needs: [sign, restore]
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      proof_sha256: ${{ steps.proof.outputs.proof_sha256 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-{signed,promoted,smoke-*,restore}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts
+          digest-mismatch: error
+      - name: Verify acceptance and create the exact draft
+        id: proof
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+        run: |
+          python3 -B .github/release/release_workflow.py draft \
+            --input "$RUNNER_TEMP/receipts" --output "$RUNNER_TEMP/proof"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-draft-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+
+  publish:
+    name: Publish the verified draft
+    if: github.repository_id == '1478543302'
+    needs: [sign, draft]
+    environment: release-publish
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-{signed,promoted,smoke-*,restore,draft}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts
+          digest-mismatch: error
+      - name: Recheck accepted assets and publish with anonymous readback
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_DRAFT_PROOF: ${{ needs.draft.outputs.proof_sha256 }}
+        run: python3 -B .github/release/release_workflow.py publish --input "$RUNNER_TEMP/receipts"
