@@ -1,6 +1,8 @@
 """Promote and verify native OCI manifests without digest conversion."""
 
 from base64 import b64encode
+from contextlib import contextmanager
+from http.client import HTTPException
 import json
 import re
 import shutil
@@ -14,16 +16,49 @@ from release_build import PLATFORMS, REPOSITORIES, ROLES, json_bytes, write_new
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, copy_verified, read_image
 from release_receipts import read_native
 from release_inputs import approved_inputs, verify_sources
+from release_payload import PAYLOAD_PARSE_ERRORS
 import public_release as release
 
 
 REGISTRY = 'https://ghcr.io'
 INDEX = "application/vnd.oci.image.index.v1+json"
+UPLOAD_PATH = re.compile(r"(?:uploads/[A-Za-z0-9_-]{1,128}|upload/[0-9]{1,16}\.[A-Za-z0-9_-]{1,111})")
 
 
 class PackageWriteRefused(ValueError):
     def __init__(self, repository):
         super().__init__(f"GHCR refused Actions writes to {repository}. Check Manage Actions access for this repository.")
+
+
+class PromotionError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@contextmanager
+def promotion_phase(code, *, repository=None):
+    try:
+        yield
+    except HTTPError as error:
+        with error:
+            if repository is not None and error.code in (401, 403, 404):
+                raise PackageWriteRefused(repository) from None
+            raise PromotionError(code) from None
+    except (PackageWriteRefused, PromotionError):
+        raise
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, subprocess.SubprocessError, *PAYLOAD_PARSE_ERRORS):
+        raise PromotionError(code) from None
+
+
+def cancel_unsupported(error):
+    body = error.read(4097)
+    if len(body) > 4096:
+        return False
+    value = release.decode_json(body, "GHCR cancellation")
+    errors = value.get("errors") if isinstance(value, dict) else None
+    return (isinstance(errors, list) and len(errors) == 1
+            and isinstance(errors[0], dict) and errors[0].get("code") == "UNSUPPORTED")
 
 
 class Registry:
@@ -64,30 +99,43 @@ class Registry:
         return True
 
     def require_write(self, repository, check_before_write):
-        # Start and cancel an empty upload. A registry token or manifest GET
-        # can succeed with pull-only package access.
+        # Starting an empty upload proves more than a token or manifest GET.
         namespace = repository.removeprefix("ghcr.io/")
-        prefix = f"/v2/{namespace}/blobs/uploads/"
-        url = REGISTRY + prefix
-        try:
+        path = f"/v2/{namespace}/blobs/"
+        url = REGISTRY + path + "uploads/"
+        with promotion_phase("probe_token", repository=repository):
             headers = {"Authorization": "Bearer " + self.access_token(namespace)}
+        with promotion_phase("live_tag"):
             check_before_write()
+        with promotion_phase("probe_post", repository=repository):
             with self.opener.open(Request(url, data=b"", headers=headers, method="POST"), timeout=30) as reply:
-                location = urljoin(url, reply.headers.get("Location", ""))
-                target = urlsplit(location)
-                upload = target.path.removeprefix(prefix)
-                if (reply.status != 202 or target.scheme != "https" or target.netloc != "ghcr.io"
-                        or not target.path.startswith(prefix) or target.fragment
-                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", upload)):
-                    raise ValueError("GHCR did not confirm the empty package access probe")
+                if reply.status != 202:
+                    raise ValueError("GHCR did not start the empty upload")
+                uploaded_to = reply.headers.get("Location", "")
+        with promotion_phase("probe_location"):
+            location = urljoin(url, uploaded_to)
+            target = urlsplit(location)
+            upload = target.path.removeprefix(path)
+            if (target.scheme != "https" or target.netloc != "ghcr.io"
+                    or not target.path.startswith(path) or re.search(r"[\x00-\x20\x7f#]", uploaded_to)
+                    or any(segment in (".", "..") for segment in urlsplit(uploaded_to).path.split("/"))
+                    or not UPLOAD_PATH.fullmatch(upload)):
+                raise ValueError("GHCR returned an invalid empty upload location")
+        with promotion_phase("live_tag"):
             check_before_write()
-            with self.opener.open(Request(location, headers=headers, method="DELETE"), timeout=30) as reply:
-                if reply.status != 204:
-                    raise ValueError("GHCR did not confirm cancellation of the empty upload")
-        except HTTPError as error:
-            if error.code in (401, 403, 404):
-                raise PackageWriteRefused(repository) from None
-            raise
+        with promotion_phase("probe_cancel", repository=repository):
+            try:
+                request = Request(location, headers=headers | {"Content-Length": "0"}, method="DELETE")
+                with self.opener.open(request, timeout=30) as reply:
+                    if reply.status != 204:
+                        raise ValueError("GHCR did not confirm cancellation of the empty upload")
+            except HTTPError as error:
+                if error.code != 405:
+                    raise
+                with error:
+                    # GHCR leaves an unused upload to expire when cancellation is unsupported.
+                    if not cancel_unsupported(error):
+                        raise ValueError("GHCR did not confirm cancellation of the empty upload") from None
 
     def ensure_index(self, repository, version, manifests, check_before_write):
         data = json_bytes({
@@ -99,18 +147,22 @@ class Registry:
         })
         expected = {"digest": "sha256:" + release.sha256(data), "size": len(data), "mediaType": INDEX}
         reference = repository + "@" + expected["digest"]
-        if not self.exact_manifest(reference, expected, alias=version):
+        with promotion_phase("index_readback"):
+            present = self.exact_manifest(reference, expected, alias=version)
+        if not present:
             namespace = repository.removeprefix("ghcr.io/")
-            token = self.access_token(namespace)
-            check_before_write()
-            request = Request(f"{REGISTRY}/v2/{namespace}/manifests/{version}", data=data, method="PUT", headers={
-                "Authorization": "Bearer " + token, "Content-Type": INDEX,
-            })
-            with self.opener.open(request, timeout=60) as response:
-                if response.status != 201 or response.headers.get("Docker-Content-Digest") != expected["digest"]:
-                    raise ValueError("GHCR index publication did not match the approved bytes")
-        if not self.exact_manifest(reference, expected, anonymous=True, alias=version):
-            raise ValueError("the release index is not anonymously available")
+            with promotion_phase("index_put"):
+                token = self.access_token(namespace)
+                check_before_write()
+                request = Request(f"{REGISTRY}/v2/{namespace}/manifests/{version}", data=data, method="PUT", headers={
+                    "Authorization": "Bearer " + token, "Content-Type": INDEX,
+                })
+                with self.opener.open(request, timeout=60) as response:
+                    if response.status != 201 or response.headers.get("Docker-Content-Digest") != expected["digest"]:
+                        raise ValueError("GHCR index publication did not match the approved bytes")
+        with promotion_phase("index_readback"):
+            if not self.exact_manifest(reference, expected, anonymous=True, alias=version):
+                raise ValueError("the release index is not anonymously available")
         return expected
 
     def copy(self, layout, selector, reference):
@@ -165,28 +217,35 @@ def assemble_oci(native_root, tag, signed, target, artifacts):
 
 
 def promote_release(repo, tag, signed, native_root, scratch, token, artifacts):
-    inputs, input_digest = approved_inputs(repo, tag)
-    if input_digest != signed.receipt["inputs_sha256"]:
-        raise ValueError("release input approval changed before promotion")
-    verify_sources(tag, inputs)
+    with promotion_phase("source_verify"):
+        inputs, input_digest = approved_inputs(repo, tag)
+        if input_digest != signed.receipt["inputs_sha256"]:
+            raise ValueError("release input approval changed before promotion")
+        verify_sources(tag, inputs)
     scratch.mkdir(mode=0o700)
     registry = Registry(token, scratch)
 
     def live():
-        tag.verify_live(repo)
+        with promotion_phase("live_tag"):
+            tag.verify_live(repo)
 
     for repository in REPOSITORIES.values():
         registry.require_write(repository, live)
     layout = scratch / "layout"
-    manifests = assemble_oci(native_root, tag, signed, layout, artifacts)
+    with promotion_phase("oci_assemble"):
+        manifests = assemble_oci(native_root, tag, signed, layout, artifacts)
     for platform in PLATFORMS:
         for role, (selector, leaf) in manifests[platform].items():
             reference = REPOSITORIES[role] + "@" + leaf["digest"]
-            if not registry.exact_manifest(reference, leaf):
+            with promotion_phase("leaf_readback"):
+                present = registry.exact_manifest(reference, leaf)
+            if not present:
                 live()
-                registry.copy(layout, selector, reference)
-            if not registry.exact_manifest(reference, leaf, anonymous=True):
-                raise ValueError("an exact native release leaf is not anonymously available")
+                with promotion_phase("leaf_copy"):
+                    registry.copy(layout, selector, reference)
+            with promotion_phase("leaf_readback"):
+                if not registry.exact_manifest(reference, leaf, anonymous=True):
+                    raise ValueError("an exact native release leaf is not anonymously available")
     indexes = {
         role: registry.ensure_index(repository, tag.version, {
             platform: manifests[platform][role][1] for platform in PLATFORMS
