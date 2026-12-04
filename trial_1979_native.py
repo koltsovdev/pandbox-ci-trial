@@ -33,11 +33,11 @@ from release_tag import ReleaseTag, git, revision
 
 TRIAL = "koltsovdev/pandbox-ci-trial"
 TRIAL_ID = 1479775932
-TRIAL_TAG = "v0.0.0-trial-1979-1"
+TRIAL_TAG = "v0.0.0-trial-1979-2"
 COMPOSITE = "e3429112f654f5826fd867c1db6eecabd6c4cd2e"
 TREE = "0537608bebc7c61aa463af3c22817b5fb368ecde"
 FROZEN = "30a629704eba8dc168a9f3888031c355d0a0d685"
-POLICY = "a2bcc0f89f82ce7aa1accc20591ed4b25d1d484474840728c04a985e356134d6"
+POLICY = "09940226db5b357b0ddc91bf7f3e61445633bc1c8e389a2b741d6186df2753cb"
 WORK = Path(os.environ["RUNNER_TEMP"])
 REGISTRY_CERT = Path("/etc/docker/certs.d/ghcr.io")
 
@@ -70,7 +70,7 @@ def preflight():
     digest = sha256(os.environ.pop(release_native.SECRET).encode())
     print("Trial audit policy SHA-256", digest, flush=True)
     if digest != POLICY:
-        sys.exit("Trial audit policy differs from the approved production bytes.")
+        sys.exit("Trial audit policy differs from the approved trial bytes.")
 
 
 def build(tag, platform):

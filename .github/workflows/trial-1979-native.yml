@@ -1,7 +1,7 @@
 name: Trial 1979 exact composite native acceptance
 on:
   push:
-    tags: [v0.0.0-trial-1979-1]
+    tags: [v0.0.0-trial-1979-2]
 permissions: {}
 concurrency:
   group: trial-1979-native
@@ -82,7 +82,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: python3 -B trial_1979_native.py build "$PLATFORM"
       - id: audit
-        name: Verify the exact OCI closure and source assets with the production audit
+        name: Verify the exact OCI closure and source assets with the production audit code
         env:
           PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
           PLATFORM: ${{ matrix.platform }}
