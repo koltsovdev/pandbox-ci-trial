@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import module_from_spec, spec_from_file_location
 from ipaddress import ip_address
 import json
 import os
@@ -17,6 +18,15 @@ import sys
 from threading import Event, Thread
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
+
+# Keep the Git-pinned candidate and its audited inputs untouched. Load only the
+# updated acceptance harness from the trial wrapper.
+wrapper = Path(__file__).resolve().parent
+sys.path.insert(0, str(wrapper / "candidate/.github/release"))
+spec = spec_from_file_location("release_host", wrapper / "trial_1979_release_host.py")
+release_host = module_from_spec(spec)
+sys.modules[spec.name] = release_host
+spec.loader.exec_module(release_host)
 
 from trial_1979_native import COMPOSITE, HERE, POLICY, PROOF, TREE, TRIAL, TRIAL_ID, TRIAL_TAG, WORK, TrialTag, revision
 
@@ -240,34 +250,6 @@ def trial_registry(routes):
                 thread.join()
 
 
-def report_default_preparation(engine):
-    query = """
-const d = db.getSiblingDB('pandbox');
-const ids = ['codex','claude','gitlab-cli','github-cli'];
-const p = d.environment_profiles.findOne({_id:'default'});
-const desired = p?.desired || p?.ready || {};
-const version = value => typeof value === 'string' && /^[0-9]+\\.[0-9]+\\.[0-9]+$/.test(value) ? value : null;
-const code = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(value) ? value : null;
-const failure = value => ({stage:code(value?.stage),code:code(value?.code),
-    http:Number.isInteger(value?.http_status) && value.http_status >= 100 && value.http_status <= 599 ? value.http_status : null});
-const catalog = d.tool_catalogs.find({'key.component_id':{$in:ids}}).limit(12).toArray();
-const artifacts = d.tool_artifacts.find({$or:[{tool:{$in:ids}},{_id:desired.workspace_build_key}]}).sort({updated_at:-1}).limit(12).toArray();
-print(JSON.stringify({status:code(p?.status), stage:code(p?.work?.stage), reason:code(p?.work?.reason_code),
-    frozen:(desired.tools||[]).filter(t=>ids.includes(t.id)).map(t=>({id:t.id,version:version(t.version)})),
-    catalog:catalog.map(c=>({id:c.key.component_id, version:version(c.latest?.release?.version), failure:failure(c.refresh?.failure)})),
-    artifacts:artifacts.map(a=>({id:ids.includes(a.tool)?a.tool:'workspace',version:version(a.version),
-        status:code(a.status),stage:code(a.stage),failure:failure(a.last_failure)}))}));
-"""
-    try:
-        worker = acceptance.running_image(engine, "tool-worker")["Id"]
-        verify_github_dns(engine, worker)
-        container, _ = acceptance.mongo(engine)
-        raw = acceptance.mongo_command(engine, container, query)
-        print("Default profile diagnostic", json.dumps(json.loads(raw)), flush=True)
-    except (AcceptanceError, ValueError, subprocess.SubprocessError) as error:
-        print("Default profile diagnostic unavailable", type(error).__name__, flush=True)
-
-
 def exercise(tag, platform, mode):
     signed, artifacts, audit, routes, trial_anchor = candidate_inputs(tag)
     proxy_routes(routes, platform)
@@ -291,12 +273,7 @@ def exercise(tag, platform, mode):
         def clean(engine, work, state, version, bootstrap, **options):
             if version == tag.version:
                 with route_candidate():
-                    try:
-                        return exact_clean(engine, work, state, version, bootstrap, **options)
-                    except AcceptanceError as error:
-                        if error.code == "installer_default_preparation":
-                            report_default_preparation(engine)
-                        raise
+                    return exact_clean(engine, work, state, version, bootstrap, **options)
 
             assert sha256(bootstrap) == acceptance.BASELINE["install.py"]
             result = exact_clean(engine, work, state, version, bootstrap, **options)
@@ -338,6 +315,8 @@ def exercise(tag, platform, mode):
         with patch("release_acceptance.clean_install", side_effect=clean), \
              patch("release_acceptance.staged_candidate", side_effect=signed_candidate), \
              patch("release_acceptance.assert_release", side_effect=assert_live), \
+                 patch("release_acceptance.host_engine", side_effect=lambda platform: release_host.host_engine(
+                     platform, diagnostics=WORK / "acceptance-failure.json")), \
              patch("release_host.run", side_effect=observe_run):
             result = acceptance.smoke(signed, platform) if mode == "smoke" else acceptance.restore(signed)
 

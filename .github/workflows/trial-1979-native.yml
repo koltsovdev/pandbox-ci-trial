@@ -16,7 +16,7 @@ env:
 jobs:
   acceptance:
     if: github.repository_id == '1479775932'
-    name: ${{ matrix.mode }} ${{ matrix.platform }}
+    name: ${{ matrix.mode }} ${{ matrix.platform }} cold ${{ matrix.sample }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
@@ -25,11 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mode: smoke
-            platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
+        sample: [1, 2, 3]
+        mode: [smoke]
+        platform: [linux/arm64]
+        arch: [arm64]
+        runner: [ubuntu-24.04-arm]
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
@@ -57,6 +57,12 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/acceptance-proof.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: scoped-${{ matrix.mode }}-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          name: scoped-${{ matrix.mode }}-linux-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/acceptance-proof.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: scoped-failure-arm64-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-failure.json
+          if-no-files-found: ignore
