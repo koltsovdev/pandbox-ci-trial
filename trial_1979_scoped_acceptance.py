@@ -47,7 +47,7 @@ from trial_1979_trace_worker import trace_worker
 def admitted():
     assert (os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
             and os.environ["GITHUB_EVENT_NAME"] == "push"
-            and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-scoped-acceptance"
+            and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-trace-acceptance"
             and revision(HERE, "HEAD") == os.environ["GITHUB_SHA"])
     tag = TrialTag(TRIAL, TRIAL_ID, int(os.environ["BUILD_RUN_ID"]), 1, "v0.1.1",
                    os.environ["BUILD_TAG_OBJECT"], COMPOSITE, TREE,
