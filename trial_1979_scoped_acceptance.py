@@ -219,9 +219,15 @@ def trial_registry(routes):
             return popen(command, *args, **kwargs)
 
         def verify_trial_engine(engine, info, platform):
-            if info.get("HTTPSProxy") != proxy:
+            observed = info.get("HttpsProxy", info.get("HTTPSProxy"))
+            if observed != proxy or info.get("HttpProxy") or info.get("HTTPProxy"):
+                print(f"Trial relay identity mismatch: HTTPS present={bool(observed)}", flush=True)
                 raise ValueError("isolated Engine did not retain the exact trial transport")
-            verify_engine(engine, info | {"HTTPSProxy": ""}, platform)
+            try:
+                verify_engine(engine, info | {"HttpsProxy": "", "HTTPSProxy": ""}, platform)
+            except ValueError as error:
+                print(f"Trial Engine admission: {error}", flush=True)
+                raise
 
         try:
             with patch("release_host.subprocess.Popen", side_effect=launch), \
