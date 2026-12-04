@@ -29,9 +29,11 @@ from release_ci import exact_ci
 from release_crypto import approved_anchor, derive_public_key
 from release_host import AcceptanceError, CONTEXT, QUOTA_IMAGE, read_core_quota, run
 import release_native
-from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, read_image
+from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, copy_verified, read_image
 from release_payload import sha256
 from release_receipts import artifact_name, native_downloads
+from release_registry import Registry
+from release_upstream import PublicRegistry, platform_leaf
 from release_tag import ReleaseTag, git, revision
 
 TRIAL = "koltsovdev/pandbox-ci-trial"
@@ -107,7 +109,30 @@ def routes_from(closed, platform):
         for kind, descriptors in (("manifests", [leaf]), ("blobs", [image.config, *image.layers])):
             for item in descriptors:
                 ns = REPOSITORIES[role].removeprefix("ghcr.io/")
-                routes[f"/v2/{ns}/{kind}/{item.digest}"] = item
+                routes[f"/v2/{ns}/{kind}/{item.digest}"] = (STORE, item)
+    return routes
+
+
+def proxy_routes(platform):
+    namespace = "tecnativa/docker-socket-proxy"
+    reference = "sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459"
+    compose = (PROOF / "deploy/compose.yaml").read_text()
+    assert f"ghcr.io/{namespace}:v0.5.0@{reference}" in compose
+    token = Registry("", WORK).access_token(namespace, anonymous=True)
+    upstream = PublicRegistry("https://ghcr.io", namespace, "Bearer " + token)
+    root, document = upstream.pinned_manifest(reference)
+    leaf = platform_leaf(root, document, platform)
+    image = read_image(upstream, leaf, platform)
+    store = Layout(WORK / "exact-public-proxy")
+    (store.root / "blobs/sha256").mkdir(parents=True)
+    routes = {}
+    for kind, descriptors in (("manifests", tuple(dict.fromkeys((root, leaf)))),
+                              ("blobs", (image.config, *image.layers))):
+        for item in descriptors:
+            with (store.root / item.object_key).open("xb") as output:
+                copy_verified(upstream, item, output, manifest=kind == "manifests")
+            routes[f"/v2/{namespace}/{kind}/{item.digest}"] = (store, item)
+    print(f"Public Docker proxy closure pinned {platform} {leaf.digest}", flush=True)
     return routes
 
 
@@ -121,11 +146,12 @@ def candidate_registry(engine, routes):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            item = routes.get(self.path)
-            if item is None:
+            route = routes.get(self.path)
+            if route is None:
                 self.send_error(404)
                 return
-            with STORE.open(item) as stream:
+            store, item = route
+            with store.open(item) as stream:
                 self.send_response(200)
                 self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
                 self.send_header("Content-Type", item.media_type if "/manifests/" in self.path else "application/octet-stream")
@@ -526,6 +552,7 @@ def report_install_status(engine, work, state):
 
 def smoke(tag, platform):
     signed, artifacts, audit, routes, _, trial_anchor = signed_fixture(tag, platform)
+    routes.update(proxy_routes(platform))
     exact_clean = acceptance.clean_install
 
     def clean_with_transport(engine, work, state, version, bootstrap, **kwargs):
