@@ -48,7 +48,8 @@ class AliasTrial(Registry):
     def exact_manifest(self, reference, expected, *, anonymous=False, alias=None):
         if alias is not None:
             repository, digest = reference.split("@")
-            reference, alias = PACKAGE + "@" + digest, self.alias(repository, alias)
+            if repository in REPOSITORIES.values():
+                reference, alias = PACKAGE + "@" + digest, self.alias(repository, alias)
         return super().exact_manifest(reference, expected, anonymous=anonymous, alias=alias)
 
     def put_index(self, repository, ref, data, expected):
