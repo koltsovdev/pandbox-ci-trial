@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -24,7 +25,7 @@ from release_build import PLATFORMS, REPOSITORIES, bounded_file, json_bytes
 from release_bundle import SignedRelease, seal
 from release_ci import exact_ci
 from release_crypto import approved_anchor, derive_public_key
-from release_host import AcceptanceError, run
+from release_host import AcceptanceError, CONTEXT, read_core_quota, run
 import release_native
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, read_image
 from release_payload import sha256
@@ -54,13 +55,14 @@ class TrialTag(ReleaseTag):
 
 
 def admission():
-    ref = "refs/tags/" + TRIAL_TAG
     assert os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
-    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == ref
-    assert revision(HERE, ref + "^{commit}") == revision(HERE, "HEAD")
+    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-native-replay"
+    assert revision(HERE, "HEAD") == os.environ["GITHUB_SHA"]
+    ref = "refs/tags/" + TRIAL_TAG
+    assert revision(HERE, ref) == "69af57e63de11854480c5ee7a37852e5cab6949a"
+    assert revision(HERE, ref + "^{commit}") == "161f44679a5cc5e5e074f06032ccf051501f0d03"
     assert revision(PROOF, "HEAD^") == FROZEN
-    tag = TrialTag(TRIAL, TRIAL_ID, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
-                   "v0.1.1", revision(HERE, ref), COMPOSITE, TREE,
+    tag = TrialTag(TRIAL, TRIAL_ID, 47247173159, 1, "v0.1.1", revision(HERE, ref), COMPOSITE, TREE,
                    sha256((PROOF / ".github/workflows/release.yml").read_bytes()))
     tag.verify_live(PROOF)
     return tag
@@ -166,6 +168,121 @@ def candidate_registry(engine, routes):
             thread.join()
 
 
+def read_and_report_quota(engine, network):
+    remaining, reset = read_core_quota(engine, network)
+    print(f"Anonymous core remaining={remaining} reset={reset} "
+          f"egress={'bridge' if network == 'bridge' else 'worker'}", flush=True)
+    return remaining, reset
+
+
+def safe_worker_diagnostics(stderr):
+    codes = set()
+    for raw in stderr[-512 * 1024:].splitlines():
+        if b"{" not in raw:
+            continue
+        try:
+            value = json.loads(raw[raw.index(b"{"):])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        event = value.get("event", "")
+        if event in ("catalog_attempt_result", "catalog_failure_published"):
+            component = value.get("component_id")
+            code = value.get("error_code")
+            if component in ("codex", "claude", "gitlab-cli", "github-cli") and isinstance(code, str):
+                if re.fullmatch(r"[a-z_]{1,64}", code):
+                    status = value.get("http_status")
+                    status = status if type(status) is int and 100 <= status <= 599 else "-"
+                    print(f"Catalog {component} error_code={code} http_status={status}", flush=True)
+        if event in ("artifact_attempt_failed", "environment_profile_artifact_attempt_failed",
+                     "environment_profile_preparation_failed",
+                     "artifact_claim", "materializer_check_failed"):
+            fields = (event, value.get("stage", ""), value.get("reason_code", value.get("error_code", "")),
+                      value.get("mise_stage", ""), value.get("mise_failure_kind", ""), value.get("mise_lock_issue", ""))
+            if all(isinstance(item, str) and re.fullmatch(r"[a-z_]{0,64}", item) for item in fields):
+                codes.add(fields)
+            error = value.get("error")
+            if isinstance(error, str):
+                clues = {
+                    "no verified GitHub CLI archive was recorded for the target platform":
+                        "github_cli_platform_archive_unverified",
+                    "mise output exceeded its limit": "mise_output_limit",
+                    "API rate limit exceeded": "github_api_rate_limit_exceeded",
+                }
+                for phrase, label in clues.items():
+                    if phrase in error:
+                        print("Mise lock evidence:", label, flush=True)
+        failure = value.get("last_failure")
+        if isinstance(failure, dict) and re.fullmatch(r"[a-z_]{1,64}", str(failure.get("code", ""))):
+            codes.add(("worker_last_failure", "", failure["code"], "", "", ""))
+    for event, stage, reason, mise_stage, mise_kind, lock_issue in sorted(codes):
+        print(f"Worker event={event} stage={stage} reason_code={reason} mise_stage={mise_stage}"
+              f" mise_kind={mise_kind} lock_issue={lock_issue}", flush=True)
+    for clue in (b"default environment preparation failed", b"no space left on device", b"context deadline exceeded",
+                 b"operation not permitted", b"cgroup", b"dial tcp", b"manifest unknown",
+                 b"authorization required", b"buildx", b"duration exceeded"):
+        if clue in stderr.lower():
+            print("Installer stderr contains fixed clue:", clue.decode(), flush=True)
+
+
+def default_preparation(engine):
+    query = """
+const d = db.getSiblingDB("pandbox");
+const profile = d.environment_profiles.findOne({_id:"default"}, {status:1,desired:1,ready:1,work:1,failure:1});
+const ids = ["codex","claude","gitlab-cli","github-cli"];
+const slot = profile?.desired || profile?.ready || {};
+print(JSON.stringify({
+  status:profile?.status,
+  work:{stage:profile?.work?.stage, code:profile?.work?.reason_code},
+  unresolved:ids.find(id=>profile?.failure==="Versions could not be resolved for "+id),
+  frozen:(slot.tools||[]).map(({id,version})=>({id,version})),
+  latest:d.tool_catalogs.find({"key.component_id":{$in:ids}},{key:1,latest:1,refresh:1}).limit(12).toArray()
+    .map(c=>({id:c.key.component_id,version:c.latest?.release?.version,phase:c.refresh?.phase,
+       code:c.refresh?.failure?.code,stage:c.refresh?.failure?.stage,http:c.refresh?.failure?.http_status})),
+  artifacts:d.tool_artifacts.find({$or:[{tool:{$in:ids}}, {_id:slot.workspace_build_key}]},
+    {tool:1,version:1,stage:1,status:1,"last_failure.stage":1,"last_failure.code":1})
+    .sort({updated_at:-1}).limit(12).toArray()
+}));
+"""
+    try:
+        container, _ = acceptance.mongo(engine)
+        data = json.loads(acceptance.mongo_command(engine, container, query))
+    except Exception as error:
+        print(f"Default preparation readback unavailable: {type(error).__name__}", flush=True)
+        return
+    identifier = r"[a-z][a-z0-9_-]{0,63}"
+    version = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]{1,32})?"
+
+    def safe(item, pattern, default="-"):
+        return item if isinstance(item, str) and re.fullmatch(pattern, item) else default
+
+    print(f"Default profile status {safe(data.get('status'), identifier)}", flush=True)
+    print("Default work", safe(data["work"].get("stage"), identifier), safe(data["work"].get("code"), identifier),
+          "unresolved component", safe(data.get("unresolved"), identifier), flush=True)
+    for item in data["frozen"]:
+        print("Default frozen", safe(item.get("id"), identifier), safe(item.get("version"), version), flush=True)
+    for item in data["latest"]:
+        http = item.get("http")
+        http = http if type(http) is int and 100 <= http <= 599 else "-"
+        print("Default latest", safe(item.get("id"), identifier), safe(item.get("version"), version),
+              "phase", safe(item.get("phase"), identifier), "failure", safe(item.get("stage"), identifier),
+              safe(item.get("code"), identifier), "http", http, flush=True)
+    for item in data["artifacts"]:
+        failure = item.get("last_failure") or {}
+        print("Artifact", safe(item.get("tool"), identifier, "workspace"), safe(item.get("version"), version),
+              "status", safe(item.get("status"), identifier), "stage", safe(item.get("stage"), identifier),
+              "failure", safe(failure.get("stage"), identifier), safe(failure.get("code"), identifier), flush=True)
+    try:
+        worker = acceptance.running_image(engine, "tool-worker")["Id"]
+        read_and_report_quota(engine, "container:" + worker)
+        command = ["docker", "--context", CONTEXT, "logs", "--tail", "150", worker]
+        logs = run(command, env=engine.environment, timeout=10, success=False)
+        safe_worker_diagnostics(logs.stdout + logs.stderr)
+    except Exception as error:
+        print(f"Worker diagnostics unavailable: {type(error).__name__}", flush=True)
+
+
 def restore(tag):
     global STORE
     tar_root = WORK / "downloads"
@@ -195,7 +312,14 @@ def restore(tag):
 
     def clean_then_extend(engine, work, state, version, bootstrap, **kwargs):
         assert sha256(bootstrap) == acceptance.BASELINE["install.py"]
-        result = exact_clean(engine, work, state, version, bootstrap, **kwargs)
+        started = time.monotonic()
+        try:
+            result = exact_clean(engine, work, state, version, bootstrap, **kwargs)
+        except AcceptanceError as error:
+            if error.code == "installer_default_preparation":
+                default_preparation(engine)
+            raise
+        print(f"Archived baseline clean install took {time.monotonic() - started:.1f} seconds", flush=True)
         saved = state / "public/install.py"
         source = saved.read_bytes()
         expected = repr((prod_anchor.hex(),)).encode("ascii")
@@ -226,7 +350,8 @@ def restore(tag):
 
     print("Fixture signing anchor SHA-256", sha256(trial_anchor), flush=True)
     with patch("release_acceptance.staged_candidate", side_effect=signed_trial), \
-         patch("release_acceptance.clean_install", side_effect=clean_then_extend):
+         patch("release_acceptance.clean_install", side_effect=clean_then_extend), \
+         patch("release_host.read_core_quota", side_effect=read_and_report_quota):
         result = acceptance.restore(signed)
     result |= {"composite": tag.source, "tree": tag.tree, "policy_sha256": POLICY,
                "signed_bundle_sha256": signed.bundle_sha256, "native": artifacts,
