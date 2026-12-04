@@ -61,14 +61,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {sample: 45, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 46, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 47, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 48, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 49, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 50, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 51, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 52, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 53, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 54, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 55, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 56, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 57, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 58, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 59, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 60, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
