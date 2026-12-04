@@ -1,6 +1,7 @@
 """Read back an exact draft and publish it after the protected job approval."""
 
 from dataclasses import asdict
+from http.client import HTTPException
 from pathlib import Path
 import re
 import tempfile
@@ -16,8 +17,10 @@ import public_release as release
 
 
 class IncompleteDraft(ValueError):
-    def __init__(self):
-        super().__init__("Delete the GitHub Actions draft for this tag in GitHub Releases, then rerun all jobs.")
+    def __init__(self, release_id, body):
+        self.release_id = release_id
+        self.body = body
+        super().__init__("A stale GitHub Actions draft needs reconciliation.")
 
 
 def read_proof(root, tag, signed, kind, platform=None):
@@ -29,13 +32,13 @@ def read_proof(root, tag, signed, kind, platform=None):
     return value, metadata | {"proof_sha256": sha256(data)}
 
 
-def acceptance(root, tag, signed):
-    promoted, promotion_pin = read_proof(root, tag, signed, "promoted")
+def acceptance(root, producers, signed):
+    promoted, promotion_pin = read_proof(root, producers["promoted"], signed, "promoted")
     if promoted.get("anonymous_ghcr") is not True:
         raise ValueError("release promotion has no anonymous readback proof")
     engines, smokes = set(), {}
     for platform in PLATFORMS:
-        smoke, pin = read_proof(root, tag, signed, "smoke", platform)
+        smoke, pin = read_proof(root, producers[platform], signed, "smoke", platform)
         engine = smoke.get("engine_id")
         if (smoke.get("platform") != platform or smoke.get("result") != "pass"
                 or smoke.get("clean") is not True or smoke.get("anonymous_ghcr") is not True
@@ -43,7 +46,7 @@ def acceptance(root, tag, signed):
             raise ValueError("clean native smoke does not qualify the signed release")
         engines.add(engine)
         smokes[platform] = pin
-    restore, restore_pin = read_proof(root, tag, signed, "restore")
+    restore, restore_pin = read_proof(root, producers["restore"], signed, "restore")
     engine = restore.get("engine_id")
     if (restore.get("platform") != "linux/arm64" or restore.get("result") != "pass"
             or restore.get("baseline_version") != BASELINE_VERSION or restore.get("baseline_source") != BASELINE_SOURCE
@@ -54,7 +57,7 @@ def acceptance(root, tag, signed):
     return {"promotion": promotion_pin, "smokes": smokes, "restore": restore_pin}
 
 
-def matching_release(client, tag, signed, *, published=False):
+def release_record(client, tag):
     if client.tag(tag.ref) != (tag.tag_object, tag.source, tag.tree):
         raise ValueError("GitHub release tag differs from the approved object")
     releases = client.releases_for_tag(tag.version)
@@ -63,20 +66,29 @@ def matching_release(client, tag, signed, *, published=False):
     if len(releases) != 1:
         raise ValueError("more than one GitHub release exists for the approved tag")
     draft = releases[0]
-    if (draft.get("draft") is not (not published) or draft.get("tag_name") != tag.version
+    if (type(draft.get("draft")) is not bool or draft.get("tag_name") != tag.version
             or draft.get("author", {}).get("login") != "github-actions[bot]"
             or type(draft.get("id")) is not int or draft["id"] <= 0):
         raise ValueError("GitHub release is not the expected workflow draft")
+    return draft
+
+
+def matching_release(client, tag, signed, *, published=False):
+    draft = release_record(client, tag)
+    if draft is None:
+        return None
+    if draft["draft"] is not (not published):
+        raise ValueError("GitHub release does not have the required publication state")
     if draft.get("body") != signed.body:
         title = re.escape(f"Pandbox {tag.version}\n\nSigned release bundle SHA-256: `")
         if not published and re.fullmatch(title + r"[a-f0-9]{64}`", draft.get("body") or ""):
-            raise IncompleteDraft()
+            raise IncompleteDraft(draft["id"], draft["body"])
         raise ValueError("GitHub release body is not the approved workflow draft")
     return draft["id"]
 
 
-def checked_draft(client, tag, signed, draft_id):
-    if matching_release(client, tag, signed) != draft_id:
+def checked_draft(client, tag, signed, draft_id, *, published=False):
+    if matching_release(client, tag, signed, published=published) != draft_id:
         raise ValueError("authenticated draft identity changed")
     found = verify_draft_assets(client, draft_id, signed, set())
     if set(found) != set(signed.assets):
@@ -84,9 +96,25 @@ def checked_draft(client, tag, signed, draft_id):
     return {name: item.asset_id for name, item in found.items()}
 
 
-def draft_release(repo, tag, signed, token):
+def draft_release(repo, tag, signed, token, *, check_aliases=None):
     client = GitHubDrafts(token, tag.repository)
-    draft_id = matching_release(client, tag, signed)
+    if check_aliases is not None:
+        check_aliases()
+    try:
+        draft_id = matching_release(client, tag, signed)
+    except IncompleteDraft as stale:
+        tag.verify_live(repo)
+        if check_aliases is not None:
+            check_aliases()
+        listed = release_record(client, tag)
+        by_id = client.read_release(stale.release_id)
+        for current in (listed, by_id):
+            if (not current or current.get("id") != stale.release_id or current.get("draft") is not True
+                    or current.get("tag_name") != tag.version or current.get("body") != stale.body
+                    or current.get("author", {}).get("login") != "github-actions[bot]"):
+                raise ValueError("stale draft identity changed before deletion") from None
+        client.delete_draft(stale.release_id)
+        draft_id = None
     if draft_id is None:
         tag.verify_live(repo)
         if matching_release(client, tag, signed) is not None:
@@ -101,16 +129,11 @@ def draft_release(repo, tag, signed, token):
 
     verified = set()
     existing = verify_draft_assets(client, draft_id, signed, verified, allow_starter=True)
-    uploaded = {name for name, asset in existing.items() if asset.state == "uploaded"}
-    if uploaded:
-        if uploaded != set(signed.assets):
-            raise IncompleteDraft()
-        return {"draft_id": draft_id, "assets": checked_draft(client, tag, signed, draft_id)}
     existing = discard_starter_assets(client, draft_id, signed, existing,
                                      lambda observed: before_asset_write(observed, allow_starter=True))
     for name in signed.assets:
         if name in existing:
-            raise ValueError("an asset appeared during release staging")
+            continue
         data = signed.read(name)
         before_asset_write(existing)
         client.upload_asset(draft_id, name, data)
@@ -118,15 +141,31 @@ def draft_release(repo, tag, signed, token):
     return {"draft_id": draft_id, "assets": checked_draft(client, tag, signed, draft_id)}
 
 
-def publish_release(repo, tag, signed, token, approved):
+def publish_release(repo, tag, signed, token, approved, *, finalize=None):
     client = GitHubDrafts(token, tag.repository)
-    tag.verify_live(repo)
     draft_id = approved["draft_id"]
-    if checked_draft(client, tag, signed, draft_id) != approved["assets"]:
-        raise ValueError("authenticated draft assets changed after approval")
-    client.publish(draft_id)
-    if matching_release(client, tag, signed, published=True) != draft_id:
-        raise ValueError("published release identity differs from the approved draft")
+
+    def check_draft(*, published=False):
+        tag.verify_live(repo)
+        observed = (checked_draft(client, tag, signed, draft_id, published=True) if published
+                    else checked_draft(client, tag, signed, draft_id))
+        if observed != approved["assets"]:
+            raise ValueError("authenticated draft assets changed after approval")
+
+    current = release_record(client, tag)
+    published = current is not None and current["draft"] is False
+    check_draft(published=published)
+    if finalize is not None:
+        finalize(check_draft)
+    if not published:
+        check_draft()
+        try:
+            client.publish(draft_id)
+        except (OSError, HTTPException, ValueError):
+            # A lost response does not allow a second PATCH. Authenticate the
+            # exact approved release and its assets as published.
+            check_draft(published=True)
+    check_draft(published=True)
     with tempfile.TemporaryDirectory(prefix="release-readback-") as directory:
         root = Path(directory)
         for name, item in signed.assets.items():

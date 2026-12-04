@@ -10,7 +10,7 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 from release_build import bounded_file, write_new
 from release_ci import NoRedirect
 from release_crypto import approved_anchor
-from release_host import PORT, PROJECT, host_engine, route_assets
+from release_host import CLEAN_INSTALL_RESERVE, PORT, PROJECT, acceptance_phase, host_engine, route_assets
 from release_payload import sha256
 import public_release as release
 
@@ -129,31 +129,40 @@ def assert_release(engine, state, platform, selected, assets):
     return receipt, current
 
 
-def clean_install(engine, work, state, version, bootstrap):
-    path = work / "install.py"
-    write_new(path, bootstrap)
-    result = engine.install(path, "--owner", "fixture-owner", "--project-name", PROJECT,
-                            "--port", str(PORT), "--state-dir", str(state), "--version", version)
-    match = re.search(rb"^Temporary password: (\S+)$", result.stdout, re.MULTILINE)
-    if match is None or (state / "public/install.py").read_bytes() != bootstrap:
-        raise ValueError("installer did not retain the exact bootstrap and owner handoff")
+def clean_install(engine, work, state, version, bootstrap, *, quota_reserve=CLEAN_INSTALL_RESERVE):
+    with acceptance_phase("installer"):
+        path = work / "install.py"
+        write_new(path, bootstrap)
+        result = engine.install(path, "--owner", "fixture-owner", "--project-name", PROJECT,
+                                "--port", str(PORT), "--state-dir", str(state), "--version", version,
+                                clean_state=state, quota_reserve=quota_reserve)
+    with acceptance_phase("owner_handoff"):
+        match = re.search(rb"^Temporary password: (\S+)$", result.stdout, re.MULTILINE)
+        if match is None or (state / "public/install.py").read_bytes() != bootstrap:
+            raise ValueError("installer did not retain the exact bootstrap and owner handoff")
     browser = Browser(engine)
-    browser.login(match[1].decode("utf-8"), "set_password")
-    password = "release acceptance " + os.urandom(20).hex()
-    configured = browser.request("/api/v1/auth/password", {"password": password, "confirmation": password})
-    if configured.get("next_action") != "authenticated":
-        raise ValueError("release acceptance did not complete owner setup")
-    browser.prove_no_live_login()
-    return browser, browser.owner(), password
+    with acceptance_phase("owner_login"):
+        browser.login(match[1].decode("utf-8"), "set_password")
+    with acceptance_phase("owner_password_setup"):
+        password = "release acceptance " + os.urandom(20).hex()
+        configured = browser.request("/api/v1/auth/password", {"password": password, "confirmation": password})
+        if configured.get("next_action") != "authenticated":
+            raise ValueError("release acceptance did not complete owner setup")
+    with acceptance_phase("integrations"):
+        browser.prove_no_live_login()
+    with acceptance_phase("owner_identity"):
+        return browser, browser.owner(), password
 
 
 def smoke(signed, platform):
-    assets, selected = staged_candidate(signed, platform)
-    with host_engine(platform) as (engine, engine_id, work):
+    with acceptance_phase("signed_candidate"):
+        assets, selected = staged_candidate(signed, platform)
+    with acceptance_phase("host_engine"), host_engine(platform) as (engine, engine_id, work):
         state = work / "state"
-        with route_assets(engine, work, asset_routes(signed.tag.version, assets)):
+        with acceptance_phase("loopback_assets"), route_assets(engine, work, asset_routes(signed.tag.version, assets)):
             clean_install(engine, work, state, signed.tag.version, assets["install.py"])
-            assert_release(engine, state, platform, selected, assets)
+            with acceptance_phase("deployment_identity"):
+                assert_release(engine, state, platform, selected, assets)
         return {"schema": 1, "platform": platform, "engine_id": engine_id, "clean": True,
                 "anonymous_ghcr": True, "result": "pass"}
 
@@ -184,12 +193,16 @@ def markers(engine, container):
 
 def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, selected_b):
     platform = "linux/arm64"
-    browser, owner_id, password = clean_install(engine, work, state, BASELINE_VERSION, assets_a["install.py"])
+    # Keep time for all remaining calls in the same acceptance deadline.
+    browser, owner_id, password = clean_install(
+        engine, work, state, BASELINE_VERSION, assets_a["install.py"], quota_reserve=1100,
+    )
     receipt_a, current_a = assert_release(engine, state, platform, selected_a, assets_a)
     container_a, volume_a = mongo(engine)
     insert(engine, container_a, "before-cutoff")
     saved = state / "public/install.py"
-    engine.install(saved, "update", "--version", signed.tag.version, "--state-dir", str(state))
+    engine.install(saved, "update", "--version", signed.tag.version, "--state-dir", str(state),
+                   quota_worker=running_image(engine, "tool-worker")["Id"], quota_reserve=450)
     receipt_b, current_b = assert_release(engine, state, platform, selected_b, assets_b)
     container_b, volume_b = mongo(engine)
     if (receipt_b["update"]["phase"] != "committed" or receipt_b["update"]["candidate_start_dispatched"] is not True
@@ -210,7 +223,8 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
             or parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0):
         raise ValueError("the sealed backup did not bind the installation and UTC cutoff")
     args = ("restore", "--backup", str(backup), "--state-dir", str(state))
-    refused = engine.install(saved, *args, success=False)
+    worker = running_image(engine, "tool-worker")["Id"]
+    refused = engine.install(saved, *args, success=False, quota_worker=worker, quota_reserve=210)
     lines = refused.stderr.splitlines()
     reason = f"Pandbox public operation refused: restore loses records written after {cutoff}. Confirm by repeating: "
     if (b"Pandbox public operation stage: restore_backup_verification" not in lines
@@ -218,7 +232,7 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
         raise ValueError("restore did not refuse for the sealed data-loss cutoff")
     if markers(engine, container_b) != ["after-cutoff", "before-cutoff"]:
         raise ValueError("refused restore changed the running candidate data")
-    engine.install(saved, *args, "--confirm-loss-after", cutoff)
+    engine.install(saved, *args, "--confirm-loss-after", cutoff, quota_worker=worker, quota_reserve=180)
     receipt, current = assert_release(engine, state, platform, selected_a, assets_a)
     restored, restored_volume = mongo(engine)
     browser.login(password)
@@ -231,12 +245,15 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
 
 def restore(signed):
     platform = "linux/arm64"
-    assets_b, selected_b = staged_candidate(signed, platform)
-    with host_engine(platform) as (engine, engine_id, work):
-        assets_a, selected_a = archived_baseline(work)
+    with acceptance_phase("signed_candidate"):
+        assets_b, selected_b = staged_candidate(signed, platform)
+    with acceptance_phase("host_engine"), host_engine(platform) as (engine, engine_id, work):
+        with acceptance_phase("archived_baseline"):
+            assets_a, selected_a = archived_baseline(work)
         routes = asset_routes(BASELINE_VERSION, assets_a) | asset_routes(signed.tag.version, assets_b)
-        with route_assets(engine, work, routes):
-            update_restore(engine, work, work / "state", signed, assets_a, selected_a, assets_b, selected_b)
+        with acceptance_phase("loopback_assets"), route_assets(engine, work, routes):
+            with acceptance_phase("update_restore"):
+                update_restore(engine, work, work / "state", signed, assets_a, selected_a, assets_b, selected_b)
         return {"schema": 1, "platform": platform, "engine_id": engine_id, "result": "pass",
                 "baseline_version": BASELINE_VERSION, "baseline_source": BASELINE_SOURCE,
                 "baseline_restored": True, "prior_data_restored": True, "later_data_excluded": True}
