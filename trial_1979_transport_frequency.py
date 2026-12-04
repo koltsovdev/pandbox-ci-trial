@@ -1,5 +1,6 @@
 """Read-only hosted archive transfer diagnostics in the exact Worker network."""
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ def curl_command(engine, worker, url):
     return subprocess.Popen(["docker", "--context", CONTEXT, "run", "--rm", "--pull=never",
                              "--network", "container:" + worker, "--cap-drop=ALL", "--read-only",
                              "--security-opt=no-new-privileges", QUOTA_IMAGE, "--disable", "--noproxy", "*",
-                             "--silent", "--location", "--output", "/dev/null", "--max-time", "45",
+                             "--silent", "--show-error", "--verbose", "--location", "--output", "/dev/null", "--max-time", "45",
                              "--write-out", "%{http_code}\n%{time_total}\n%{size_download}\n%{url_effective}\n%{exitcode}\n%{num_redirects}\n",
                              url], env=engine.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
@@ -49,7 +50,12 @@ def observation(engine, worker, target, checksum, archive, profile):
     if probe.wait(timeout=20) != 0:
         raise ValueError("hosted diagnostic process failed")
     if curl is not None:
-        data, _ = curl.communicate(timeout=55)
+        data, trace = curl.communicate(timeout=55)
+        routes = []
+        for match in re.findall(r"Trying (\[[0-9A-Fa-f:]+\]|[0-9.]+):443", trace):
+            routes.append(str(ipaddress.ip_address(match.strip("[]"))))
+        print(json.dumps({"kind": "curl_transport_debug", "attempted_ips": routes,
+                          "connection_refused": "connection refused" in trace.lower()}), flush=True)
         values = data.splitlines()
         if len(values) != 6:
             raise ValueError("invalid anonymous curl diagnostic response")
@@ -65,10 +71,9 @@ def observation(engine, worker, target, checksum, archive, profile):
 def main():
     assert os.environ["GITHUB_REPOSITORY"] == "koltsovdev/pandbox-ci-trial"
     assert os.environ["GITHUB_REPOSITORY_ID"] == "1479775932"
-    assert os.environ["GITHUB_REF"] == "refs/heads/diag/1979-gh-transport-frequency"
+    assert os.environ["GITHUB_REF"] == "refs/heads/diag/1979-gh-transport-cause"
     assert subprocess.check_output(["git", "-C", ROOT / "candidate", "rev-parse", "HEAD"], text=True).strip() == COMPOSITE
     platform = os.environ["TRIAL_PLATFORM"]
-    sample = int(os.environ["TRIAL_SAMPLE"])
     digest, checksum, target, suffix = WORKERS[platform]
     reference = "ghcr.io/koltsovdev/pandbox/tool-worker@sha256:" + digest
     archive = "gh_2.106.0_linux_" + suffix + ".tar.gz"
@@ -78,15 +83,18 @@ def main():
         image = engine.inspect("image", reference)
         assert reference in image["RepoDigests"] and image["Architecture"] == suffix
         engine.call(["network", "create", "pandbox-release-lock"])
-        with route_assets(engine, work, {}):
-            worker = engine.call(["run", "--rm", "--detach", "--pull=never", "--network", "pandbox-release-lock",
-                                  "--entrypoint", "/bin/sh", reference, "-c", "sleep 410"]).strip()
-            assert re.fullmatch(r"[a-f0-9]{64}", worker)
-            try:
+        worker = None
+        try:
+            with route_assets(engine, work, {}):
+                worker = engine.call(["run", "--rm", "--detach", "--pull=never", "--network", "pandbox-release-lock",
+                                      "--entrypoint", "/bin/sh", reference, "-c", "sleep 410"]).strip()
+                assert re.fullmatch(r"[a-f0-9]{64}", worker)
+                print("Same Engine and Worker with installer asset hostname mapping", flush=True)
                 observation(engine, worker, target, checksum, archive, "gh-only")
-                if platform == "linux/arm64" and sample <= 2:
-                    observation(engine, worker, target, checksum, archive, "four-tool")
-            finally:
+            print("Same Engine and Worker after restoring the original host file", flush=True)
+            observation(engine, worker, target, checksum, archive, "gh-only")
+        finally:
+            if worker:
                 engine.call(["rm", "--force", worker], timeout=10)
 
 

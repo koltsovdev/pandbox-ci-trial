@@ -1,7 +1,7 @@
-name: Trial 1979 native GitHub CLI archive transfer
+name: Trial 1979 hostname and archive transport control
 on:
   push:
-    branches: [diag/1979-gh-transport-frequency]
+    branches: [diag/1979-gh-transport-cause]
 permissions:
   contents: read
 jobs:
@@ -19,24 +19,6 @@ jobs:
             sample: 1
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
-            sample: 2
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            sample: 3
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            sample: 4
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            sample: 5
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            sample: 6
-          - platform: linux/amd64
-            runner: ubuntu-24.04
-            sample: 1
-          - platform: linux/amd64
-            runner: ubuntu-24.04
             sample: 2
     env:
       TRIAL_PLATFORM: ${{ matrix.platform }}
