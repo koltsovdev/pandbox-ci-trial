@@ -25,11 +25,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3]
-        mode: [smoke]
-        platform: [linux/arm64]
-        arch: [arm64]
-        runner: [ubuntu-24.04-arm]
+        include:
+          - {sample: 1, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 2, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 3, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 4, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 1, mode: smoke, platform: linux/amd64, arch: amd64, runner: ubuntu-24.04}
+          - {sample: 2, mode: smoke, platform: linux/amd64, arch: amd64, runner: ubuntu-24.04}
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
@@ -63,12 +65,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: failure()
         with:
-          name: scoped-failure-arm64-${{ matrix.sample }}-${{ github.run_attempt }}
+          name: scoped-failure-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/acceptance-failure.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: preparation-timeline-arm64-${{ matrix.sample }}-${{ github.run_attempt }}
+          name: preparation-timeline-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preparation-timeline.json
           if-no-files-found: error

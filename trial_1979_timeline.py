@@ -9,8 +9,7 @@ import signal
 import subprocess
 from threading import Event, Thread, Timer
 
-from release_acceptance import mongo, mongo_command
-from release_host import CONTEXT, INSTALL_STAGES, PROJECT, diagnostic_fields, diagnostic_json, install_status
+from release_host import CONTEXT, INSTALL_STAGES, PROJECT, diagnostic_fields, diagnostic_json, install_status, run
 
 
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
@@ -39,7 +38,7 @@ const a = d.tool_artifacts.find({}, {
   generation:1,"last_failure.code":1,"last_failure.stage":1,"progress.stage_started_at":1
 }).sort({created_at:1}).limit(65).toArray();
 const w = d.tool_worker_state.findOne({}, {target_build_keys:1,preparation_slots:1});
-print(JSON.stringify({
+print("PANDBOX_TIMELINE " + JSON.stringify({
   profile: {status:p?.status,desired:p?.desired?.workspace_build_key,ready:p?.ready?.workspace_build_key,
     tools:p?.desired?.tools,services:p?.desired?.services,
     work:p?.work && {stage:p.work.stage,phase:p.work.phase,reason_code:p.work.reason_code,
@@ -131,10 +130,22 @@ def worker_events(engine, started):
 
 def snapshot(engine):
     try:
-        container, _ = mongo(engine)
-        data = json.loads(mongo_command(engine, container, SNAPSHOT))
+        container = engine.call(["ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                                 "--filter", "label=com.docker.compose.service=mongo",
+                                 "--format", "{{.ID}}"], timeout=4).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            return {"capture": "unavailable", "code": "mongo_container_not_unique"}
+        command = ["docker", "--context", CONTEXT, "exec", container, "mongosh", "--quiet", "--norc", "--eval", SNAPSHOT]
+        result = run(command, env=engine.environment, timeout=6, success=False)
+        if result.returncode:
+            return {"capture": "unavailable", "code": "mongo_query_failed", "exit_code": result.returncode}
+        rows = [line.removeprefix(b"PANDBOX_TIMELINE ") for line in result.stdout.splitlines()
+                if line.startswith(b"PANDBOX_TIMELINE ")]
+        if len(rows) != 1:
+            return {"capture": "unavailable", "code": "mongo_projection_missing"}
+        data = json.loads(rows[0])
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {"capture": "unavailable"}
+        return {"capture": "unavailable", "code": "mongo_observation_failed"}
     profile = data["profile"]
     projected = safe_fields(profile)
     for key in ("desired", "ready"):
