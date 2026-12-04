@@ -61,9 +61,9 @@ jobs:
           fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: 'release-signed-${{ needs.sign.outputs.attempt }}'
-          merge-multiple: false
-          path: evidence
+          name: release-signed-${{ needs.sign.outputs.attempt }}
+          path: evidence/release-signed-${{ needs.sign.outputs.attempt }}
+          digest-mismatch: error
       - id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
