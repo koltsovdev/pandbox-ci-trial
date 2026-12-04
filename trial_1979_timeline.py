@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 import re
+from select import select
 import signal
 import subprocess
 from threading import Event, Thread, Timer
@@ -16,7 +17,8 @@ TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
 IDENTITY = re.compile(r"[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 EVENT = re.compile(r"preparation_(?:enqueue|claim|stage|slot_release|cpu_window)|catalog_attempt_result|"
                    r"capability_probe_[a-z0-9_]{1,48}|buildkit_[a-z0-9_]{1,48}|"
-                   r"environment_profile_publication|diagnostics_ready|[a-z0-9_]{1,63}_failed|tool_worker_operation")
+                   r"environment_profile_publication|diagnostics_ready|mongo_command|mongo_ping|"
+                   r"[a-z0-9_]{1,63}_failed|tool_worker_operation")
 NUMBER_FIELDS = ("priority", "queue_wait_ms", "artifact_generation", "configured_concurrency",
                  "wall_ms", "usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "bytes",
                  "profile_revision", "generation", "active_count", "effective_concurrency")
@@ -39,6 +41,20 @@ const a = d.getCollection("tool_artifacts").find({}, {
 }).sort({created_at:1}).limit(65).toArray();
 const w = d.getCollection("tool_worker_state").findOne({}, {_id:0,target_build_keys:1,preparation_slots:1});
 print("PANDBOX_TIMELINE " + JSON.stringify({profile:p, artifacts:a, worker:w}));
+"""
+
+STATE_SAMPLES = """
+const dbx = db.getSiblingDB("pandbox");
+for (let n = 0; n < 205; ++n) {
+  const worker = dbx.getCollection("tool_worker_state").findOne({_id:"tool-worker"}, {
+      _id:0, requested_revision:1, completed_revision:1, target_build_keys:1
+  });
+  const keys = worker && Array.isArray(worker.target_build_keys) ? worker.target_build_keys.slice(0, 8) : [];
+  const targets = dbx.getCollection("tool_artifacts").find({_id:{$in:keys}},
+      {_id:1,status:1,stage:1,tool:1,version:1}).limit(8).toArray();
+  print("PANDBOX_WORKER_STATE " + JSON.stringify({worker:worker,targets:targets,at:new Date().toISOString()}));
+  sleep(3000);
+}
 """
 
 
@@ -171,6 +187,52 @@ def snapshot(engine):
             "target_build_keys": [key for key in worker.get("target_build_keys", []) if IDENTITY.fullmatch(key)]}
 
 
+def state_observations(engine, state, stop, samples):
+    # Start one read-only shell after the installer reaches its owned Mongo.
+    while not stop.is_set():
+        if install_status(state).get("stage") in ("application_readiness", "default_preparation"):
+            break
+        stop.wait(0.25)
+    if stop.is_set():
+        return
+    try:
+        container = engine.call(["ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                                 "--filter", "label=com.docker.compose.service=mongo",
+                                 "--format", "{{.ID}}"], timeout=3).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            return
+        command = ["docker", "--context", CONTEXT, "exec", container, "mongosh", "--quiet", "--norc", "--eval", STATE_SAMPLES]
+        with subprocess.Popen(command, env=engine.environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, bufsize=0) as process:
+            while not stop.is_set() and len(samples) < 205:
+                if not select([process.stdout], [], [], 0.25)[0]:
+                    continue
+                line = process.stdout.readline(MAX_LINE)
+                if not line:
+                    break
+                prefix = b"PANDBOX_WORKER_STATE "
+                if line.startswith(prefix):
+                    value = diagnostic_json(line.removeprefix(prefix))
+                    if not isinstance(value, dict) or not TIMESTAMP.fullmatch(value.get("at") or ""):
+                        continue
+                    worker = value.get("worker") or {}
+                    keys = [key for key in worker.get("target_build_keys") or []
+                            if isinstance(key, str) and IDENTITY.fullmatch(key)]
+                    rows = {row.get("_id"): safe_fields(row) for row in value.get("targets") or []
+                            if isinstance(row, dict)}
+                    samples.append({"time": value["at"], "worker_present": bool(worker), **safe_fields(worker),
+                                    "targets": [{"artifact_key": key, "present": key in rows,
+                                                 **rows.get(key, {})} for key in keys]})
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+
+
 @contextmanager
 def capture_install(engine, state, output, source, platform):
     started = utc_now()
@@ -189,7 +251,10 @@ def capture_install(engine, state, output, source, platform):
             stop.wait(0.15)
 
     observer = Thread(target=monitor)
+    samples = []
+    sampler = Thread(target=state_observations, args=(engine, state, stop, samples))
     observer.start()
+    sampler.start()
     outcome = "failed"
     try:
         yield markers
@@ -197,9 +262,11 @@ def capture_install(engine, state, output, source, platform):
     finally:
         stop.set()
         observer.join()
+        sampler.join(timeout=6)
         markers.append({"time": utc_now(), "event": "install_finished", "outcome": outcome})
         timeline = {"schema": 1, "source": source, "platform": platform, "markers": markers,
-                    "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine)}
+                    "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine),
+                    "state_samples": samples, "state_sampling_stopped": not sampler.is_alive()}
         output.write_text(json.dumps(timeline, indent=2) + "\n")
         output.chmod(0o644)
         print("Worker preparation timeline captured", len(timeline["worker"]["events"]),

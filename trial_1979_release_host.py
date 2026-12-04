@@ -201,9 +201,10 @@ def diagnostic_fields(value):
     if not isinstance(value, dict):
         return {}
     fields = {}
-    code = r"[a-zA-Z][a-zA-Z0-9_-]{0,63}"
+    code = r"[a-zA-Z][a-zA-Z0-9_-]{0,63}|[0-9]{1,9}"
     for key in ("level", "event", "outcome", "status", "state", "stage", "code", "reason_code", "error_code",
-                "failure_class", "mise_stage", "mise_failure_kind", "mise_lock_issue", "component_id", "operation"):
+                "failure_class", "mise_stage", "mise_failure_kind", "mise_lock_issue", "component_id", "operation",
+                "command_name", "collection", "mongo_error_name"):
         item = value.get(key)
         if isinstance(item, str) and re.fullmatch(code, item):
             fields[key] = item
@@ -218,18 +219,21 @@ def diagnostic_fields(value):
             if isinstance(item, str) and re.fullmatch(pattern, item):
                 fields[prefix + key] = item
     for key in ("attempt", "max_attempts", "duration_ms", "exit_code", "http_status", "queued_count", "failed_count",
-                "requested_revision", "completed_revision", "infrastructure_retries", "active_count", "priority"):
+                "requested_revision", "completed_revision", "infrastructure_retries", "active_count", "priority",
+                "suppressed_count"):
         item = value.get(key)
         if type(item) is int and 0 <= item < 2**53:
             fields[key] = item
-    for key, pattern in (("operation_id", r"[a-f0-9]{32}"), ("artifact_key", r"[a-f0-9]{64}"),
+    for key, pattern in (("operation_id", r"[a-f0-9]{32}"), ("worker_id", r"[a-f0-9]{32}"),
+                         ("artifact_key", r"[a-f0-9]{64}"),
                          ("time", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
                                   r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")):
         item = value.get(key)
         if isinstance(item, str) and re.fullmatch(pattern, item):
             fields[key] = item
-    if type(value.get("timed_out")) is bool:
-        fields["timed_out"] = value["timed_out"]
+    for key in ("timed_out", "artifact_selected"):
+        if type(value.get(key)) is bool:
+            fields[key] = value[key]
     if value.get("tool") in ("codex", "claude", "gitlab-cli", "github-cli", "workspace"):
         fields["tool"] = value["tool"]
     version = value.get("version")
