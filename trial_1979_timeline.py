@@ -44,28 +44,38 @@ const w = d.getCollection("tool_worker_state").findOne({}, {_id:0,target_build_k
 print("PANDBOX_TIMELINE " + JSON.stringify({profile:p, artifacts:a, worker:w}));
 """
 
-STATE_SAMPLES = """
+STATE_QUERY = """
 const dbx = db.getSiblingDB("pandbox");
 const ids = ["codex", "claude", "github-cli", "gitlab-cli"];
-for (let n = 0; n < 1300; ++n) {
+function sample() {
   const at = new Date();
-  const profile = dbx.getCollection("environment_profiles").findOne({_id:"default"}, {
-      _id:0, status:1, "work.stage":1, "work.phase":1, "work.target":1,
-      "work.claimant":1, "work.started_at":1, "work.lease_until":1,
-      "desired.workspace_build_key":1, "ready.workspace_build_key":1
-  });
   const worker = dbx.getCollection("tool_worker_state").findOne({_id:"tool-worker"}, {
-      _id:0, requested_revision:1, completed_revision:1, target_build_keys:1,
+      _id:0, heartbeat_at:1, instance_id:1, requested_revision:1, completed_revision:1, target_build_keys:1,
       "preparation_slots.operation_id":1, "preparation_slots.worker_id":1, "preparation_slots.kind":1,
       "preparation_slots.stage":1, "preparation_slots.build_key":1,
       "preparation_slots.started_at":1, "preparation_slots.lease_until":1, "preparation_slots.profile_id":1
   });
+  const profile = dbx.getCollection("environment_profiles").findOne({_id:"default"}, {
+      _id:0, status:1, "work.stage":1, "work.phase":1, "work.target":1,
+      "work.claimant":1, "work.started_at":1, "work.lease_until":1,
+      "work.deadline":1, "work.next_attempt_at":1, "work.reason_code":1,
+      "work.stage_started_at":1, "work.updated_at":1, "work.fence":1, "work.attempts":1,
+      "desired.workspace_build_key":1, "ready.workspace_build_key":1
+  });
   const keys = worker && Array.isArray(worker.target_build_keys) ? worker.target_build_keys.slice(0, 8) : [];
+  const slotKeys = (worker?.preparation_slots ?? []).map(s => s.build_key).filter(k => typeof k === "string");
   const workspace = profile && profile.desired && profile.desired.workspace_build_key;
   const observedKeys = typeof workspace === "string" ? keys.concat([workspace]) : keys;
   const artifacts = dbx.getCollection("tool_artifacts").find(
-      {$or:[{_id:{$in:observedKeys}}, {status:"building",lease_expires_at:{$gt:at}}]},
-      {_id:1,status:1,stage:1,tool:1,version:1,claimant:1,lease_expires_at:1,generation:1}).limit(65).toArray();
+      {$or:[{_id:{$in:observedKeys}}, {status:"building"},
+            {_id:{$in:slotKeys}, "attempt.dispatched":true,
+             $or:[{status:"queued"}, {status:"failed", cleanup_pending:true}]}]},
+      {_id:1,status:1,stage:1,tool:1,version:1,claimant:1,lease_expires_at:1,generation:1,
+       "attempt.dispatched":1}).limit(65).toArray();
+  const profileClaims = dbx.getCollection("environment_profiles").find(
+      {active:true,"work.phase":"running","work.lease_until":{$gt:at},"work.deadline":{$gt:at}},
+      {_id:1, "work.stage":1, "work.phase":1, "work.target":1, "work.claimant":1,
+       "work.lease_until":1, "work.deadline":1}).limit(65).toArray();
   const catalogs = dbx.getCollection("tool_catalogs").find({"key.kind":"tools", "key.source":"mise-v1",
       "key.platform":"linux/arm64", "key.component_id":{$in:ids}},
       {_id:0, "key.component_id":1,"latest.release.version":1,"latest.valid_until":1,
@@ -74,13 +84,35 @@ for (let n = 0; n < 1300; ++n) {
     worker.requested_revision = Number(worker.requested_revision);
     worker.completed_revision = Number(worker.completed_revision);
   }
+  if (profile && profile.work) {
+    profile.work.fence = Number(profile.work.fence);
+    profile.work.attempts = Number(profile.work.attempts);
+  }
   for (const artifact of artifacts) artifact.generation = Number(artifact.generation);
   for (const catalog of catalogs) if (catalog.refresh) catalog.refresh.generation = Number(catalog.refresh.generation);
-  const until = new Date();
-  print("PANDBOX_WORKER_STATE " + JSON.stringify({profile,worker,artifacts,catalogs,at,until}));
+  return {profile,worker,artifacts,profileClaims,catalogs,at,until:new Date()};
+}
+"""
+
+STATE_SAMPLES = STATE_QUERY + """
+for (let n = 0; n < 1300; ++n) {
+  const value = sample();
+  print("PANDBOX_WORKER_STATE " + JSON.stringify(value));
+  const {profile, at, until} = value;
   if (profile && profile.status === "ready" && profile.ready && profile.ready.workspace_build_key) break;
   sleep(Math.max(0, 500 - (until - at)));
 }
+"""
+
+BEFORE_SIGNAL = STATE_QUERY + """
+const before = new Date();
+const currentOps = db.getSiblingDB("admin").aggregate([
+  {$currentOp:{allUsers:true,idleConnections:false,idleSessions:false}},
+  {$match:{active:true, "command.comment":{$ne:"trial-worker-stall-current-op"}}},
+  {$project:{_id:0, ns:1, op:1, secs_running:1, waitingForLock:1, client:1}},
+  {$limit:65}
+], {maxTimeMS:1000,comment:"trial-worker-stall-current-op"}).toArray();
+print("PANDBOX_BEFORE_SIGNAL " + JSON.stringify({before,currentOps,state:sample()}));
 """
 
 
@@ -105,7 +137,7 @@ def safe_fields(value):
         if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", field):
             row[key] = field
     for key in ("time", "enqueued_at", "started_at", "created_at", "updated_at", "stage_started_at",
-                "lease_until", "lease_expires_at", "valid_until", "next_attempt_at"):
+                "lease_until", "lease_expires_at", "valid_until", "next_attempt_at", "heartbeat_at", "deadline"):
         field = value.get(key)
         if isinstance(field, str) and TIMESTAMP.fullmatch(field):
             row[key] = field
@@ -220,13 +252,18 @@ def safe_state_sample(value):
     work = profile.get("work") or {}
     target = work.get("target")
     projected = safe_fields(work)
+    for key in ("fence", "attempts"):
+        if type(work.get(key)) is int and 0 <= work[key] < 2**53:
+            projected[key] = work[key]
     if isinstance(target, str) and re.fullmatch(r"(?:sandbox_confirmation:)?[a-f0-9]{64}", target):
         projected["target"] = target
     keys = [key for key in worker.get("target_build_keys") or []
             if isinstance(key, str) and IDENTITY.fullmatch(key)]
     artifacts = value.get("artifacts") or []
-    rows = {row.get("_id"): safe_fields(row | {"artifact_key": row.get("_id")})
+    rows = {row.get("_id"): safe_fields(row | {"artifact_key": row.get("_id")}) |
+            {"dispatched": (row.get("attempt") or {}).get("dispatched") is True}
             for row in artifacts if isinstance(row, dict)}
+    profile_claims = value.get("profileClaims") or []
     desired = (profile.get("desired") or {}).get("workspace_build_key")
     ready = (profile.get("ready") or {}).get("workspace_build_key")
     catalogs = []
@@ -238,16 +275,54 @@ def safe_state_sample(value):
             catalogs.append({"component_id": component, "latest": safe_fields(latest | release),
                              "refresh": safe_fields(item.get("refresh") or {})})
     return {"time": value["at"], "until": value["until"], "worker_present": bool(worker),
+            **safe_fields({"worker_id": worker.get("instance_id")}),
             **safe_fields(worker), "default_status": safe_fields(profile).get("status"), "default_work": projected,
             "default_desired": desired if isinstance(desired, str) and IDENTITY.fullmatch(desired) else None,
             "default_ready": ready if isinstance(ready, str) and IDENTITY.fullmatch(ready) else None,
             "default_artifact": rows.get(desired, {}),
             "slots": [safe_fields(s | {"artifact_key": s.get("build_key")})
                       for s in worker.get("preparation_slots") or []],
-            "active_claims": [r for r in rows.values() if r.get("status") == "building"],
-            "truncated": len(artifacts) > 64 or len(catalogs) > 4,
+            "active_claims": [r for r in rows.values() if r.get("status") == "building"
+                              and r.get("lease_expires_at", "") > value["at"]],
+            "outstanding_artifact_claims": [r for r in rows.values() if r.get("status") == "building"
+                                            or r["dispatched"] and r.get("status") != "ready"],
+            "profile_claims": [safe_fields(row["work"] | {"profile_id": row.get("_id")}) for row in profile_claims],
+            "truncated": len(artifacts) > 64 or len(catalogs) > 4 or len(profile_claims) > 64,
             "targets": [{"artifact_key": key, "present": key in rows, **rows.get(key, {})} for key in keys],
             "catalogs": catalogs}
+
+
+def pre_signal_observation(engine):
+    try:
+        container = engine.call(["ps", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                                 "--filter", "label=com.docker.compose.service=mongo",
+                                 "--format", "{{.ID}}"], timeout=3).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            return {"capture": "unavailable", "code": "mongo_container_not_unique"}
+        command = ["docker", "--context", CONTEXT, "exec", container, "mongosh", "--quiet", "--norc", "--eval", BEFORE_SIGNAL]
+        result = run(command, env=engine.environment, timeout=5, success=False)
+        prefix = b"PANDBOX_BEFORE_SIGNAL "
+        rows = [line.removeprefix(prefix) for line in result.stdout.splitlines() if line.startswith(prefix)]
+        if result.returncode or len(rows) != 1:
+            return {"capture": "unavailable", "code": "mongo_observation_failed"}
+        value = json.loads(rows[0])
+        ops = []
+        for row in value["currentOps"][:64]:
+            op = {}
+            for key, pattern in (("ns", r"(?:pandbox|admin|config|local)\.[A-Za-z0-9_.$-]{1,100}"),
+                                 ("op", r"[a-zA-Z]{1,24}"), ("client", r"[a-fA-F0-9.:\[\]]{1,70}")):
+                if isinstance(field := row.get(key), str) and re.fullmatch(pattern, field):
+                    op[key] = field
+            if type(row.get("secs_running")) is int and row["secs_running"] >= 0:
+                op["secs_running"] = row["secs_running"]
+            if type(row.get("waitingForLock")) is bool:
+                op["waitingForLock"] = row["waitingForLock"]
+            if op:
+                ops.append(op)
+        return {"capture": "ok", "current_op_at": value["before"], "current_ops": ops,
+                "current_ops_truncated": len(value["currentOps"]) > 64, "state": safe_state_sample(value["state"])}
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        return {"capture": "unavailable", "code": "mongo_observation_failed"}
 
 
 def state_observations(engine, state, stop, samples, maybe_capture):
@@ -317,7 +392,7 @@ def capture_install(engine, state, output, source, platform):
             since = utc_now()
             markers.append({"event": "stall_dump_trigger", "time": since, "phase": phase,
                             "idle_since": idle_since.isoformat(), "observation": sample["time"]})
-            thread = Thread(target=capture_goroutines, args=(engine, since, phase, dump_path))
+            thread = Thread(target=capture_goroutines, args=(engine, since, phase, dump_path, pre_signal_observation))
             dump_threads.append(thread)
             thread.start()
 
@@ -346,14 +421,14 @@ def capture_install(engine, state, output, source, platform):
         observer.join()
         sampler.join(timeout=6)
         if dump_threads:
-            dump_threads[0].join(timeout=28)
+            dump_threads[0].join(timeout=38)
         elif outcome == "failed":
             default_started = next((m["time"] for m in markers if m.get("stage") == "default_preparation"
                                     and m.get("status") == "running"), None)
             since = utc_now()
             if default_started is not None and (timestamp(since) - timestamp(default_started)).total_seconds() >= 595:
                 markers.append({"event": "stall_dump_trigger", "time": since, "phase": "default_deadline"})
-                capture_goroutines(engine, since, "default_deadline", dump_path)
+                capture_goroutines(engine, since, "default_deadline", dump_path, pre_signal_observation)
         markers.append({"time": utc_now(), "event": "install_finished", "outcome": outcome})
         timeline = {"schema": 1, "source": source, "platform": platform, "markers": markers,
                     "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine),
