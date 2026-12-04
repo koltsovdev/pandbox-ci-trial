@@ -1,6 +1,8 @@
 """Run acceptance on a disk-backed, empty Unix Docker Engine in the hosted VM."""
 
+from collections import Counter
 from contextlib import contextmanager
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 import json
@@ -14,12 +16,107 @@ from threading import Thread
 import time
 
 from release_build import PLATFORMS
+from release_payload import PAYLOAD_PARSE_ERRORS
+from release_receipts import ArtifactMetadataError
 import public_release as release
 
 
 CONTEXT = "pandbox-release-acceptance"
 PROJECT = "pandbox-release-proof"
 PORT = 18080
+COMPOSE_ENGINE = "unix:///var/run/docker.sock"
+QUOTA_IMAGE = "curlimages/curl:8.16.0@sha256:463eaf6072688fe96ac64fa623fe73e1dbe25d8ad6c34404a669ad3ce1f104b6"
+GITHUB_CORE_RESERVE = 20
+QUOTA_PROBE_SECONDS = 20
+CLEAN_INSTALL_RESERVE = 750
+GITHUB_ASSET_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+WORKER_LOOKUP = """
+const dns = require('node:dns').promises;
+Promise.all(process.argv.slice(1).map(async host =>
+    [host, (await dns.lookup(host, {all: true})).map(result => result.address)]
+)).then(results => console.log(JSON.stringify(Object.fromEntries(results)))).catch(() => process.exitCode = 1);
+"""
+# This launcher imports only the standard library before running the signed
+# file. In particular, an archived updater must import its own verified code.
+ASSET_LAUNCHER = r"""
+from http.client import HTTPSConnection
+import json
+import runpy
+import socket
+import ssl
+import sys
+import urllib.request
+
+bootstrap, certificate, port, encoded_routes, *args = sys.argv[1:]
+routes = frozenset(json.loads(encoded_routes))
+context = ssl.create_default_context(cafile=certificate)
+
+class LoopbackTLS(HTTPSConnection):
+    def connect(self):
+        stream = socket.create_connection(("127.0.0.1", int(port)), timeout=self.timeout)
+        try:
+            self.sock = context.wrap_socket(stream, server_hostname="github.com")
+        except BaseException:
+            stream.close()
+            raise
+
+class FixtureAssets(urllib.request.AbstractHTTPHandler):
+    handler_order = urllib.request.ProxyHandler.handler_order - 1
+
+    def https_open(self, request):
+        if request.get_method() != "GET" or request.full_url not in routes:
+            return None
+        response = self.do_open(LoopbackTLS, request)
+        if response.status != 200:
+            response.close()
+            raise urllib.error.URLError("release fixture did not return the exact asset")
+        return response
+
+build_opener = urllib.request.build_opener
+urllib.request.build_opener = lambda *handlers: build_opener(FixtureAssets(), *handlers)
+sys.argv = [bootstrap, *args]
+runpy.run_path(bootstrap, run_name="__main__")
+"""
+INSTALL_STAGES = frozenset((
+    "source_identity", "ownership", "preflight", "state", "component_build", "prepare_builder", "quiesce",
+    "dependencies", "local_artifact_verification", "owner_bootstrap", "runtime_capabilities",
+    "application_readiness", "default_preparation", "complete",
+))
+
+
+class AcceptanceError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@contextmanager
+def acceptance_phase(code):
+    try:
+        yield
+    except (AcceptanceError, ArtifactMetadataError):
+        raise
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, subprocess.SubprocessError, *PAYLOAD_PARSE_ERRORS):
+        raise AcceptanceError(code) from None
+
+
+def install_failure(state):
+    # Only emit known installer stages. The state message and command output
+    # can contain installation details, including the temporary password.
+    try:
+        with (state / "install-status.json").open("rb") as stream:
+            data = stream.read(4097)
+        if 0 < len(data) <= 4096:
+            status = release.decode_json(data, "installer status")
+            if isinstance(status, dict) and status.get("status") == "failed":
+                stage = status.get("stage")
+                if stage == "dependencies" and status.get("reason_code") == "dependency_unavailable":
+                    return "installer_dependency_unavailable"
+                if isinstance(stage, str) and stage in INSTALL_STAGES:
+                    return "installer_" + stage
+    except (OSError, ValueError):
+        pass
+    return "installer"
 
 
 def run(command, *, env=None, timeout=60, success=True):
@@ -28,6 +125,69 @@ def run(command, *, env=None, timeout=60, success=True):
     if success and result.returncode:
         raise ValueError("hosted acceptance command failed")
     return result
+
+
+def verify_github_dns(engine=None, worker=None):
+    with acceptance_phase("harness_github_resolver_unavailable"):
+        if worker is None:
+            resolutions = {
+                host: [row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)]
+                for host in GITHUB_ASSET_HOSTS
+            }
+        else:
+            # docker exec uses the Worker's mount and network namespaces.
+            raw = engine.call(["exec", worker, "node", "-e", WORKER_LOOKUP, *GITHUB_ASSET_HOSTS], timeout=15)
+            resolutions = json.loads(raw)
+        if not isinstance(resolutions, dict) or set(resolutions) != set(GITHUB_ASSET_HOSTS):
+            raise ValueError("missing GitHub resolver evidence")
+        addresses = []
+        for answers in resolutions.values():
+            if not isinstance(answers, list) or not answers:
+                raise ValueError("missing GitHub resolver answers")
+            for answer in answers:
+                if not isinstance(answer, str):
+                    raise ValueError("invalid GitHub resolver answer")
+                address = ip_address(answer)
+                addresses.append(getattr(address, "ipv4_mapped", None) or address)
+        if any(address.is_loopback for address in addresses):
+            raise AcceptanceError("harness_github_alias_leak")
+        if any(not address.is_global for address in addresses):
+            raise ValueError("GitHub resolver did not return public addresses")
+    print(f"harness_github_dns_ok resolver={'worker' if worker else 'host'}", flush=True)
+
+
+def read_core_quota(engine, network):
+    with acceptance_phase("github_api_quota_probe"):
+        raw = engine.call([
+            "run", "--rm", "--network", network, "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", QUOTA_IMAGE, "--disable", "--noproxy", "*", "--ipv4",
+            "--silent", "--fail", "--max-time", "10", "--max-filesize", "65536",
+            "https://api.github.com/rate_limit",
+        ], timeout=QUOTA_PROBE_SECONDS)
+        core = release.decode_json(raw.encode(), "GitHub rate limit")["resources"]["core"]
+        remaining, limit, reset = (core[key] for key in ("remaining", "limit", "reset"))
+        if (any(type(value) is not int for value in (remaining, limit, reset))
+                or not 0 <= remaining <= limit or reset <= 0):
+            raise ValueError("invalid anonymous GitHub core quota")
+        return remaining, reset
+
+
+def require_core_quota(engine, worker, reserve):
+    network = "container:" + worker if worker else "bridge"
+    egress = "worker_network_namespace" if worker else "isolated_docker_bridge"
+    remaining, reset = read_core_quota(engine, network)
+    if remaining >= GITHUB_CORE_RESERVE:
+        return
+    wait = max(0, reset - time.time()) + 1
+    if wait + reserve + QUOTA_PROBE_SECONDS <= engine.deadline - time.monotonic():
+        print(f"Waiting for anonymous GitHub core quota, remaining={remaining} reset={reset} egress={egress}",
+              flush=True)
+        time.sleep(wait)
+        remaining, reset = read_core_quota(engine, network)
+        if remaining >= GITHUB_CORE_RESERVE:
+            return
+    print(f"github_api_quota_exhausted remaining={remaining} reset={reset} egress={egress}", flush=True)
+    raise AcceptanceError("github_api_quota_exhausted")
 
 
 class Engine:
@@ -49,11 +209,18 @@ class Engine:
         item, = json.loads(self.call([kind, "inspect", identity]))
         return item
 
-    def install(self, bootstrap, *args, success=True):
-        result = run(["python3", "-I", str(bootstrap), *args], env=self.environment,
+    def install(self, bootstrap, *args, success=True, clean_state=None, quota_worker=None,
+                quota_reserve=CLEAN_INSTALL_RESERVE, asset_route=None):
+        verify_github_dns()
+        if quota_worker is not None:
+            verify_github_dns(self, quota_worker)
+        require_core_quota(self, quota_worker, quota_reserve)
+        bootstrap = bootstrap.absolute()
+        launcher = ["-c", ASSET_LAUNCHER, str(bootstrap), *asset_route] if asset_route else [str(bootstrap)]
+        result = run(["python3", "-I", *launcher, *args], env=self.environment,
                      timeout=self.remaining(), success=False)
         if (result.returncode == 0) != success:
-            raise ValueError("public installer returned an unexpected status")
+            raise AcceptanceError(install_failure(clean_state) if clean_state is not None else "installer")
         return result
 
 
@@ -71,6 +238,7 @@ def host_engine(target):
     if (os.geteuid() != 0 or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or target not in PLATFORMS):
         raise ValueError("acceptance requires a disposable native GitHub-hosted VM")
+    verify_github_dns()
     with tempfile.TemporaryDirectory(prefix="pandbox-release-", dir="/var/lib") as directory:
         work = Path(directory)
         release.protect_state_path(release.public_state_path(str(work / "state")))
@@ -83,14 +251,20 @@ def host_engine(target):
         environment["DOCKER_CONTEXT"] = CONTEXT
         with (work / "dockerd.log").open("xb") as log:
             process = subprocess.Popen(
-                ["dockerd", "--config-file", str(daemon_config), "--host", endpoint, "--mtu", "1400",
+                # The signed Compose graph mounts the standard socket even
+                # when the installer CLI targets the private Docker context.
+                ["dockerd", "--config-file", str(daemon_config), "--host", endpoint, "--host", COMPOSE_ENGINE,
+                 "--mtu", "1400",
                  "--data-root", str(work / "engine"), "--exec-root", str(work / "exec"),
                  "--pidfile", str(work / "dockerd.pid")],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=environment,
             )
             try:
                 end = time.monotonic() + 60
-                engine = Engine(environment, end + 1100)
+                deadline = end + 1100
+                if wall_deadline := os.environ.get("PANDBOX_ACCEPTANCE_DEADLINE"):
+                    deadline = min(deadline, time.monotonic() + int(wall_deadline) - time.time())
+                engine = Engine(environment, deadline)
                 while time.monotonic() < end and process.poll() is None:
                     try:
                         info = json.loads(engine.call(["info", "--format", "{{json .}}"], timeout=4))
@@ -101,6 +275,11 @@ def host_engine(target):
                 else:
                     raise ValueError("empty local Unix Docker Engine did not become ready")
                 verify_engine(engine, info, target)
+                socket_environment = {name: value for name, value in environment.items() if name != "DOCKER_CONTEXT"}
+                canonical_id = run(["docker", "--host", COMPOSE_ENGINE, "info", "--format", "{{.ID}}"],
+                                   env=socket_environment, timeout=engine.remaining(4)).stdout.decode().strip()
+                if not canonical_id or canonical_id != info["ID"]:
+                    raise ValueError("the Compose socket does not resolve to the isolated Engine")
                 yield engine, info["ID"], work
             finally:
                 process.terminate()
@@ -135,7 +314,9 @@ def verify_engine(engine, info, target):
 
 
 @contextmanager
-def asset_server(routes, certificate, key, *, port=443):
+def asset_server(routes, certificate, key):
+    hits = Counter()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             data = routes.get(self.path)
@@ -147,21 +328,25 @@ def asset_server(routes, certificate, key, *, port=443):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            hits[self.path] += 1
 
         def log_message(self, *_):
             return
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(certificate, key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield
+            yield server.server_port
         finally:
             server.shutdown()
             thread.join()
+        if hits != dict.fromkeys(routes, 1):
+            raise AcceptanceError("fixture_asset_hits")
+        print(f"harness_candidate_asset_hits={sum(hits.values())}", flush=True)
 
 
 @contextmanager
@@ -170,17 +355,5 @@ def route_assets(engine, work, routes):
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=github.com", "-addext", "subjectAltName=DNS:github.com",
          "-keyout", str(key), "-out", str(cert)], env=engine.environment)
-    trust = work / "fixture-trust.pem"
-    trust.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + cert.read_bytes())
-    hosts = Path("/etc/hosts")
-    original = hosts.read_bytes()
-    engine.environment["SSL_CERT_FILE"] = str(trust)
-    try:
-        hosts.write_bytes(b"127.0.0.1 github.com\n" + original)
-        if {entry[4][0] for entry in socket.getaddrinfo("github.com", 443)} != {"127.0.0.1"}:
-            raise ValueError("staged assets did not resolve to the loopback TLS server")
-        with asset_server(routes, cert, key):
-            yield
-    finally:
-        hosts.write_bytes(original)
-        del engine.environment["SSL_CERT_FILE"]
+    with asset_server(routes, cert, key) as port:
+        yield (str(cert), str(port), json.dumps(["https://github.com" + path for path in routes]))
