@@ -658,9 +658,9 @@ def compare_locks(tag):
     )
     with acceptance.host_engine(platform) as (engine, _, work):
         _, prior = acceptance.archived_baseline(work)
+        engine.call(["pull", "--platform", platform, prior.images["tool_worker"]], timeout=60)
         with candidate_registry(engine, routes):
             engine.call(["pull", "--platform", platform, candidate.images["tool_worker"]], timeout=60)
-        engine.call(["pull", "--platform", platform, prior.images["tool_worker"]], timeout=60)
         for name, selected in (("A", prior), ("B", candidate)):
             reference = selected.images["tool_worker"]
             image = engine.inspect("image", reference)
