@@ -93,6 +93,14 @@ def safe_worker_diagnostics(stderr):
         if not isinstance(value, dict):
             continue
         event = value.get("event", "")
+        if event in ("catalog_attempt_result", "catalog_failure_published"):
+            component = value.get("component_id")
+            code = value.get("error_code")
+            if component in ("codex", "claude", "gitlab-cli", "github-cli") and isinstance(code, str):
+                if re.fullmatch(r"[a-z_]{1,64}", code):
+                    status = value.get("http_status")
+                    status = status if type(status) is int and 100 <= status <= 599 else "-"
+                    print(f"Catalog {component} error_code={code} http_status={status}", flush=True)
         if event in ("artifact_attempt_failed", "environment_profile_artifact_attempt_failed",
                      "environment_profile_preparation_failed",
                      "artifact_claim", "materializer_check_failed"):
@@ -100,6 +108,16 @@ def safe_worker_diagnostics(stderr):
                       value.get("mise_stage", ""), value.get("mise_failure_kind", ""), value.get("mise_lock_issue", ""))
             if all(isinstance(item, str) and re.fullmatch(r"[a-z_]{0,64}", item) for item in fields):
                 codes.add(fields)
+            error = value.get("error")
+            if isinstance(error, str):
+                clues = {
+                    "no verified GitHub CLI archive was recorded for the target platform":
+                        "github_cli_platform_archive_unverified",
+                    "mise output exceeded its limit": "mise_output_limit",
+                }
+                for phrase, label in clues.items():
+                    if phrase in error:
+                        print("Mise lock evidence:", label, flush=True)
         failure = value.get("last_failure")
         if isinstance(failure, dict) and re.fullmatch(r"[a-z_]{1,64}", str(failure.get("code", ""))):
             codes.add(("worker_last_failure", "", failure["code"], "", "", ""))
@@ -132,9 +150,9 @@ print(JSON.stringify({
   work:{stage:profile?.work?.stage, code:profile?.work?.reason_code},
   unresolved:ids.find(id=>profile?.failure==="Versions could not be resolved for "+id),
   frozen:(slot.tools||[]).map(({id,version})=>({id,version})),
-  latest:d.tool_catalogs.find({"key.id":{$in:ids}},{key:1,latest:1,refresh:1}).limit(12).toArray()
-    .map(c=>({id:c.key.id,version:c.latest?.release?.version,phase:c.refresh?.phase,
-       code:c.refresh?.failure?.code,stage:c.refresh?.failure?.stage})),
+  latest:d.tool_catalogs.find({"key.component_id":{$in:ids}},{key:1,latest:1,refresh:1}).limit(12).toArray()
+    .map(c=>({id:c.key.component_id,version:c.latest?.release?.version,phase:c.refresh?.phase,
+       code:c.refresh?.failure?.code,stage:c.refresh?.failure?.stage,http:c.refresh?.failure?.http_status})),
   artifacts:d.tool_artifacts.find({$or:[{tool:{$in:ids}}, {_id:slot.workspace_build_key}]},
     {tool:1,version:1,stage:1,status:1,"last_failure.stage":1,"last_failure.code":1})
     .sort({updated_at:-1}).limit(12).toArray()
@@ -158,9 +176,11 @@ print(JSON.stringify({
     for item in data["frozen"]:
         print("Default frozen", safe(item.get("id"), identifier), safe(item.get("version"), version), flush=True)
     for item in data["latest"]:
+        http = item.get("http")
+        http = http if type(http) is int and 100 <= http <= 599 else "-"
         print("Default latest", safe(item.get("id"), identifier), safe(item.get("version"), version),
               "phase", safe(item.get("phase"), identifier), "failure", safe(item.get("stage"), identifier),
-              safe(item.get("code"), identifier), flush=True)
+              safe(item.get("code"), identifier), "http", http, flush=True)
     for item in data["artifacts"]:
         failure = item.get("last_failure") or {}
         print("Artifact", safe(item.get("tool"), identifier, "workspace"), safe(item.get("version"), version),
