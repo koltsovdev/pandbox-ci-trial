@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import re
 import socket
 import ssl
 import subprocess
@@ -197,20 +196,37 @@ def require_core_quota(engine, worker, reserve):
 
 
 def diagnostic_fields(value):
-    # Project structured codes and counters only. Messages, URLs, identities,
-    # command output and arbitrary nested values can carry secrets.
+    # Project only known structured fields. Messages, URLs, command output
+    # and arbitrary nested values can carry secrets.
     if not isinstance(value, dict):
         return {}
     fields = {}
+    code = r"[a-zA-Z][a-zA-Z0-9_-]{0,63}"
     for key in ("level", "event", "outcome", "status", "state", "stage", "code", "reason_code", "error_code",
-                "failure_class", "mise_stage", "mise_failure_kind", "mise_lock_issue", "component_id", "tool"):
+                "failure_class", "mise_stage", "mise_failure_kind", "mise_lock_issue", "component_id", "operation"):
         item = value.get(key)
-        if isinstance(item, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}", item):
+        if isinstance(item, str) and re.fullmatch(code, item):
             fields[key] = item
+    # diagnostics.ErrorAttrs bounds the original error chain to 12 causes.
+    # Docker JSON holds slog groups, while exported diagnostics can be flat.
+    for group in ("", *(f"cause_{index}" for index in range(12))):
+        nested = value.get(group)
+        prefix = group + "_" if group else ""
+        for key in ("error_type", "cause_code", "error_code", "reason_code", "failure_operation", "failure_reason"):
+            item = nested.get(key, value.get(prefix + key)) if isinstance(nested, dict) else value.get(prefix + key)
+            pattern = r"\*?[a-zA-Z_][a-zA-Z0-9_.]{0,95}" if key == "error_type" else code
+            if isinstance(item, str) and re.fullmatch(pattern, item):
+                fields[prefix + key] = item
     for key in ("attempt", "max_attempts", "duration_ms", "exit_code", "http_status", "queued_count", "failed_count",
-                "requested_revision", "completed_revision", "infrastructure_retries"):
+                "requested_revision", "completed_revision", "infrastructure_retries", "active_count", "priority"):
         item = value.get(key)
         if type(item) is int and 0 <= item < 2**53:
+            fields[key] = item
+    for key, pattern in (("operation_id", r"[a-f0-9]{32}"), ("artifact_key", r"[a-f0-9]{64}"),
+                         ("time", r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                  r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(pattern, item):
             fields[key] = item
     if type(value.get("timed_out")) is bool:
         fields["timed_out"] = value["timed_out"]
@@ -301,7 +317,9 @@ class Engine:
         verify_github_dns()
         if quota_worker is not None:
             verify_github_dns(self, quota_worker)
-        require_core_quota(self, quota_worker, quota_reserve)
+        # Restore uses the installed, verified archive and local pinned images.
+        if args[:1] != ("restore",):
+            require_core_quota(self, quota_worker, quota_reserve)
         bootstrap = bootstrap.absolute()
         launcher = ["-c", ASSET_LAUNCHER, str(bootstrap), *asset_route] if asset_route else [str(bootstrap)]
         try:

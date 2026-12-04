@@ -16,7 +16,7 @@ TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
 IDENTITY = re.compile(r"[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 EVENT = re.compile(r"preparation_(?:enqueue|claim|stage|slot_release|cpu_window)|catalog_attempt_result|"
                    r"capability_probe_[a-z0-9_]{1,48}|buildkit_[a-z0-9_]{1,48}|"
-                   r"environment_profile_publication|[a-z0-9_]{1,63}_failed|tool_worker_operation")
+                   r"environment_profile_publication|diagnostics_ready|[a-z0-9_]{1,63}_failed|tool_worker_operation")
 NUMBER_FIELDS = ("priority", "queue_wait_ms", "artifact_generation", "configured_concurrency",
                  "wall_ms", "usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "bytes",
                  "profile_revision", "generation", "active_count", "effective_concurrency")
@@ -78,6 +78,14 @@ def worker_events(engine, started):
         return {"complete": False, "code": "worker_lookup_failed", "events": []}
     if not re.fullmatch(r"[a-f0-9]{64}", found):
         return {"complete": False, "code": "worker_not_unique", "events": []}
+    identity = {}
+    try:
+        inspect = engine.call(["inspect", "--format", "{{.State.StartedAt}} {{.RestartCount}}", found], timeout=4)
+        timestamp, count = inspect.split()
+        if TIMESTAMP.fullmatch(timestamp) and re.fullmatch(r"[0-9]{1,5}", count):
+            identity = {"container_started_at": timestamp, "container_restart_count": int(count)}
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
 
     command = ["docker", "--context", CONTEXT, "logs", "--timestamps", "--since", started, found]
     events, overflow, invalid = [], 0, 0
@@ -115,7 +123,7 @@ def worker_events(engine, started):
             timeout.cancel()
         code = process.wait(timeout=3)
     return {"complete": code == 0 and overflow == 0 and invalid == 0,
-            "oversize_lines": overflow, "unrecorded_events": invalid, "events": events}
+            "oversize_lines": overflow, "unrecorded_events": invalid, "events": events, **identity}
 
 
 def snapshot(engine):
