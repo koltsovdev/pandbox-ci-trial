@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
@@ -117,6 +118,44 @@ def canonical_id(engine):
     return observed.stdout.strip() if observed.returncode == 0 else None
 
 
+def default_preparation(engine):
+    query = """
+const d = db.getSiblingDB("pandbox");
+const profile = d.environment_profiles.findOne({_id:"default"}, {status:1,desired:1,ready:1});
+const ids = ["codex","claude","gitlab-cli","github-cli"];
+const slot = profile?.desired || profile?.ready || {};
+print(JSON.stringify({
+  status:profile?.status,
+  frozen:(slot.tools||[]).map(({id,version})=>({id,version})),
+  latest:d.tool_catalogs.find({_id:{$in:ids}},{latest_version:1}).limit(4).toArray(),
+  artifacts:d.tool_artifacts.find({$or:[{tool:{$in:ids}}, {_id:slot.workspace_build_key}]},
+    {tool:1,version:1,stage:1,status:1,"last_failure.stage":1,"last_failure.code":1})
+    .sort({updated_at:-1}).limit(12).toArray()
+}));
+"""
+    try:
+        container, _ = release_acceptance.mongo(engine)
+        data = json.loads(release_acceptance.mongo_command(engine, container, query))
+    except Exception as error:
+        print(f"Default preparation readback unavailable: {type(error).__name__}", flush=True)
+        return
+    identifier = r"[a-z][a-z0-9_-]{0,63}"
+    version = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]{1,32})?"
+
+    def safe(item, pattern, default="-"):
+        return item if isinstance(item, str) and re.fullmatch(pattern, item) else default
+
+    print(f"Default profile status {safe(data.get('status'), identifier)}", flush=True)
+    for field, key, value in (("frozen", "id", "version"), ("latest", "_id", "latest_version")):
+        for item in data[field]:
+            print(f"Default {field} {safe(item.get(key), identifier)} {safe(item.get(value), version)}", flush=True)
+    for item in data["artifacts"]:
+        failure = item.get("last_failure") or {}
+        print("Artifact", safe(item.get("tool"), identifier, "workspace"), safe(item.get("version"), version),
+              "status", safe(item.get("status"), identifier), "stage", safe(item.get("stage"), identifier),
+              "failure", safe(failure.get("stage"), identifier), safe(failure.get("code"), identifier), flush=True)
+
+
 def exercise(signed, platform, mode):
     run_original = release_host.run
     popen_original = subprocess.Popen
@@ -146,7 +185,10 @@ def exercise(signed, platform, mode):
                 yield engine, engine_id, work
             except Exception:
                 safe_install_status(work)
+                default_preparation(engine)
                 raise
+            else:
+                default_preparation(engine)
 
     try:
         with (patch.object(release_host, "run", run), patch.object(release_host.subprocess, "Popen", popen),
@@ -170,6 +212,13 @@ def main():
     token = os.environ.pop("GITHUB_TOKEN")
     with TemporaryDirectory(prefix="pandbox-smoke-inputs-") as temp:
         root = Path(temp)
+        if os.environ["CANDIDATE_VERSION"] == "v0.1.0":
+            assets, _ = release_acceptance.archived_baseline(root)
+            signed = SimpleNamespace(tag=SimpleNamespace(version="v0.1.0"), assets=assets, read=assets.__getitem__)
+            print("Verified four pinned published v0.1.0 ARM64 assets", flush=True)
+            exercise(signed, os.environ["PLATFORM"], os.environ["MODE"])
+            return
+        assert os.environ["CANDIDATE_VERSION"] == TAG.version
         stage(root, token)
         # The trial token cannot list production artifacts. Use the authenticated metadata
         # captured when the exact hash-pinned ZIPs were copied into the trial draft.
