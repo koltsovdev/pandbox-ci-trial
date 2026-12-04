@@ -24,7 +24,7 @@ from release_build import PLATFORMS, REPOSITORIES, bounded_file, json_bytes
 from release_bundle import SignedRelease, seal
 from release_ci import exact_ci
 from release_crypto import approved_anchor, derive_public_key
-from release_host import AcceptanceError, run
+from release_host import AcceptanceError, host_engine, run
 import release_native
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, read_image
 from release_payload import sha256
@@ -33,9 +33,9 @@ from release_tag import ReleaseTag, git, revision
 
 TRIAL = "koltsovdev/pandbox-ci-trial"
 TRIAL_ID = 1479775932
-TRIAL_TAG = "v0.0.0-trial-1979-2"
-COMPOSITE = "e3429112f654f5826fd867c1db6eecabd6c4cd2e"
-TREE = "0537608bebc7c61aa463af3c22817b5fb368ecde"
+TRIAL_TAG = "v0.0.0-trial-1979-3"
+COMPOSITE = "3ab2ee789c80cf32658b8f13e9c5333a80becb42"
+TREE = "62e9da9cb83aee203492a5c177c042e23afaa5fb"
 FROZEN = "30a629704eba8dc168a9f3888031c355d0a0d685"
 POLICY = "09940226db5b357b0ddc91bf7f3e61445633bc1c8e389a2b741d6186df2753cb"
 WORK = Path(os.environ["RUNNER_TEMP"])
@@ -92,159 +92,32 @@ def audit(tag, platform):
         stream.write("receipt_sha256=" + sha256(data) + "\n")
 
 
-def routes_from(closed):
-    routes = {}
-    for role, closure in closed.items():
-        leaf = Descriptor.parse(closure["manifest"], IMAGE_TYPES, MAX_JSON_BYTES)
-        image = read_image(STORE, leaf, "linux/arm64")
-        actual = image.closure()
-        if actual != closure:
-            raise ValueError("trial registry image differs from native audit")
-        for kind, descriptors in (("manifests", [leaf]), ("blobs", [image.config, *image.layers])):
-            for item in descriptors:
-                ns = REPOSITORIES[role].removeprefix("ghcr.io/")
-                routes[f"/v2/{ns}/{kind}/{item.digest}"] = item
-    return routes
-
-
-@contextmanager
-def candidate_registry(engine, routes):
-    class Handler(BaseHTTPRequestHandler):
-        def reply(self, send_body):
-            if self.path in ("/v2", "/v2/"):
-                self.send_response(200)
-                self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            item = routes.get(self.path)
-            if item is None:
-                self.send_error(404)
-                return
-            with STORE.open(item) as stream:
-                self.send_response(200)
-                self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                self.send_header("Content-Type", item.media_type if "/manifests/" in self.path else "application/octet-stream")
-                self.send_header("Docker-Content-Digest", item.digest)
-                self.send_header("Content-Length", str(item.size))
-                self.end_headers()
-                if send_body:
-                    shutil.copyfileobj(stream, self.wfile, 1024 * 1024)
-
-        def do_GET(self):
-            self.reply(True)
-
-        def do_HEAD(self):
-            self.reply(False)
-
-        def log_message(self, *_):
-            pass
-
-    assert not REGISTRY_CERT.exists()
-    cert, key = WORK / "registry-cert.pem", WORK / "registry-key.pem"
-    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=ghcr.io", "-addext", "subjectAltName=DNS:ghcr.io",
-         "-keyout", str(key), "-out", str(cert)], env=engine.environment)
+def negative():
     hosts = Path("/etc/hosts")
-    original = hosts.read_bytes()
-    with ThreadingHTTPServer(("127.0.0.2", 443), Handler) as server:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(cert, key)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
+    previous = hosts.read_bytes()
+    service = ["systemctl", "show", "docker.service", "--property=MainPID", "--value"]
+    daemon = subprocess.check_output(service, timeout=10)
+    try:
+        hosts.write_bytes(b"127.0.0.1 github.com\n" + previous)
         try:
-            REGISTRY_CERT.mkdir(parents=True)
-            shutil.copyfile(cert, REGISTRY_CERT / "ca.crt")
-            hosts.write_bytes(b"127.0.0.2 ghcr.io\n" + original)
-            assert {entry[4][0] for entry in socket.getaddrinfo("ghcr.io", 443)} == {"127.0.0.2"}
-            yield
-        finally:
-            hosts.write_bytes(original)
-            shutil.rmtree(REGISTRY_CERT)
-            server.shutdown()
-            thread.join()
-
-
-def restore(tag):
-    global STORE
-    tar_root = WORK / "downloads"
-    native_root = WORK / "native-receipts"
-    artifacts = {}
-    for platform in PLATFORMS:
-        arch = platform.split("/")[1].upper()
-        artifacts[platform] = {
-            "id": int(os.environ["NATIVE_ID_" + arch]),
-            "digest": "sha256:" + os.environ["NATIVE_DIGEST_" + arch],
-            "receipt_sha256": os.environ["NATIVE_RECEIPT_" + arch],
-            "name": artifact_name("native", tag, platform),
-        }
-    native_downloads(tar_root, native_root, tag, json.dumps(artifacts))
-    arm = native_root / artifacts["linux/arm64"]["name"]
-    STORE = Layout(arm / "staging")
-    audit_receipt = json.loads((arm / "native-receipt.json").read_bytes())
-    routes = routes_from(audit_receipt["oci"])
-    key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ed25519"])
-    prod_anchor, trial_anchor = approved_anchor(), derive_public_key(key)
-    staged = WORK / "fixture-signed"
-    with patch("release_bundle.approved_anchor", return_value=trial_anchor):
-        seal(PROOF, tag, native_root, staged, key, artifacts)
-    receipt = json.loads((staged / "signed-release.json").read_bytes())
-    signed = SignedRelease(staged, tag, receipt, receipt["assets"], receipt["bundle_sha256"])
-    exact_clean = acceptance.clean_install
-
-    def clean_then_extend(engine, work, state, version, bootstrap, **kwargs):
-        assert sha256(bootstrap) == acceptance.BASELINE["install.py"]
-        result = exact_clean(engine, work, state, version, bootstrap, **kwargs)
-        saved = state / "public/install.py"
-        source = saved.read_bytes()
-        expected = repr((prod_anchor.hex(),)).encode("ascii")
-        fixture = repr((prod_anchor.hex(), trial_anchor.hex())).encode("ascii")
-        assert source == bootstrap and source.count(expected) == 1
-        saved.write_bytes(source.replace(expected, fixture, 1))
-        print("Exact archived v0.1.0 install passed. Extended only the saved trust tuple for maintenance.", flush=True)
-        original_install = engine.install
-
-        def install(bootstrap, *args, **options):
-            started = time.monotonic()
-            if args[0] == "update":
-                with candidate_registry(engine, routes):
-                    result = original_install(bootstrap, *args, **options)
-            else:
-                result = original_install(bootstrap, *args, **options)
-            print(f"Installer {args[0]} completed after {time.monotonic() - started:.1f} s", flush=True)
-            return result
-
-        engine.install = install
-        return result
-
-    real_staged = acceptance.staged_candidate
-
-    def signed_trial(candidate, platform):
-        with patch("release_acceptance.approved_anchor", return_value=trial_anchor):
-            return real_staged(candidate, platform)
-
-    print("Fixture signing anchor SHA-256", sha256(trial_anchor), flush=True)
-    with patch("release_acceptance.staged_candidate", side_effect=signed_trial), \
-         patch("release_acceptance.clean_install", side_effect=clean_then_extend):
-        result = acceptance.restore(signed)
-    result |= {"composite": tag.source, "tree": tag.tree, "policy_sha256": POLICY,
-               "signed_bundle_sha256": signed.bundle_sha256, "native": artifacts,
-               "fixture_anchor_sha256": sha256(trial_anchor), "baseline_assets": acceptance.BASELINE,
-               "candidate_oci": audit_receipt["oci"]}
-    (WORK / "restore-proof.json").write_bytes(json_bytes(result))
-    print("Exact ARM64 update and cutoff restore passed", flush=True)
+            with host_engine("linux/arm64"):
+                raise AssertionError("The old alias passed admission")
+        except AcceptanceError as error:
+            if error.code != "harness_github_alias_leak":
+                raise
+            print(f"Expected pre-daemon refusal {error.code}", flush=True)
+    finally:
+        hosts.write_bytes(previous)
+    assert daemon == subprocess.check_output(service, timeout=10)
+    print("The stock daemon PID was unchanged", flush=True)
 
 
 if __name__ == "__main__":
     tag = admission()
     step = sys.argv[1]
-    try:
-        if step == "policy":
-            preflight()
-        elif step in ("build", "audit"):
-            {"build": build, "audit": audit}[step](tag, sys.argv[2])
-        elif step == "restore":
-            restore(tag)
-    except AcceptanceError as error:
-        sys.exit(f"Native trial failed: {error.code}")
+    if step == "policy":
+        preflight()
+    elif step == "negative":
+        negative()
+    else:
+        {"build": build, "audit": audit}[step](tag, sys.argv[2])
