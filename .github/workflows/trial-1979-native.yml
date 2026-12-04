@@ -1,41 +1,24 @@
-name: Trial 1979 scoped asset candidate builds and negative control
+name: Trial 1979 scoped asset acceptance
 on:
   push:
-    tags: [v0.0.0-trial-1979-3]
+    branches: [diag/1979-scoped-acceptance]
 permissions: {}
-concurrency:
-  group: trial-1979-native
-  cancel-in-progress: false
 env:
-  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64
+  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,BUILD_RUN_ID,BUILD_TAG_OBJECT,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64,TRIAL_MODE,TRIAL_PLATFORM
+  BUILD_RUN_ID: '47255738882'
+  BUILD_TAG_OBJECT: '30e1ca900cd612af69d78590d12836bba1a35c7f'
+  NATIVE_ID_AMD64: '15803989145'
+  NATIVE_ID_ARM64: '15804945564'
+  NATIVE_DIGEST_AMD64: '6998a2634cf35a4530d9f8f879084f3fcf237b9d846cccce56a403f6225b9d7a'
+  NATIVE_DIGEST_ARM64: 'ee2bb7fa6b319b68028bf3fdef99b75aa30c1e49fbed67ba40a19f71e18ef7b3'
+  NATIVE_RECEIPT_AMD64: '7a5ad5deebbee355f4d8ae8fef648196854056da047704e0785b9a138112bb8e'
+  NATIVE_RECEIPT_ARM64: 'a59e0ca829fa8ef16fab102cfa043bb079854bd6d1bb26be77112080f741be79'
 jobs:
-  policy:
+  acceptance:
     if: github.repository_id == '1479775932'
-    environment: release-audit
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the exact wrapper and candidate
-        run: |
-          git init --quiet
-          git -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_REF"
-          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
-          git update-ref "$GITHUB_REF" "$(git rev-parse FETCH_HEAD)"
-          git init --quiet candidate
-          git -C candidate -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git 3ab2ee789c80cf32658b8f13e9c5333a80becb42
-          git -C candidate -c advice.detachedHead=false checkout --detach FETCH_HEAD
-      - name: Check the stored audit policy SHA-256 before using native runners
-        env:
-          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
-        run: python3 -B trial_1979_native.py policy
-  native:
-    if: github.repository_id == '1479775932'
-    needs: policy
-    environment: release-audit
+    name: ${{ matrix.mode }} ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
@@ -43,75 +26,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux/amd64
+          - mode: smoke
+            platform: linux/amd64
             arch: amd64
             runner: ubuntu-24.04
-          - platform: linux/arm64
+          - mode: smoke
+            platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
-    outputs:
-      id_amd64: ${{ steps.pin.outputs.id_amd64 }}
-      id_arm64: ${{ steps.pin.outputs.id_arm64 }}
-      digest_amd64: ${{ steps.pin.outputs.digest_amd64 }}
-      digest_arm64: ${{ steps.pin.outputs.digest_arm64 }}
-      receipt_amd64: ${{ steps.pin.outputs.receipt_amd64 }}
-      receipt_arm64: ${{ steps.pin.outputs.receipt_arm64 }}
+          - mode: restore
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
-      - name: Check out the exact wrapper and candidate
+      - name: Check out the wrapper and exact candidate
         run: |
+          printf 'PANDBOX_ACCEPTANCE_DEADLINE=%s\n' "$(( $(date +%s) + 1470 ))" >> "$GITHUB_ENV"
           git init --quiet
-          git -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_REF"
+          git -c credential.helper= fetch --depth 1 https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_SHA"
           git -c advice.detachedHead=false checkout --detach FETCH_HEAD
-          git update-ref "$GITHUB_REF" "$(git rev-parse FETCH_HEAD)"
           git init --quiet candidate
           git -C candidate -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git 3ab2ee789c80cf32658b8f13e9c5333a80becb42
           git -C candidate -c advice.detachedHead=false checkout --detach FETCH_HEAD
-      - name: Prepare the pinned native BuildKit
-        run: |
-          image=$(python3 -B candidate/deploy/release.py buildkit-image)
-          docker buildx create --driver docker-container --driver-opt "image=$image" --name trial-1979-scoped
-      - name: Build the exact composite with the production recipes
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          BUILDER: trial-1979-scoped
-          PLATFORM: ${{ matrix.platform }}
-        run: python3 -B trial_1979_native.py build "$PLATFORM"
-      - id: audit
-        name: Verify the exact OCI closure and source assets with the production audit code
-        env:
-          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
-          PLATFORM: ${{ matrix.platform }}
-        run: python3 -B trial_1979_native.py audit "$PLATFORM"
-      - id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: release-native-linux-${{ matrix.arch }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/audited
-          compression-level: 0
-          if-no-files-found: error
-      - id: pin
+          artifact-ids: '${{ env.NATIVE_ID_AMD64 }},${{ env.NATIVE_ID_ARM64 }}'
+          run-id: ${{ env.BUILD_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/downloads
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Run the production acceptance helper
         env:
-          ARCH: ${{ matrix.arch }}
-          UPLOADED_ID: ${{ steps.upload.outputs.artifact-id }}
-          UPLOADED_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-          RECEIPT: ${{ steps.audit.outputs.receipt_sha256 }}
+          TRIAL_MODE: ${{ matrix.mode }}
+          TRIAL_PLATFORM: ${{ matrix.platform }}
         run: |
-          printf 'id_%s=%s\ndigest_%s=%s\nreceipt_%s=%s\n'             "$ARCH" "$UPLOADED_ID" "$ARCH" "$UPLOADED_DIGEST" "$ARCH" "$RECEIPT" >> "$GITHUB_OUTPUT"
-  negative:
-    if: github.repository_id == '1479775932'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the exact wrapper and candidate
-        run: |
-          git init --quiet
-          git -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_REF"
-          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
-          git update-ref "$GITHUB_REF" "$(git rev-parse FETCH_HEAD)"
-          git init --quiet candidate
-          git -C candidate -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git 3ab2ee789c80cf32658b8f13e9c5333a80becb42
-          git -C candidate -c advice.detachedHead=false checkout --detach FETCH_HEAD
-      - name: Refuse the old github.com alias before starting the Engine
-        run: sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_native.py negative
+          sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_scoped_acceptance.py "$TRIAL_MODE" "$TRIAL_PLATFORM"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/acceptance-proof.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scoped-${{ matrix.mode }}-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-proof.json
+          if-no-files-found: error
