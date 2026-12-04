@@ -114,6 +114,7 @@ def safe_worker_diagnostics(stderr):
                     "no verified GitHub CLI archive was recorded for the target platform":
                         "github_cli_platform_archive_unverified",
                     "mise output exceeded its limit": "mise_output_limit",
+                    "API rate limit exceeded": "github_api_rate_limit_exceeded",
                 }
                 for phrase, label in clues.items():
                     if phrase in error:
@@ -137,6 +138,24 @@ def canonical_id(engine):
     observed = subprocess.run(["docker", "--host", CANONICAL, "info", "--format", "{{.ID}}"], env=env,
                               capture_output=True, text=True, check=False, timeout=8)
     return observed.stdout.strip() if observed.returncode == 0 else None
+
+
+def github_rate_limit(scope, command=(), env=None):
+    try:
+        result = subprocess.run(
+            [*command, "curl", "--disable", "--noproxy", "*", "--max-time", "10", "--silent",
+             "--write-out", "\n%{http_code}", "https://api.github.com/rate_limit"],
+            env=env, capture_output=True, timeout=15, check=True,
+        )
+        body, raw_status = result.stdout.rsplit(b"\n", 1)
+        core = json.loads(body)["resources"]["core"]
+        status = int(raw_status)
+        values = {key: core[key] for key in ("limit", "remaining", "reset")}
+        if not all(type(value) is int and value >= 0 for value in values.values()):
+            raise ValueError("unexpected rate-limit response")
+        print(f"GitHub anonymous core ({scope}) HTTP {status}: {values}", flush=True)
+    except Exception as error:
+        print(f"GitHub anonymous core ({scope}) unavailable: {type(error).__name__}", flush=True)
 
 
 def default_preparation(engine):
@@ -188,6 +207,8 @@ print(JSON.stringify({
               "failure", safe(failure.get("stage"), identifier), safe(failure.get("code"), identifier), flush=True)
     try:
         worker = release_acceptance.running_image(engine, "tool-worker")["Id"]
+        github_rate_limit("worker after install", ["docker", "--context", release_host.CONTEXT, "exec", worker],
+                          engine.environment)
         command = ["docker", "--context", release_host.CONTEXT, "logs", "--tail", "150", worker]
         logs = release_host.run(command, env=engine.environment, timeout=10, success=False)
         safe_worker_diagnostics(logs.stdout + logs.stderr)
@@ -249,6 +270,7 @@ def exercise(signed, platform, mode):
 def main():
     assert os.environ["GITHUB_REPOSITORY_ID"] == "1479775932"
     token = os.environ.pop("GITHUB_TOKEN")
+    github_rate_limit("host before install")
     with TemporaryDirectory(prefix="pandbox-smoke-inputs-") as temp:
         root = Path(temp)
         if os.environ["CANDIDATE_VERSION"] == "v0.1.0":

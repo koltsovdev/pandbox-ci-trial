@@ -6,8 +6,8 @@ permissions: {}
 jobs:
   smoke:
     if: github.repository_id == '1479775932'
-    name: Canonical socket / ${{ matrix.version }} / linux/arm64
-    runs-on: ubuntu-24.04-arm
+    name: Canonical socket and anonymous rate limits / ${{ matrix.version }} / linux/amd64
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        version: [v0.1.0, v0.1.1]
+        version: [v0.1.1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,7 +29,7 @@ jobs:
       - name: Verify draft input pins and run the exact release smoke
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PLATFORM: linux/arm64
+          PLATFORM: linux/amd64
           MODE: canonical
           CANDIDATE_VERSION: ${{ matrix.version }}
         run: |
