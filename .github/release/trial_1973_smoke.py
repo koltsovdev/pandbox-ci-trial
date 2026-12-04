@@ -74,8 +74,39 @@ def safe_install_status(work):
         item = value.get(key)
         if isinstance(item, str) and re.fullmatch(r"[a-z_]{1,64}", item):
             print(f"Installer {key}={item}", flush=True)
-    if value.get("message") == "managed dependencies did not become healthy":
+    if value.get("message") in ("managed dependencies did not become healthy", "required tool warmup failed",
+                                "tool builder is not ready", "Default profile was not confirmed Ready",
+                                "the tool worker cannot reach the private Manager confirmation socket"):
         print(value["message"], flush=True)
+
+
+def safe_worker_diagnostics(stderr):
+    codes = set()
+    for raw in stderr[-512 * 1024:].splitlines():
+        if b"{" not in raw:
+            continue
+        try:
+            value = json.loads(raw[raw.index(b"{"):])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        event = value.get("event", "")
+        if event in ("artifact_attempt_failed", "environment_profile_artifact_attempt_failed",
+                     "artifact_claim", "materializer_check_failed"):
+            fields = (event, value.get("stage", ""), value.get("reason_code", ""))
+            if all(isinstance(item, str) and re.fullmatch(r"[a-z_]{0,64}", item) for item in fields):
+                codes.add(fields)
+        failure = value.get("last_failure")
+        if isinstance(failure, dict) and re.fullmatch(r"[a-z_]{1,64}", str(failure.get("code", ""))):
+            codes.add(("worker_last_failure", "", failure["code"]))
+    for event, stage, reason in sorted(codes):
+        print(f"Worker event={event} stage={stage} reason_code={reason}", flush=True)
+    for clue in (b"default environment preparation failed", b"no space left on device", b"context deadline exceeded",
+                 b"operation not permitted", b"cgroup", b"dial tcp", b"manifest unknown",
+                 b"authorization required", b"buildx", b"duration exceeded"):
+        if clue in stderr.lower():
+            print("Installer stderr contains fixed clue:", clue.decode(), flush=True)
 
 
 def canonical_id(engine):
@@ -95,6 +126,8 @@ def exercise(signed, platform, mode):
         result = run_original(command, **kwargs)
         if command[:2] == ["python3", "-I"]:
             print(f"Exact installer return code {result.returncode}", flush=True)
+            if result.returncode:
+                safe_worker_diagnostics(result.stderr)
         return result
 
     def popen(command, *args, **kwargs):
