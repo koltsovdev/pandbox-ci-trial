@@ -240,6 +240,34 @@ def trial_registry(routes):
                 thread.join()
 
 
+def report_default_preparation(engine):
+    query = """
+const d = db.getSiblingDB('pandbox');
+const ids = ['codex','claude','gitlab-cli','github-cli'];
+const p = d.environment_profiles.findOne({_id:'default'});
+const desired = p?.desired || p?.ready || {};
+const version = value => typeof value === 'string' && /^[0-9]+\\.[0-9]+\\.[0-9]+$/.test(value) ? value : null;
+const code = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(value) ? value : null;
+const failure = value => ({stage:code(value?.stage),code:code(value?.code),
+    http:Number.isInteger(value?.http_status) && value.http_status >= 100 && value.http_status <= 599 ? value.http_status : null});
+const catalog = d.tool_catalogs.find({'key.component_id':{$in:ids}}).limit(12).toArray();
+const artifacts = d.tool_artifacts.find({$or:[{tool:{$in:ids}},{_id:desired.workspace_build_key}]}).sort({updated_at:-1}).limit(12).toArray();
+print(JSON.stringify({status:code(p?.status), stage:code(p?.work?.stage), reason:code(p?.work?.reason_code),
+    frozen:(desired.tools||[]).filter(t=>ids.includes(t.id)).map(t=>({id:t.id,version:version(t.version)})),
+    catalog:catalog.map(c=>({id:c.key.component_id, version:version(c.latest?.release?.version), failure:failure(c.refresh?.failure)})),
+    artifacts:artifacts.map(a=>({id:ids.includes(a.tool)?a.tool:'workspace',version:version(a.version),
+        status:code(a.status),stage:code(a.stage),failure:failure(a.last_failure)}))}));
+"""
+    try:
+        worker = acceptance.running_image(engine, "tool-worker")["Id"]
+        verify_github_dns(engine, worker)
+        container, _ = acceptance.mongo(engine)
+        raw = acceptance.mongo_command(engine, container, query)
+        print("Default profile diagnostic", json.dumps(json.loads(raw)), flush=True)
+    except (AcceptanceError, ValueError, subprocess.SubprocessError) as error:
+        print("Default profile diagnostic unavailable", type(error).__name__, flush=True)
+
+
 def exercise(tag, platform, mode):
     signed, artifacts, audit, routes, trial_anchor = candidate_inputs(tag)
     proxy_routes(routes, platform)
@@ -263,7 +291,12 @@ def exercise(tag, platform, mode):
         def clean(engine, work, state, version, bootstrap, **options):
             if version == tag.version:
                 with route_candidate():
-                    return exact_clean(engine, work, state, version, bootstrap, **options)
+                    try:
+                        return exact_clean(engine, work, state, version, bootstrap, **options)
+                    except AcceptanceError as error:
+                        if error.code == "installer_default_preparation":
+                            report_default_preparation(engine)
+                        raise
 
             assert sha256(bootstrap) == acceptance.BASELINE["install.py"]
             result = exact_clean(engine, work, state, version, bootstrap, **options)
