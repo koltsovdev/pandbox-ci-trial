@@ -15,7 +15,7 @@ import sys
 from threading import Thread
 import time
 import tomllib
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +60,7 @@ class TrialTag(ReleaseTag):
 
 def admission():
     assert os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
-    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-b-smokes"
+    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-b-amd64-url"
     assert revision(HERE, "HEAD") == os.environ["GITHUB_SHA"]
     ref = "refs/tags/" + TRIAL_TAG
     assert revision(HERE, ref) == "69af57e63de11854480c5ee7a37852e5cab6949a"
@@ -140,21 +140,25 @@ def proxy_routes(platform):
 def candidate_registry(engine, routes):
     class Handler(BaseHTTPRequestHandler):
         def reply(self, send_body):
-            if self.path in ("/v2", "/v2/"):
+            path = unquote(urlsplit(self.path).path)
+            if path in ("/v2", "/v2/"):
                 self.send_response(200)
                 self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            route = routes.get(self.path)
+            route = routes.get(path)
             if route is None:
+                if re.fullmatch(r"/v2/(?:koltsovdev/pandbox/[a-z-]+|tecnativa/docker-socket-proxy)/"
+                                r"(?:manifests|blobs)/[a-zA-Z0-9_.:-]{1,135}", path):
+                    print("Trial transport missing exact path", path, flush=True)
                 self.send_error(404)
                 return
             store, item = route
             with store.open(item) as stream:
                 self.send_response(200)
                 self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
-                self.send_header("Content-Type", item.media_type if "/manifests/" in self.path else "application/octet-stream")
+                self.send_header("Content-Type", item.media_type if "/manifests/" in path else "application/octet-stream")
                 self.send_header("Docker-Content-Digest", item.digest)
                 self.send_header("Content-Length", str(item.size))
                 self.end_headers()
