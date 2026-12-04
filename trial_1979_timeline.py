@@ -11,7 +11,8 @@ import subprocess
 from threading import Event, Thread, Timer
 
 from release_host import CONTEXT, INSTALL_STAGES, PROJECT, diagnostic_fields, diagnostic_json, install_status, run
-from trial_1979_stall_dump import capture_goroutines, stalled_phase, timestamp
+from trial_1979_dispatch_snapshot import capture_replay
+from trial_1979_stall_dump import stalled_phase, timestamp
 
 
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
@@ -95,12 +96,23 @@ function sample() {
 """
 
 STATE_SAMPLES = STATE_QUERY + """
-for (let n = 0; n < 1300; ++n) {
-  const value = sample();
-  print("PANDBOX_WORKER_STATE " + JSON.stringify(value));
-  const {profile, at, until} = value;
-  if (profile && profile.status === "ready" && profile.ready && profile.ready.workspace_build_key) break;
-  sleep(Math.max(0, 500 - (until - at)));
+for (let n = 0; n < 6500; ++n) {
+  const at = new Date();
+  const worker = dbx.getCollection("tool_worker_state").findOne({_id:"tool-worker"}, {
+    _id:0,preparation_revision:1,"preparation_slots.kind":1,"preparation_slots.lease_until":1
+  });
+  if (worker) {
+    const revision = Number(worker.preparation_revision ?? 0);
+    const slot_kinds = (worker.preparation_slots ?? []).filter(s => s.lease_until > at).map(s => s.kind);
+    print("PANDBOX_SLOT_REV " + JSON.stringify({at,revision,slot_kinds}));
+  }
+  if (n % 5 === 0) {
+    const value = sample();
+    print("PANDBOX_WORKER_STATE " + JSON.stringify(value));
+    const profile = value.profile;
+    if (profile && profile.status === "ready" && profile.ready && profile.ready.workspace_build_key) break;
+  }
+  sleep(Math.max(0, 100 - (new Date() - at)));
 }
 """
 
@@ -325,7 +337,7 @@ def pre_signal_observation(engine):
         return {"capture": "unavailable", "code": "mongo_observation_failed"}
 
 
-def state_observations(engine, state, stop, samples, maybe_capture):
+def state_observations(engine, state, stop, samples, revision_samples, maybe_capture):
     # Start one read-only shell after the installer reaches its owned Mongo.
     while not stop.is_set():
         if install_status(state).get("stage") in ("application_readiness", "default_preparation"):
@@ -348,6 +360,16 @@ def state_observations(engine, state, stop, samples, maybe_capture):
                 line = process.stdout.readline(MAX_LINE)
                 if not line:
                     break
+                revision_prefix = b"PANDBOX_SLOT_REV "
+                if line.startswith(revision_prefix):
+                    row = diagnostic_json(line.removeprefix(revision_prefix))
+                    if (isinstance(row, dict) and TIMESTAMP.fullmatch(row.get("at") or "")
+                            and type(row.get("revision")) is int and 0 <= row["revision"] < 2**53):
+                        kinds = [k for k in row.get("slot_kinds", []) if isinstance(k, str)
+                                 and re.fullmatch(r"[a-z_]{1,40}", k)]
+                        revision_samples.append({"time": row["at"], "preparation_revision": row["revision"],
+                                                 "slot_kinds": kinds})
+                    continue
                 prefix = b"PANDBOX_WORKER_STATE "
                 if line.startswith(prefix):
                     value = diagnostic_json(line.removeprefix(prefix))
@@ -372,14 +394,11 @@ def capture_install(engine, state, output, source, platform):
     started = utc_now()
     markers = [{"time": started, "event": "install_started"}]
     stop = Event()
-    dump_path = output.with_name("worker-stall-goroutines.json")
-    dump_threads = []
+    replay_threads, replay_snapshots = [], {}
     idle_since = idle_phase = previous_sample = None
 
     def maybe_capture(sample):
         nonlocal idle_since, idle_phase, previous_sample
-        if dump_threads:
-            return
         status = install_status(state)
         phase = (stalled_phase(sample) if status.get("stage") == "default_preparation"
                  and status.get("status") == "running" else None)
@@ -388,12 +407,19 @@ def capture_install(engine, state, output, source, platform):
                 or (now - previous_sample).total_seconds() > 1.5):
             idle_since, idle_phase = now, phase
         previous_sample = now
-        if phase is not None and (now - idle_since).total_seconds() >= 30:
+        if phase is not None and phase not in replay_snapshots and (now - idle_since).total_seconds() >= 30:
             since = utc_now()
-            markers.append({"event": "stall_dump_trigger", "time": since, "phase": phase,
+            markers.append({"event": "stall_replay_trigger", "time": since, "phase": phase,
                             "idle_since": idle_since.isoformat(), "observation": sample["time"]})
-            thread = Thread(target=capture_goroutines, args=(engine, since, phase, dump_path, pre_signal_observation))
-            dump_threads.append(thread)
+            replay_snapshots[phase] = {"capture": "in_progress"}
+
+            def observe_replay():
+                replay_snapshots[phase] = capture_replay(engine)
+                print("Trial stall replay", phase, replay_snapshots[phase]["capture"],
+                      "matched", replay_snapshots[phase].get("matched"), flush=True)
+
+            thread = Thread(target=observe_replay)
+            replay_threads.append(thread)
             thread.start()
 
     def monitor():
@@ -408,8 +434,8 @@ def capture_install(engine, state, output, source, platform):
             stop.wait(0.15)
 
     observer = Thread(target=monitor)
-    samples = []
-    sampler = Thread(target=state_observations, args=(engine, state, stop, samples, maybe_capture))
+    samples, revisions = [], []
+    sampler = Thread(target=state_observations, args=(engine, state, stop, samples, revisions, maybe_capture))
     observer.start()
     sampler.start()
     outcome = "failed"
@@ -420,19 +446,20 @@ def capture_install(engine, state, output, source, platform):
         stop.set()
         observer.join()
         sampler.join(timeout=6)
-        if dump_threads:
-            dump_threads[0].join(timeout=38)
-        elif outcome == "failed":
+        for thread in replay_threads:
+            thread.join(timeout=16)
+        if outcome == "failed" and not replay_snapshots:
             default_started = next((m["time"] for m in markers if m.get("stage") == "default_preparation"
                                     and m.get("status") == "running"), None)
             since = utc_now()
             if default_started is not None and (timestamp(since) - timestamp(default_started)).total_seconds() >= 595:
-                markers.append({"event": "stall_dump_trigger", "time": since, "phase": "default_deadline"})
-                capture_goroutines(engine, since, "default_deadline", dump_path, pre_signal_observation)
+                markers.append({"event": "stall_replay_trigger", "time": since, "phase": "default_deadline"})
+                replay_snapshots["default_deadline"] = capture_replay(engine)
         markers.append({"time": utc_now(), "event": "install_finished", "outcome": outcome})
         timeline = {"schema": 1, "source": source, "platform": platform, "markers": markers,
                     "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine),
-                    "state_samples": samples, "state_sampling_stopped": not sampler.is_alive()}
+                    "state_samples": samples, "preparation_revisions": revisions, "stall_replays": replay_snapshots,
+                    "state_sampling_stopped": not sampler.is_alive()}
         output.write_text(json.dumps(timeline, indent=2) + "\n")
         output.chmod(0o644)
         print("Worker preparation timeline captured", len(timeline["worker"]["events"]),
