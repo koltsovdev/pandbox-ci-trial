@@ -235,9 +235,26 @@ def exercise(tag, platform, mode):
             engine.install = maintain
             return result
 
+        def observe_run(command, *, env=None, timeout=60, success=True):
+            if command[-1] != "https://api.github.com/rate_limit":
+                return run(command, env=env, timeout=timeout, success=success)
+            result = run(command, env=env, timeout=timeout, success=False)
+            if result.returncode:
+                # The isolated anonymous probe is the only command whose
+                # diagnostics may be displayed here. Omit any URL query.
+                error = result.stderr[-2500:].decode("utf-8", "replace")
+                error = re.sub(r"(https?://[^?\s]+)\?[^\s]+", r"\1?[redacted]", error)
+                print(f"Anonymous quota command exit={result.returncode} diagnostic={error}", flush=True)
+                if success:
+                    raise ValueError("hosted acceptance command failed")
+            elif core := json.loads(result.stdout).get("resources", {}).get("core"):
+                print(f"Anonymous core remaining={core.get('remaining')} reset={core.get('reset')}", flush=True)
+            return result
+
         with patch("release_acceptance.clean_install", side_effect=clean), \
              patch("release_acceptance.staged_candidate", side_effect=signed_candidate), \
-             patch("release_acceptance.assert_release", side_effect=assert_live):
+             patch("release_acceptance.assert_release", side_effect=assert_live), \
+             patch("release_host.run", side_effect=observe_run):
             result = acceptance.smoke(signed, platform) if mode == "smoke" else acceptance.restore(signed)
 
     result |= {"composite": tag.source, "tree": tag.tree, "policy_sha256": POLICY, "native": artifacts,
