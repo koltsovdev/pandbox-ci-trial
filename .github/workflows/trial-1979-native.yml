@@ -26,10 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {sample: 37, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 38, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 39, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 40, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 41, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 42, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 43, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 44, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
