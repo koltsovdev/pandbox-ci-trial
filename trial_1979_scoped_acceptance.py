@@ -3,15 +3,18 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+from select import select
+import socket
 import ssl
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
@@ -21,7 +24,7 @@ import release_acceptance as acceptance
 from release_build import PLATFORMS, REPOSITORIES, json_bytes
 from release_bundle import SignedRelease, seal
 from release_crypto import approved_anchor, derive_public_key
-from release_host import AcceptanceError, run, verify_github_dns
+from release_host import AcceptanceError, run, verify_engine, verify_github_dns
 from release_oci_layout import Descriptor, IMAGE_TYPES, MAX_JSON_BYTES, Layout, copy_verified, read_image
 from release_payload import sha256
 from release_receipts import artifact_name, native_downloads
@@ -144,49 +147,91 @@ def trial_registry(routes):
         def log_message(self, *_):
             pass
 
-    # Bind the trial registry's resolver and CA only in dockerd's mount
-    # namespace. The Acceptance Engine check still sees the stock host files.
-    hosts = WORK / "engine-hosts"
-    original = Path("/etc/hosts").read_bytes()
-    hosts.write_bytes(original)
-    docker = WORK / "engine-docker-config"
-    shutil.copytree("/etc/docker", docker, dirs_exist_ok=True)
-    certificate = docker / "certs.d" / "ghcr.io" / "ca.crt"
-    certificate.parent.mkdir(parents=True, exist_ok=True)
+    # Give only the trial daemon a CONNECT transport. Normal pulls tunnel to
+    # their public upstream. During candidate pulls, GHCR alone uses the local
+    # audited closure. No host resolver or trust files are changed.
+    certificate = WORK / "trial-registry-ca.pem"
     key = WORK / "trial-registry-key.pem"
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=ghcr.io", "-addext", "subjectAltName=DNS:ghcr.io",
          "-keyout", str(key), "-out", str(certificate)])
-    popen = subprocess.Popen
+    trust = WORK / "trial-daemon-trust.pem"
+    trust.write_bytes(Path("/etc/ssl/certs/ca-certificates.crt").read_bytes() + b"\n" + certificate.read_bytes())
+    active = Event()
 
-    def launch(command, *args, **kwargs):
-        if command[0] == "dockerd":
-            command = ["unshare", "--mount", "--propagation", "private", "/bin/sh", "-ceu",
-                       'mount --bind "$1" /etc/hosts; mount --bind "$2" /etc/docker; shift 2; exec "$@"',
-                       "trial-dockerd", str(hosts), str(docker), *command]
-        return popen(command, *args, **kwargs)
+    class Connect(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            if not re.fullmatch(r"[A-Za-z0-9.-]+:443", self.path):
+                self.send_error(403)
+                return
+            host = self.path.removesuffix(":443")
+            if host == "ghcr.io" and active.is_set():
+                destination = ("127.0.0.2", registry.server_port)
+            else:
+                addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                if not addresses or any(not ip_address(row[4][0]).is_global for row in addresses):
+                    self.send_error(403)
+                    return
+                destination = (addresses[0][4][0], 443)
+            try:
+                upstream = socket.create_connection(destination, timeout=15)
+            except OSError:
+                self.send_error(502)
+                return
+            with upstream:
+                self.send_response(200, "Connection established")
+                self.end_headers()
+                peers = {self.connection: upstream, upstream: self.connection}
+                try:
+                    while ready := select(tuple(peers), (), (), 60)[0]:
+                        for source in ready:
+                            data = source.recv(64 * 1024)
+                            if not data:
+                                return
+                            peers[source].sendall(data)
+                except OSError:
+                    return
+
+        def log_message(self, *_):
+            pass
 
     @contextmanager
     def route_candidate():
-        hosts.write_bytes(b"127.0.0.2 ghcr.io\n" + original)
+        active.set()
         try:
             yield
         finally:
-            hosts.write_bytes(original)
+            active.clear()
 
-    with ThreadingHTTPServer(("127.0.0.2", 443), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.2", 0), Handler) as registry, ThreadingHTTPServer(("127.0.0.1", 0), Connect) as relay:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(certificate, key)
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
+        registry.socket = tls.wrap_socket(registry.socket, server_side=True)
+        threads = [Thread(target=server.serve_forever) for server in (registry, relay)]
+        for thread in threads:
+            thread.start()
+        proxy = f"http://127.0.0.1:{relay.server_port}"
+        popen = subprocess.Popen
+
+        def launch(command, *args, **kwargs):
+            if command[0] == "dockerd":
+                kwargs["env"] = kwargs["env"] | {"HTTPS_PROXY": proxy, "SSL_CERT_FILE": str(trust)}
+            return popen(command, *args, **kwargs)
+
+        def verify_trial_engine(engine, info, platform):
+            if info.get("HTTPSProxy") != proxy:
+                raise ValueError("isolated Engine did not retain the exact trial transport")
+            verify_engine(engine, info | {"HTTPSProxy": ""}, platform)
+
         try:
-            with patch("release_host.subprocess.Popen", side_effect=launch):
+            with patch("release_host.subprocess.Popen", side_effect=launch), \
+                 patch("release_host.verify_engine", side_effect=verify_trial_engine):
                 yield route_candidate
         finally:
-            server.shutdown()
-            thread.join()
-    assert Path("/etc/hosts").read_bytes() == original
+            for server in (registry, relay):
+                server.shutdown()
+            for thread in threads:
+                thread.join()
 
 
 def exercise(tag, platform, mode):
