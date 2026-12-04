@@ -1,16 +1,45 @@
-name: Trial 1979 release state and failed-only retry
+name: Trial 1979 native handoff and Publish retry
 on:
   push:
-    branches: [diag/1979-release-state]
+    branches: [diag/1979-retry-controls]
 permissions: {}
-concurrency:
-  group: trial-1979-release-state
-  cancel-in-progress: false
 jobs:
-  sign:
+  native:
     if: github.repository_id == '1479775932'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [amd64, arm64]
+    outputs:
+      amd64: ${{ steps.pin.outputs.amd64 }}
+      arm64: ${{ steps.pin.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B .github/release/trial_1979_retry.py produce linux/${{ matrix.platform }}
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-native-linux-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: output
+          if-no-files-found: error
+      - id: pin
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UPLOADED_ID: ${{ steps.upload.outputs.artifact-id }}
+          UPLOADED_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: python3 -B .github/release/trial_1979_retry.py pin linux/${{ matrix.platform }}
+  sign:
+    needs: [native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
     permissions:
       contents: read
       actions: read
@@ -22,18 +51,28 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: native
+        env:
+          PANDBOX_NATIVE_AMD64: ${{ needs.native.outputs.amd64 }}
+          PANDBOX_NATIVE_ARM64: ${{ needs.native.outputs.arm64 }}
+        run: python3 -B .github/release/trial_1979_retry.py admit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.native.outputs.ids }}
+          path: downloads
+          skip-decompress: true
+          digest-mismatch: error
       - id: proof
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -B .github/release/trial_1979_state.py sign
+          PANDBOX_NATIVE_ADMISSION: ${{ steps.native.outputs.artifacts }}
+        run: python3 -B .github/release/trial_1979_retry.py sign
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-signed-${{ github.run_attempt }}
           path: output
           if-no-files-found: error
   promote:
-    if: github.repository_id == '1479775932'
-    needs: [sign]
+    needs: [native, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -47,6 +86,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: native
+        env:
+          PANDBOX_NATIVE_AMD64: ${{ needs.native.outputs.amd64 }}
+          PANDBOX_NATIVE_ARM64: ${{ needs.native.outputs.arm64 }}
+        run: python3 -B .github/release/trial_1979_retry.py admit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.native.outputs.ids }}
+          path: downloads
+          skip-decompress: true
+          digest-mismatch: error
       - id: buildkit
         run: printf 'image=%s\n' "$(python3 -B deploy/release.py buildkit-image)" >> "$GITHUB_OUTPUT"
       - id: builder
@@ -67,59 +117,22 @@ jobs:
       - id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PANDBOX_NATIVE_ADMISSION: ${{ steps.native.outputs.artifacts }}
           PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
           SIGNED_FIXTURE_DIGEST: ${{ needs.sign.outputs.digest }}
           BUILDER: ${{ steps.builder.outputs.name }}
-        run: python3 -B .github/release/trial_1979_state.py promote
+        run: python3 -B .github/release/trial_1979_retry.py promote
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-promoted-${{ github.run_attempt }}
           path: output
           if-no-files-found: error
-  smoke:
-    if: github.repository_id == '1479775932'
+  draft:
     needs: [sign, promote]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 6
     permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    outputs:
-      amd64: ${{ steps.proof.outputs.amd64 }}
-      arm64: ${{ steps.proof.outputs.arm64 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: '{release-signed-${{ needs.sign.outputs.attempt }},release-promoted-${{ needs.promote.outputs.attempt }}}'
-          merge-multiple: false
-          path: evidence
-      - id: proof
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
-          PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
-          SIGNED_FIXTURE_DIGEST: ${{ needs.sign.outputs.digest }}
-        run: python3 -B .github/release/trial_1979_state.py smoke linux/${{ matrix.arch }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: release-smoke-linux-${{ matrix.arch }}-${{ github.run_attempt }}
-          path: output
-          if-no-files-found: error
-  restore:
-    if: github.repository_id == '1479775932'
-    needs: [sign, promote, smoke]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       attempt: ${{ steps.proof.outputs.attempt }}
@@ -130,29 +143,29 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: '{release-signed-${{ needs.sign.outputs.attempt }},release-promoted-${{ needs.promote.outputs.attempt }}}'
-          merge-multiple: false
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }}}'
           path: evidence
+          digest-mismatch: error
       - id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
           PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
           SIGNED_FIXTURE_DIGEST: ${{ needs.sign.outputs.digest }}
-        run: python3 -B .github/release/trial_1979_state.py restore
+        run: python3 -B .github/release/trial_1979_retry.py draft
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-restore-${{ github.run_attempt }}
+          name: release-draft-${{ github.run_attempt }}
           path: output
           if-no-files-found: error
-  draft:
-    if: github.repository_id == '1479775932'
-    needs: [sign, promote, smoke, restore]
+  publish:
+    needs: [sign, promote, draft]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 6
     permissions:
       contents: write
       actions: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -160,16 +173,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: '{release-signed-${{ needs.sign.outputs.attempt }},release-promoted-${{ needs.promote.outputs.attempt }},release-smoke-linux-amd64-${{ needs.smoke.outputs.amd64 }},release-smoke-linux-arm64-${{ needs.smoke.outputs.arm64 }},release-restore-${{ needs.restore.outputs.attempt }}}'
-          merge-multiple: false
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }},draft-${{ needs.draft.outputs.attempt }}}'
           path: evidence
-      - id: proof
-        env:
+          digest-mismatch: error
+      - env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
           PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
-          PANDBOX_SMOKE_AMD64_ATTEMPT: ${{ needs.smoke.outputs.amd64 }}
-          PANDBOX_SMOKE_ARM64_ATTEMPT: ${{ needs.smoke.outputs.arm64 }}
-          PANDBOX_RESTORE_ATTEMPT: ${{ needs.restore.outputs.attempt }}
+          PANDBOX_DRAFT_ATTEMPT: ${{ needs.draft.outputs.attempt }}
           SIGNED_FIXTURE_DIGEST: ${{ needs.sign.outputs.digest }}
-        run: python3 -B .github/release/trial_1979_state.py draft
+        run: python3 -B .github/release/trial_1979_retry.py publish

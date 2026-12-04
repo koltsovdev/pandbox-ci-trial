@@ -1,7 +1,7 @@
-"""Admit artifacts and exact native payloads from this Actions attempt."""
+"""Admit artifacts and exact native payloads from their Actions attempts."""
 
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import file_digest
 from http.client import HTTPException
 import json
@@ -19,7 +19,7 @@ from release_context import valid_path
 from release_inputs import SHA256
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, copy_verified, document, read_image
 from release_payload import sha256
-from release_tag import WORKFLOW
+from release_tag import NUMBER, WORKFLOW
 import public_release
 
 
@@ -38,6 +38,16 @@ class ArtifactMetadataError(ValueError):
 def artifact_name(kind, tag, platform=None):
     suffix = "-" + platform.replace("/", "-") if platform else ""
     return f"release-{kind}{suffix}-{tag.run_attempt}"
+
+
+def native_producer(tag, platform, name):
+    if isinstance(name, str):
+        _, _, attempt = name.rpartition("-")
+        if NUMBER.fullmatch(attempt) and int(attempt) <= tag.run_attempt:
+            producing = replace(tag, run_attempt=int(attempt))
+            if name == artifact_name("native", producing, platform):
+                return producing
+    raise ValueError("invalid native producer attempt")
 
 
 def run_path(tag):
@@ -156,9 +166,11 @@ def admit_native(tag, pins):
     artifacts = {}
     for platform in PLATFORMS:
         pin = document(pins[platform].encode("ascii"))
-        if pin.get("release") != asdict(tag) or pin.get("platform") != platform:
-            raise ValueError("native approval pin differs from the current release attempt")
-        artifacts[platform] = pin["artifact"]
+        artifact = pin["artifact"]
+        producing = native_producer(tag, platform, artifact.get("name"))
+        if pin.get("release") != asdict(producing) or pin.get("platform") != platform:
+            raise ValueError("native approval pin differs from its producing release attempt")
+        artifacts[platform] = artifact
     ids = native_ids(tag, artifacts)
     job_output("ids", ",".join(map(str, ids)))
     job_output("artifacts", json.dumps(artifacts, separators=(",", ":")))
@@ -172,10 +184,10 @@ def native_ids(tag, artifacts):
         digest = artifact["digest"]
         if (set(artifact) != {"id", "digest", "name", "receipt_sha256"}
                 or type(artifact["id"]) is not int or not 0 < artifact["id"] < 2**53
-                or artifact["name"] != artifact_name("native", tag, platform)
                 or not SHA256.fullmatch(artifact["receipt_sha256"])
                 or not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.fullmatch(digest[7:])):
             raise ValueError("invalid native artifact admission")
+        native_producer(tag, platform, artifact["name"])
         ids.append(artifact["id"])
     if len(set(ids)) != len(ids):
         raise ValueError("native artifacts have duplicate IDs")
@@ -250,12 +262,13 @@ def verify_archive(root, platform, entry, tag):
 
 
 def read_native_receipt(root, tag, platform, artifact):
+    producing = native_producer(tag, platform, artifact["name"])
     directory = root / artifact["name"]
     raw = bounded_file(directory / "native-receipt.json", MAX_JSON_BYTES)
     if sha256(raw) != artifact["receipt_sha256"]:
         raise ValueError("native audit receipt differs from the pre-approval pin")
     value = document(raw)
-    if value.get("platform") != platform or value.get("release") != asdict(tag):
+    if value.get("platform") != platform or value.get("release") != asdict(producing):
         raise ValueError("native audit receipt does not bind this platform and tag")
     return directory, value
 
