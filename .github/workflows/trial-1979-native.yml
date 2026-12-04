@@ -26,10 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {sample: 25, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 26, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 27, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 28, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 29, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 30, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 31, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 32, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
@@ -72,3 +72,9 @@ jobs:
           name: preparation-timeline-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preparation-timeline.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-stall-goroutines-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-stall-goroutines.json
+          if-no-files-found: ignore

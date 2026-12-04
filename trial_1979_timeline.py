@@ -11,6 +11,7 @@ import subprocess
 from threading import Event, Thread, Timer
 
 from release_host import CONTEXT, INSTALL_STAGES, PROJECT, diagnostic_fields, diagnostic_json, install_status, run
+from trial_1979_stall_dump import capture_goroutines, stalled_phase, timestamp
 
 
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
@@ -50,7 +51,8 @@ for (let n = 0; n < 1300; ++n) {
   const at = new Date();
   const profile = dbx.getCollection("environment_profiles").findOne({_id:"default"}, {
       _id:0, status:1, "work.stage":1, "work.phase":1, "work.target":1,
-      "work.claimant":1, "work.started_at":1, "work.lease_until":1
+      "work.claimant":1, "work.started_at":1, "work.lease_until":1,
+      "desired.workspace_build_key":1, "ready.workspace_build_key":1
   });
   const worker = dbx.getCollection("tool_worker_state").findOne({_id:"tool-worker"}, {
       _id:0, requested_revision:1, completed_revision:1, target_build_keys:1,
@@ -59,8 +61,10 @@ for (let n = 0; n < 1300; ++n) {
       "preparation_slots.started_at":1, "preparation_slots.lease_until":1, "preparation_slots.profile_id":1
   });
   const keys = worker && Array.isArray(worker.target_build_keys) ? worker.target_build_keys.slice(0, 8) : [];
+  const workspace = profile && profile.desired && profile.desired.workspace_build_key;
+  const observedKeys = typeof workspace === "string" ? keys.concat([workspace]) : keys;
   const artifacts = dbx.getCollection("tool_artifacts").find(
-      {$or:[{_id:{$in:keys}}, {status:"building",lease_expires_at:{$gt:at}}]},
+      {$or:[{_id:{$in:observedKeys}}, {status:"building",lease_expires_at:{$gt:at}}]},
       {_id:1,status:1,stage:1,tool:1,version:1,claimant:1,lease_expires_at:1,generation:1}).limit(65).toArray();
   const catalogs = dbx.getCollection("tool_catalogs").find({"key.kind":"tools", "key.source":"mise-v1",
       "key.platform":"linux/arm64", "key.component_id":{$in:ids}},
@@ -74,7 +78,7 @@ for (let n = 0; n < 1300; ++n) {
   for (const catalog of catalogs) if (catalog.refresh) catalog.refresh.generation = Number(catalog.refresh.generation);
   const until = new Date();
   print("PANDBOX_WORKER_STATE " + JSON.stringify({profile,worker,artifacts,catalogs,at,until}));
-  if (profile && profile.work && profile.work.stage === "freezing_inputs") break;
+  if (profile && profile.status === "ready" && profile.ready && profile.ready.workspace_build_key) break;
   sleep(Math.max(0, 500 - (until - at)));
 }
 """
@@ -223,6 +227,8 @@ def safe_state_sample(value):
     artifacts = value.get("artifacts") or []
     rows = {row.get("_id"): safe_fields(row | {"artifact_key": row.get("_id")})
             for row in artifacts if isinstance(row, dict)}
+    desired = (profile.get("desired") or {}).get("workspace_build_key")
+    ready = (profile.get("ready") or {}).get("workspace_build_key")
     catalogs = []
     for item in value.get("catalogs") or []:
         component = item.get("key", {}).get("component_id")
@@ -233,6 +239,9 @@ def safe_state_sample(value):
                              "refresh": safe_fields(item.get("refresh") or {})})
     return {"time": value["at"], "until": value["until"], "worker_present": bool(worker),
             **safe_fields(worker), "default_status": safe_fields(profile).get("status"), "default_work": projected,
+            "default_desired": desired if isinstance(desired, str) and IDENTITY.fullmatch(desired) else None,
+            "default_ready": ready if isinstance(ready, str) and IDENTITY.fullmatch(ready) else None,
+            "default_artifact": rows.get(desired, {}),
             "slots": [safe_fields(s | {"artifact_key": s.get("build_key")})
                       for s in worker.get("preparation_slots") or []],
             "active_claims": [r for r in rows.values() if r.get("status") == "building"],
@@ -241,7 +250,7 @@ def safe_state_sample(value):
             "catalogs": catalogs}
 
 
-def state_observations(engine, state, stop, samples):
+def state_observations(engine, state, stop, samples, maybe_capture):
     # Start one read-only shell after the installer reaches its owned Mongo.
     while not stop.is_set():
         if install_status(state).get("stage") in ("application_readiness", "default_preparation"):
@@ -270,7 +279,9 @@ def state_observations(engine, state, stop, samples):
                     if not isinstance(value, dict) or not all(TIMESTAMP.fullmatch(value.get(k) or "")
                                                               for k in ("at", "until")):
                         continue
-                    samples.append(safe_state_sample(value))
+                    sample = safe_state_sample(value)
+                    samples.append(sample)
+                    maybe_capture(sample)
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -286,6 +297,29 @@ def capture_install(engine, state, output, source, platform):
     started = utc_now()
     markers = [{"time": started, "event": "install_started"}]
     stop = Event()
+    dump_path = output.with_name("worker-stall-goroutines.json")
+    dump_threads = []
+    idle_since = idle_phase = previous_sample = None
+
+    def maybe_capture(sample):
+        nonlocal idle_since, idle_phase, previous_sample
+        if dump_threads:
+            return
+        status = install_status(state)
+        phase = (stalled_phase(sample) if status.get("stage") == "default_preparation"
+                 and status.get("status") == "running" else None)
+        now = timestamp(sample["time"])
+        if (idle_since is None or phase != idle_phase or previous_sample is None
+                or (now - previous_sample).total_seconds() > 1.5):
+            idle_since, idle_phase = now, phase
+        previous_sample = now
+        if phase is not None and (now - idle_since).total_seconds() >= 30:
+            since = utc_now()
+            markers.append({"event": "stall_dump_trigger", "time": since, "phase": phase,
+                            "idle_since": idle_since.isoformat(), "observation": sample["time"]})
+            thread = Thread(target=capture_goroutines, args=(engine, since, phase, dump_path))
+            dump_threads.append(thread)
+            thread.start()
 
     def monitor():
         previous = None
@@ -300,7 +334,7 @@ def capture_install(engine, state, output, source, platform):
 
     observer = Thread(target=monitor)
     samples = []
-    sampler = Thread(target=state_observations, args=(engine, state, stop, samples))
+    sampler = Thread(target=state_observations, args=(engine, state, stop, samples, maybe_capture))
     observer.start()
     sampler.start()
     outcome = "failed"
@@ -311,6 +345,15 @@ def capture_install(engine, state, output, source, platform):
         stop.set()
         observer.join()
         sampler.join(timeout=6)
+        if dump_threads:
+            dump_threads[0].join(timeout=28)
+        elif outcome == "failed":
+            default_started = next((m["time"] for m in markers if m.get("stage") == "default_preparation"
+                                    and m.get("status") == "running"), None)
+            since = utc_now()
+            if default_started is not None and (timestamp(since) - timestamp(default_started)).total_seconds() >= 595:
+                markers.append({"event": "stall_dump_trigger", "time": since, "phase": "default_deadline"})
+                capture_goroutines(engine, since, "default_deadline", dump_path)
         markers.append({"time": utc_now(), "event": "install_finished", "outcome": outcome})
         timeline = {"schema": 1, "source": source, "platform": platform, "markers": markers,
                     "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine),
