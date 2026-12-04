@@ -138,7 +138,9 @@ def snapshot(engine):
         command = ["docker", "--context", CONTEXT, "exec", container, "mongosh", "--quiet", "--norc", "--eval", SNAPSHOT]
         result = run(command, env=engine.environment, timeout=6, success=False)
         if result.returncode:
-            return {"capture": "unavailable", "code": "mongo_query_failed", "exit_code": result.returncode}
+            classes = ("MongoServerError", "MongoServerSelectionError", "SyntaxError", "TypeError", "ReferenceError")
+            return {"capture": "unavailable", "code": "mongo_query_failed", "exit_code": result.returncode,
+                    "class": next((name for name in classes if name.encode() in result.stderr), "unknown")}
         rows = [line.removeprefix(b"PANDBOX_TIMELINE ") for line in result.stdout.splitlines()
                 if line.startswith(b"PANDBOX_TIMELINE ")]
         if len(rows) != 1:
