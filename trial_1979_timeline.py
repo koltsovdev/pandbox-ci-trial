@@ -27,28 +27,18 @@ MAX_EVENTS = 20000
 
 SNAPSHOT = """
 const d = db.getSiblingDB("pandbox");
-const p = d.environment_profiles.findOne({_id:"default"}, {
-  status:1, "desired.workspace_build_key":1, "ready.workspace_build_key":1, "work.stage":1,
+const p = d.getCollection("environment_profiles").findOne({_id:"default"}, {
+  _id:0, status:1, "desired.workspace_build_key":1, "ready.workspace_build_key":1, "work.stage":1,
   "work.phase":1, "work.reason_code":1, "work.target":1,
   "work.stage_started_at":1, "work.updated_at":1, "desired.tools.id":1, "desired.tools.version":1,
   "desired.services.id":1
 });
-const a = d.tool_artifacts.find({}, {
+const a = d.getCollection("tool_artifacts").find({}, {
   kind:1,tool:1,version:1,priority:1,stage:1,status:1,created_at:1,updated_at:1,
   generation:1,"last_failure.code":1,"last_failure.stage":1,"progress.stage_started_at":1
 }).sort({created_at:1}).limit(65).toArray();
-const w = d.tool_worker_state.findOne({}, {target_build_keys:1,preparation_slots:1});
-print("PANDBOX_TIMELINE " + JSON.stringify({
-  profile: {status:p?.status,desired:p?.desired?.workspace_build_key,ready:p?.ready?.workspace_build_key,
-    tools:p?.desired?.tools,services:p?.desired?.services,
-    work:p?.work && {stage:p.work.stage,phase:p.work.phase,reason_code:p.work.reason_code,
-      confirmation:p.work.target?.startsWith("sandbox_confirmation:"),
-      stage_started_at:p.work.stage_started_at,updated_at:p.work.updated_at}},
-  artifacts:a.map(({_id,...row})=>({artifact_key:_id,...row})),
-  current_slots:(w?.preparation_slots||[]).map(s=>({operation_id:s.operation_id,artifact_key:s.build_key,
-    kind:s.kind,profile_id:s.profile_id,stage:s.stage,generation:s.generation,started_at:s.started_at})),
-  target_build_keys:w?.target_build_keys||[]
-}));
+const w = d.getCollection("tool_worker_state").findOne({}, {_id:0,target_build_keys:1,preparation_slots:1});
+print("PANDBOX_TIMELINE " + JSON.stringify({profile:p, artifacts:a, worker:w}));
 """
 
 
@@ -148,22 +138,29 @@ def snapshot(engine):
         data = json.loads(rows[0])
     except (ValueError, OSError, subprocess.SubprocessError):
         return {"capture": "unavailable", "code": "mongo_observation_failed"}
-    profile = data["profile"]
+    profile = data.get("profile") or {}
+    worker = data.get("worker") or {}
     projected = safe_fields(profile)
     for key in ("desired", "ready"):
-        if isinstance(profile.get(key), str) and IDENTITY.fullmatch(profile[key]):
-            projected[key] = profile[key]
+        identity = (profile.get(key) or {}).get("workspace_build_key")
+        if isinstance(identity, str) and IDENTITY.fullmatch(identity):
+            projected[key] = identity
     if isinstance(work := profile.get("work"), dict):
-        projected["work"] = safe_fields(work) | {"confirmation": work.get("confirmation") is True}
+        target = work.get("target")
+        projected["work"] = safe_fields(work) | {
+            "confirmation": isinstance(target, str) and target.startswith("sandbox_confirmation:"),
+        }
+    desired = profile.get("desired") or {}
     tools = ("codex", "claude", "gitlab-cli", "github-cli")
-    projected["tools"] = {t["id"]: t["version"] for t in profile.get("tools", [])
+    projected["tools"] = {t["id"]: t["version"] for t in desired.get("tools", [])
                           if t.get("id") in tools and re.fullmatch(r"[0-9.]{1,24}", t.get("version") or "")}
-    projected["service_count"] = len(profile.get("services", []))
+    projected["service_count"] = len(desired.get("services") or [])
     return {"capture": "ok", "default": projected, "artifacts_truncated": len(data["artifacts"]) > 64,
-            "artifacts": [safe_fields(a) | {"last_failure": safe_fields(a["last_failure"])}
-                          if isinstance(a.get("last_failure"), dict) else safe_fields(a) for a in data["artifacts"][:64]],
-            "current_slots": [safe_fields(s) for s in data["current_slots"]],
-            "target_build_keys": [key for key in data["target_build_keys"] if IDENTITY.fullmatch(key)]}
+            "artifacts": [safe_fields(a | {"artifact_key": a.get("_id")}) |
+                          {"last_failure": safe_fields(a.get("last_failure") or {})} for a in data["artifacts"][:64]],
+            "current_slots": [safe_fields(s | {"artifact_key": s.get("build_key")})
+                              for s in worker.get("preparation_slots", [])],
+            "target_build_keys": [key for key in worker.get("target_build_keys", []) if IDENTITY.fullmatch(key)]}
 
 
 @contextmanager
