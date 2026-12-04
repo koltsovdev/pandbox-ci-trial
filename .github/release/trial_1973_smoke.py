@@ -94,15 +94,18 @@ def safe_worker_diagnostics(stderr):
             continue
         event = value.get("event", "")
         if event in ("artifact_attempt_failed", "environment_profile_artifact_attempt_failed",
+                     "environment_profile_preparation_failed",
                      "artifact_claim", "materializer_check_failed"):
-            fields = (event, value.get("stage", ""), value.get("reason_code", ""))
+            fields = (event, value.get("stage", ""), value.get("reason_code", value.get("error_code", "")),
+                      value.get("mise_stage", ""), value.get("mise_failure_kind", ""), value.get("mise_lock_issue", ""))
             if all(isinstance(item, str) and re.fullmatch(r"[a-z_]{0,64}", item) for item in fields):
                 codes.add(fields)
         failure = value.get("last_failure")
         if isinstance(failure, dict) and re.fullmatch(r"[a-z_]{1,64}", str(failure.get("code", ""))):
-            codes.add(("worker_last_failure", "", failure["code"]))
-    for event, stage, reason in sorted(codes):
-        print(f"Worker event={event} stage={stage} reason_code={reason}", flush=True)
+            codes.add(("worker_last_failure", "", failure["code"], "", "", ""))
+    for event, stage, reason, mise_stage, mise_kind, lock_issue in sorted(codes):
+        print(f"Worker event={event} stage={stage} reason_code={reason} mise_stage={mise_stage}"
+              f" mise_kind={mise_kind} lock_issue={lock_issue}", flush=True)
     for clue in (b"default environment preparation failed", b"no space left on device", b"context deadline exceeded",
                  b"operation not permitted", b"cgroup", b"dial tcp", b"manifest unknown",
                  b"authorization required", b"buildx", b"duration exceeded"):
@@ -121,13 +124,17 @@ def canonical_id(engine):
 def default_preparation(engine):
     query = """
 const d = db.getSiblingDB("pandbox");
-const profile = d.environment_profiles.findOne({_id:"default"}, {status:1,desired:1,ready:1});
+const profile = d.environment_profiles.findOne({_id:"default"}, {status:1,desired:1,ready:1,work:1,failure:1});
 const ids = ["codex","claude","gitlab-cli","github-cli"];
 const slot = profile?.desired || profile?.ready || {};
 print(JSON.stringify({
   status:profile?.status,
+  work:{stage:profile?.work?.stage, code:profile?.work?.reason_code},
+  unresolved:ids.find(id=>profile?.failure==="Versions could not be resolved for "+id),
   frozen:(slot.tools||[]).map(({id,version})=>({id,version})),
-  latest:d.tool_catalogs.find({_id:{$in:ids}},{latest_version:1}).limit(4).toArray(),
+  latest:d.tool_catalogs.find({"key.id":{$in:ids}},{key:1,latest:1,refresh:1}).limit(12).toArray()
+    .map(c=>({id:c.key.id,version:c.latest?.release?.version,phase:c.refresh?.phase,
+       code:c.refresh?.failure?.code,stage:c.refresh?.failure?.stage})),
   artifacts:d.tool_artifacts.find({$or:[{tool:{$in:ids}}, {_id:slot.workspace_build_key}]},
     {tool:1,version:1,stage:1,status:1,"last_failure.stage":1,"last_failure.code":1})
     .sort({updated_at:-1}).limit(12).toArray()
@@ -146,14 +153,26 @@ print(JSON.stringify({
         return item if isinstance(item, str) and re.fullmatch(pattern, item) else default
 
     print(f"Default profile status {safe(data.get('status'), identifier)}", flush=True)
-    for field, key, value in (("frozen", "id", "version"), ("latest", "_id", "latest_version")):
-        for item in data[field]:
-            print(f"Default {field} {safe(item.get(key), identifier)} {safe(item.get(value), version)}", flush=True)
+    print("Default work", safe(data["work"].get("stage"), identifier), safe(data["work"].get("code"), identifier),
+          "unresolved component", safe(data.get("unresolved"), identifier), flush=True)
+    for item in data["frozen"]:
+        print("Default frozen", safe(item.get("id"), identifier), safe(item.get("version"), version), flush=True)
+    for item in data["latest"]:
+        print("Default latest", safe(item.get("id"), identifier), safe(item.get("version"), version),
+              "phase", safe(item.get("phase"), identifier), "failure", safe(item.get("stage"), identifier),
+              safe(item.get("code"), identifier), flush=True)
     for item in data["artifacts"]:
         failure = item.get("last_failure") or {}
         print("Artifact", safe(item.get("tool"), identifier, "workspace"), safe(item.get("version"), version),
               "status", safe(item.get("status"), identifier), "stage", safe(item.get("stage"), identifier),
               "failure", safe(failure.get("stage"), identifier), safe(failure.get("code"), identifier), flush=True)
+    try:
+        worker = release_acceptance.running_image(engine, "tool-worker")["Id"]
+        command = ["docker", "--context", release_host.CONTEXT, "logs", "--tail", "150", worker]
+        logs = release_host.run(command, env=engine.environment, timeout=10, success=False)
+        safe_worker_diagnostics(logs.stdout + logs.stderr)
+    except Exception as error:
+        print(f"Worker diagnostics unavailable: {type(error).__name__}", flush=True)
 
 
 def exercise(signed, platform, mode):
