@@ -45,15 +45,37 @@ print("PANDBOX_TIMELINE " + JSON.stringify({profile:p, artifacts:a, worker:w}));
 
 STATE_SAMPLES = """
 const dbx = db.getSiblingDB("pandbox");
-for (let n = 0; n < 205; ++n) {
+const ids = ["codex", "claude", "github-cli", "gitlab-cli"];
+for (let n = 0; n < 1300; ++n) {
+  const at = new Date();
+  const profile = dbx.getCollection("environment_profiles").findOne({_id:"default"}, {
+      _id:0, status:1, "work.stage":1, "work.phase":1, "work.target":1,
+      "work.claimant":1, "work.started_at":1, "work.lease_until":1
+  });
   const worker = dbx.getCollection("tool_worker_state").findOne({_id:"tool-worker"}, {
-      _id:0, requested_revision:1, completed_revision:1, target_build_keys:1
+      _id:0, requested_revision:1, completed_revision:1, target_build_keys:1,
+      "preparation_slots.operation_id":1, "preparation_slots.worker_id":1, "preparation_slots.kind":1,
+      "preparation_slots.stage":1, "preparation_slots.build_key":1,
+      "preparation_slots.started_at":1, "preparation_slots.lease_until":1, "preparation_slots.profile_id":1
   });
   const keys = worker && Array.isArray(worker.target_build_keys) ? worker.target_build_keys.slice(0, 8) : [];
-  const targets = dbx.getCollection("tool_artifacts").find({_id:{$in:keys}},
-      {_id:1,status:1,stage:1,tool:1,version:1}).limit(8).toArray();
-  print("PANDBOX_WORKER_STATE " + JSON.stringify({worker:worker,targets:targets,at:new Date().toISOString()}));
-  sleep(3000);
+  const artifacts = dbx.getCollection("tool_artifacts").find(
+      {$or:[{_id:{$in:keys}}, {status:"building",lease_expires_at:{$gt:at}}]},
+      {_id:1,status:1,stage:1,tool:1,version:1,claimant:1,lease_expires_at:1,generation:1}).limit(65).toArray();
+  const catalogs = dbx.getCollection("tool_catalogs").find({"key.kind":"tools", "key.source":"mise-v1",
+      "key.platform":"linux/arm64", "key.component_id":{$in:ids}},
+      {_id:0, "key.component_id":1,"latest.release.version":1,"latest.valid_until":1,
+       "refresh.generation":1,"refresh.phase":1,"refresh.next_attempt_at":1}).limit(5).toArray();
+  if (worker) {
+    worker.requested_revision = Number(worker.requested_revision);
+    worker.completed_revision = Number(worker.completed_revision);
+  }
+  for (const artifact of artifacts) artifact.generation = Number(artifact.generation);
+  for (const catalog of catalogs) if (catalog.refresh) catalog.refresh.generation = Number(catalog.refresh.generation);
+  const until = new Date();
+  print("PANDBOX_WORKER_STATE " + JSON.stringify({profile,worker,artifacts,catalogs,at,until}));
+  if (profile && profile.work && profile.work.stage === "freezing_inputs") break;
+  sleep(Math.max(0, 500 - (until - at)));
 }
 """
 
@@ -64,7 +86,7 @@ def utc_now():
 
 def safe_fields(value):
     row = diagnostic_fields(value)
-    for key in ("artifact_key", "operation_id"):
+    for key in ("artifact_key", "operation_id", "worker_id", "claimant"):
         field = value.get(key)
         if isinstance(field, str) and IDENTITY.fullmatch(field):
             row[key] = field
@@ -78,7 +100,8 @@ def safe_fields(value):
         field = value.get(key)
         if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", field):
             row[key] = field
-    for key in ("time", "enqueued_at", "started_at", "created_at", "updated_at", "stage_started_at"):
+    for key in ("time", "enqueued_at", "started_at", "created_at", "updated_at", "stage_started_at",
+                "lease_until", "lease_expires_at", "valid_until", "next_attempt_at"):
         field = value.get(key)
         if isinstance(field, str) and TIMESTAMP.fullmatch(field):
             row[key] = field
@@ -187,6 +210,37 @@ def snapshot(engine):
             "target_build_keys": [key for key in worker.get("target_build_keys", []) if IDENTITY.fullmatch(key)]}
 
 
+def safe_state_sample(value):
+    worker = value.get("worker") or {}
+    profile = value.get("profile") or {}
+    work = profile.get("work") or {}
+    target = work.get("target")
+    projected = safe_fields(work)
+    if isinstance(target, str) and re.fullmatch(r"(?:sandbox_confirmation:)?[a-f0-9]{64}", target):
+        projected["target"] = target
+    keys = [key for key in worker.get("target_build_keys") or []
+            if isinstance(key, str) and IDENTITY.fullmatch(key)]
+    artifacts = value.get("artifacts") or []
+    rows = {row.get("_id"): safe_fields(row | {"artifact_key": row.get("_id")})
+            for row in artifacts if isinstance(row, dict)}
+    catalogs = []
+    for item in value.get("catalogs") or []:
+        component = item.get("key", {}).get("component_id")
+        if component in ("codex", "claude", "github-cli", "gitlab-cli"):
+            latest = item.get("latest") or {}
+            release = latest.get("release") or {}
+            catalogs.append({"component_id": component, "latest": safe_fields(latest | release),
+                             "refresh": safe_fields(item.get("refresh") or {})})
+    return {"time": value["at"], "until": value["until"], "worker_present": bool(worker),
+            **safe_fields(worker), "default_status": safe_fields(profile).get("status"), "default_work": projected,
+            "slots": [safe_fields(s | {"artifact_key": s.get("build_key")})
+                      for s in worker.get("preparation_slots") or []],
+            "active_claims": [r for r in rows.values() if r.get("status") == "building"],
+            "truncated": len(artifacts) > 64 or len(catalogs) > 4,
+            "targets": [{"artifact_key": key, "present": key in rows, **rows.get(key, {})} for key in keys],
+            "catalogs": catalogs}
+
+
 def state_observations(engine, state, stop, samples):
     # Start one read-only shell after the installer reaches its owned Mongo.
     while not stop.is_set():
@@ -204,7 +258,7 @@ def state_observations(engine, state, stop, samples):
         command = ["docker", "--context", CONTEXT, "exec", container, "mongosh", "--quiet", "--norc", "--eval", STATE_SAMPLES]
         with subprocess.Popen(command, env=engine.environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL, bufsize=0) as process:
-            while not stop.is_set() and len(samples) < 205:
+            while not stop.is_set() and len(samples) < 1300:
                 if not select([process.stdout], [], [], 0.25)[0]:
                     continue
                 line = process.stdout.readline(MAX_LINE)
@@ -213,16 +267,10 @@ def state_observations(engine, state, stop, samples):
                 prefix = b"PANDBOX_WORKER_STATE "
                 if line.startswith(prefix):
                     value = diagnostic_json(line.removeprefix(prefix))
-                    if not isinstance(value, dict) or not TIMESTAMP.fullmatch(value.get("at") or ""):
+                    if not isinstance(value, dict) or not all(TIMESTAMP.fullmatch(value.get(k) or "")
+                                                              for k in ("at", "until")):
                         continue
-                    worker = value.get("worker") or {}
-                    keys = [key for key in worker.get("target_build_keys") or []
-                            if isinstance(key, str) and IDENTITY.fullmatch(key)]
-                    rows = {row.get("_id"): safe_fields(row) for row in value.get("targets") or []
-                            if isinstance(row, dict)}
-                    samples.append({"time": value["at"], "worker_present": bool(worker), **safe_fields(worker),
-                                    "targets": [{"artifact_key": key, "present": key in rows,
-                                                 **rows.get(key, {})} for key in keys]})
+                    samples.append(safe_state_sample(value))
             if process.poll() is None:
                 process.terminate()
                 try:
