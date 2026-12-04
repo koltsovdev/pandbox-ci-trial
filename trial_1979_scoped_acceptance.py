@@ -40,6 +40,7 @@ from release_payload import sha256
 from release_receipts import artifact_name, native_downloads
 from release_registry import Registry
 from release_upstream import PublicRegistry, platform_leaf
+from trial_1979_timeline import capture_install, utc_now
 
 
 def admitted():
@@ -257,6 +258,7 @@ def exercise(tag, platform, mode):
     exact_candidate = acceptance.staged_candidate
     exact_assert = acceptance.assert_release
     original_anchor = approved_anchor()
+    timeline = None
 
     def signed_candidate(bundle, selected_platform):
         with patch("release_acceptance.approved_anchor", return_value=trial_anchor):
@@ -271,8 +273,11 @@ def exercise(tag, platform, mode):
 
     with trial_registry(routes) as route_candidate:
         def clean(engine, work, state, version, bootstrap, **options):
+            nonlocal timeline
             if version == tag.version:
-                with route_candidate():
+                with route_candidate(), capture_install(engine, state, WORK / "preparation-timeline.json",
+                                                        tag.source, platform) as markers:
+                    timeline = markers
                     return exact_clean(engine, work, state, version, bootstrap, **options)
 
             assert sha256(bootstrap) == acceptance.BASELINE["install.py"]
@@ -297,6 +302,12 @@ def exercise(tag, platform, mode):
             return result
 
         def observe_run(command, *, env=None, timeout=60, success=True):
+            if timeline is not None and command[:3] == ["python3", "-I", "-c"]:
+                timeline.append({"time": utc_now(), "event": "bootstrap_started"})
+                try:
+                    return run(command, env=env, timeout=timeout, success=success)
+                finally:
+                    timeline.append({"time": utc_now(), "event": "bootstrap_finished"})
             if command[-1] != "https://api.github.com/rate_limit":
                 return run(command, env=env, timeout=timeout, success=success)
             result = run(command, env=env, timeout=timeout, success=False)

@@ -1,0 +1,188 @@
+"""Collect structured timing evidence from the disposable release trial."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+import re
+import signal
+import subprocess
+from threading import Event, Thread, Timer
+
+from release_acceptance import mongo, mongo_command
+from release_host import CONTEXT, INSTALL_STAGES, PROJECT, diagnostic_fields, diagnostic_json, install_status
+
+
+TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
+IDENTITY = re.compile(r"[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+EVENT = re.compile(r"preparation_(?:enqueue|claim|stage|slot_release|cpu_window)|catalog_attempt_result|"
+                   r"capability_probe_[a-z0-9_]{1,48}|buildkit_[a-z0-9_]{1,48}|"
+                   r"environment_profile_publication|[a-z0-9_]{1,63}_failed|tool_worker_operation")
+NUMBER_FIELDS = ("priority", "queue_wait_ms", "artifact_generation", "configured_concurrency",
+                 "wall_ms", "usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "bytes",
+                 "profile_revision", "generation", "active_count", "effective_concurrency")
+ENUM_FIELDS = ("phase", "outcome", "probe_role", "capability_status", "component_id", "operation",
+               "kind", "failure_kind")
+MAX_LINE = 32768
+MAX_EVENTS = 20000
+
+SNAPSHOT = """
+const d = db.getSiblingDB("pandbox");
+const p = d.environment_profiles.findOne({_id:"default"}, {
+  status:1, "desired.workspace_build_key":1, "ready.workspace_build_key":1, "work.stage":1,
+  "work.phase":1, "work.reason_code":1, "work.target":1,
+  "work.stage_started_at":1, "work.updated_at":1, "desired.tools.id":1, "desired.tools.version":1,
+  "desired.services.id":1
+});
+const a = d.tool_artifacts.find({}, {
+  kind:1,tool:1,version:1,priority:1,stage:1,status:1,created_at:1,updated_at:1,
+  generation:1,"last_failure.code":1,"last_failure.stage":1,"progress.stage_started_at":1
+}).sort({created_at:1}).limit(65).toArray();
+const w = d.tool_worker_state.findOne({}, {target_build_keys:1,preparation_slots:1});
+print(JSON.stringify({
+  profile: {status:p?.status,desired:p?.desired?.workspace_build_key,ready:p?.ready?.workspace_build_key,
+    tools:p?.desired?.tools,services:p?.desired?.services,
+    work:p?.work && {stage:p.work.stage,phase:p.work.phase,reason_code:p.work.reason_code,
+      confirmation:p.work.target?.startsWith("sandbox_confirmation:"),
+      stage_started_at:p.work.stage_started_at,updated_at:p.work.updated_at}},
+  artifacts:a.map(({_id,...row})=>({artifact_key:_id,...row})),
+  current_slots:(w?.preparation_slots||[]).map(s=>({operation_id:s.operation_id,artifact_key:s.build_key,
+    kind:s.kind,profile_id:s.profile_id,stage:s.stage,generation:s.generation,started_at:s.started_at})),
+  target_build_keys:w?.target_build_keys||[]
+}));
+"""
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def safe_fields(value):
+    row = diagnostic_fields(value)
+    for key in ("artifact_key", "operation_id"):
+        field = value.get(key)
+        if isinstance(field, str) and IDENTITY.fullmatch(field):
+            row[key] = field
+    if value.get("profile_id") == "default":
+        row["profile_id"] = "default"
+    for key in NUMBER_FIELDS:
+        field = value.get(key)
+        if type(field) is int and 0 <= field < 2**53:
+            row[key] = field
+    for key in ENUM_FIELDS:
+        field = value.get(key)
+        if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", field):
+            row[key] = field
+    for key in ("time", "enqueued_at", "started_at", "created_at", "updated_at", "stage_started_at"):
+        field = value.get(key)
+        if isinstance(field, str) and TIMESTAMP.fullmatch(field):
+            row[key] = field
+    return row
+
+
+def worker_events(engine, started):
+    try:
+        found = engine.call(["ps", "--all", "--no-trunc", "--filter", f"label=com.docker.compose.project={PROJECT}",
+                             "--filter", "label=com.docker.compose.service=tool-worker",
+                             "--format", "{{.ID}}"], timeout=4).strip()
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"complete": False, "code": "worker_lookup_failed", "events": []}
+    if not re.fullmatch(r"[a-f0-9]{64}", found):
+        return {"complete": False, "code": "worker_not_unique", "events": []}
+
+    command = ["docker", "--context", CONTEXT, "logs", "--timestamps", "--since", started, found]
+    events, overflow, invalid = [], 0, 0
+    # The reader keeps only selected fields, with no raw log file on disk.
+    with subprocess.Popen(command, env=engine.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          stdin=subprocess.DEVNULL, start_new_session=True) as process:
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        timeout = Timer(12, stop)
+        timeout.start()
+        try:
+            while line := process.stdout.readline(MAX_LINE + 1):
+                if len(line) > MAX_LINE:
+                    overflow += 1
+                    while line and not line.endswith(b"\n"):
+                        line = process.stdout.readline(MAX_LINE + 1)
+                    continue
+                timestamp, _, raw = line.partition(b" ")
+                data = diagnostic_json(raw)
+                if not isinstance(data, dict):
+                    continue
+                event = data.get("event")
+                if not isinstance(event, str) or not EVENT.fullmatch(event):
+                    continue
+                time_text = timestamp.decode("ascii", errors="ignore")
+                if not TIMESTAMP.fullmatch(time_text) or len(events) >= MAX_EVENTS:
+                    invalid += 1
+                    continue
+                events.append({"observed_at": time_text, **safe_fields(data)})
+        finally:
+            timeout.cancel()
+        code = process.wait(timeout=3)
+    return {"complete": code == 0 and overflow == 0 and invalid == 0,
+            "oversize_lines": overflow, "unrecorded_events": invalid, "events": events}
+
+
+def snapshot(engine):
+    try:
+        container, _ = mongo(engine)
+        data = json.loads(mongo_command(engine, container, SNAPSHOT))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {"capture": "unavailable"}
+    profile = data["profile"]
+    projected = safe_fields(profile)
+    for key in ("desired", "ready"):
+        if isinstance(profile.get(key), str) and IDENTITY.fullmatch(profile[key]):
+            projected[key] = profile[key]
+    if isinstance(work := profile.get("work"), dict):
+        projected["work"] = safe_fields(work) | {"confirmation": work.get("confirmation") is True}
+    tools = ("codex", "claude", "gitlab-cli", "github-cli")
+    projected["tools"] = {t["id"]: t["version"] for t in profile.get("tools", [])
+                          if t.get("id") in tools and re.fullmatch(r"[0-9.]{1,24}", t.get("version") or "")}
+    projected["service_count"] = len(profile.get("services", []))
+    return {"capture": "ok", "default": projected, "artifacts_truncated": len(data["artifacts"]) > 64,
+            "artifacts": [safe_fields(a) | {"last_failure": safe_fields(a["last_failure"])}
+                          if isinstance(a.get("last_failure"), dict) else safe_fields(a) for a in data["artifacts"][:64]],
+            "current_slots": [safe_fields(s) for s in data["current_slots"]],
+            "target_build_keys": [key for key in data["target_build_keys"] if IDENTITY.fullmatch(key)]}
+
+
+@contextmanager
+def capture_install(engine, state, output, source, platform):
+    started = utc_now()
+    markers = [{"time": started, "event": "install_started"}]
+    stop = Event()
+
+    def monitor():
+        previous = None
+        while not stop.is_set():
+            status = install_status(state)
+            stage, phase = status.get("stage"), status.get("status")
+            if isinstance(stage, str) and stage in INSTALL_STAGES and phase in ("running", "failed", "complete", "completed"):
+                if (stage, phase) != previous:
+                    previous = (stage, phase)
+                    markers.append({"time": utc_now(), "event": "installer_stage", **safe_fields(status)})
+            stop.wait(0.15)
+
+    observer = Thread(target=monitor)
+    observer.start()
+    outcome = "failed"
+    try:
+        yield markers
+        outcome = "passed"
+    finally:
+        stop.set()
+        observer.join()
+        markers.append({"time": utc_now(), "event": "install_finished", "outcome": outcome})
+        timeline = {"schema": 1, "source": source, "platform": platform, "markers": markers,
+                    "worker": worker_events(engine, started), "terminal_snapshot": snapshot(engine)}
+        output.write_text(json.dumps(timeline, indent=2) + "\n")
+        output.chmod(0o644)
+        print("Worker preparation timeline captured", len(timeline["worker"]["events"]),
+              "complete", timeline["worker"]["complete"], flush=True)
