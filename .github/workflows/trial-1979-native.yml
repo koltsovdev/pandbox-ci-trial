@@ -1,0 +1,147 @@
+name: Trial 1979 exact composite native acceptance
+on:
+  push:
+    tags: [v0.0.0-trial-1979-1]
+permissions: {}
+concurrency:
+  group: trial-1979-native
+  cancel-in-progress: false
+env:
+  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64
+jobs:
+  policy:
+    if: github.repository_id == '1479775932'
+    environment: release-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e3429112f654f5826fd867c1db6eecabd6c4cd2e
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the stored audit policy SHA-256 before using native runners
+        env:
+          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
+        run: python3 -B trial_1979_native.py policy
+  native:
+    if: github.repository_id == '1479775932'
+    needs: policy
+    environment: release-audit
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    outputs:
+      id_amd64: ${{ steps.pin.outputs.id_amd64 }}
+      id_arm64: ${{ steps.pin.outputs.id_arm64 }}
+      digest_amd64: ${{ steps.pin.outputs.digest_amd64 }}
+      digest_arm64: ${{ steps.pin.outputs.digest_arm64 }}
+      receipt_amd64: ${{ steps.pin.outputs.receipt_amd64 }}
+      receipt_arm64: ${{ steps.pin.outputs.receipt_arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e3429112f654f5826fd867c1db6eecabd6c4cd2e
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - id: buildkit
+        run: printf 'image=%s\n' "$(python3 -B candidate/deploy/release.py buildkit-image)" >> "$GITHUB_OUTPUT"
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          driver: docker-container
+          driver-opts: image=${{ steps.buildkit.outputs.image }}
+      - name: Build the exact composite with the production recipes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILDER: ${{ steps.builder.outputs.name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: python3 -B trial_1979_native.py build "$PLATFORM"
+      - id: audit
+        name: Verify the exact OCI closure and source assets with the production audit
+        env:
+          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
+          PLATFORM: ${{ matrix.platform }}
+        run: python3 -B trial_1979_native.py audit "$PLATFORM"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-native-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/audited
+          compression-level: 0
+          if-no-files-found: error
+      - id: pin
+        env:
+          ARCH: ${{ matrix.arch }}
+          UPLOADED_ID: ${{ steps.upload.outputs.artifact-id }}
+          UPLOADED_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          RECEIPT: ${{ steps.audit.outputs.receipt_sha256 }}
+        run: |
+          printf 'id_%s=%s\ndigest_%s=%s\nreceipt_%s=%s\n'             "$ARCH" "$UPLOADED_ID" "$ARCH" "$UPLOADED_DIGEST" "$ARCH" "$RECEIPT" >> "$GITHUB_OUTPUT"
+  restore:
+    if: github.repository_id == '1479775932'
+    needs: native
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Record the acceptance deadline
+        run: printf 'PANDBOX_ACCEPTANCE_DEADLINE=%s\n' "$(( $(date +%s) + 1470 ))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e3429112f654f5826fd867c1db6eecabd6c4cd2e
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '${{ needs.native.outputs.id_amd64 }},${{ needs.native.outputs.id_arm64 }}'
+          path: ${{ runner.temp }}/downloads
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Run a real archived A to exact composite B to restored A
+        env:
+          NATIVE_ID_AMD64: ${{ needs.native.outputs.id_amd64 }}
+          NATIVE_ID_ARM64: ${{ needs.native.outputs.id_arm64 }}
+          NATIVE_DIGEST_AMD64: ${{ needs.native.outputs.digest_amd64 }}
+          NATIVE_DIGEST_ARM64: ${{ needs.native.outputs.digest_arm64 }}
+          NATIVE_RECEIPT_AMD64: ${{ needs.native.outputs.receipt_amd64 }}
+          NATIVE_RECEIPT_ARM64: ${{ needs.native.outputs.receipt_arm64 }}
+        run: |
+          sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_native.py restore
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/restore-proof.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trial-native-restore-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/restore-proof.json
+          if-no-files-found: error
