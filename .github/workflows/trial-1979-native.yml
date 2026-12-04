@@ -14,7 +14,9 @@ jobs:
       matrix:
         sample: [one, two]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: python3 -B trial_1979_gh_egress.py
+      - run: |
+          git init --quiet
+          git -c credential.helper= fetch --depth 1 https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          env_keys=GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,RUNNER_ENVIRONMENT
+          sudo --non-interactive --preserve-env="$env_keys" python3 -B trial_1979_gh_egress.py

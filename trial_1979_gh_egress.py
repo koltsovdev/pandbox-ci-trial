@@ -2,15 +2,14 @@
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import tomllib
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
 
 WORKER = "ghcr.io/koltsovdev/pandbox/tool-worker@sha256:47a6b3007e4c5a44b7a45ccd318d0020f827340865e8ae9309ce4efdd9e5a5b9"
 MISE = "8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
@@ -24,7 +23,10 @@ cache=$(mktemp -d /opt/pandbox/mise-cache/pandbox-mise-cache-trial-XXXXXX)
 trap 'rm -rf -- "$dir" "$cache"' EXIT
 cd "$dir"
 umask 077
-printf '[tools]\n"aqua:cli/cli" = "2.106.0"\n' >mise.toml
+printf '%s\n' "$2" >mise.toml
+printf 'PANDBOX_LOOKUP\n'
+node -e 'require("node:dns").lookup("github.com", {all:true}, (_, rows) => console.log(JSON.stringify(rows || [])))'
+printf 'PANDBOX_LOOKUP_END\n'
 rc=0
 env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir" \
   XDG_CONFIG_HOME="$dir/config" MISE_CONFIG_DIR="$dir/config" MISE_DATA_DIR="$dir/data" \
@@ -40,27 +42,23 @@ HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
          "raw.githubusercontent.com", "ghcr.io"}
 
 
-def headers_for(parsed):
+def header_reader(command, parsed):
     query = urlencode([(k, v) for k, v in parse_qsl(parsed.query) if k in {"page", "per_page"} and v.isdigit()])
     url = parsed._replace(query=query, fragment="").geturl()
-    request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "mise/2026.9.16"})
-    try:
-        try:
-            response = build_opener(ProxyHandler({})).open(request, timeout=20)
-        except HTTPError as error:
-            response = error
-        with response:
-            def decimal(key):
-                value = response.headers.get(key, "")
-                return int(value) if value.isdecimal() else None
-            return {"status": response.status, **{
-                key: decimal(key) for key in ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After")
-            }}
-    except (OSError, URLError):
-        return {"status": "transport_error"}
+    code = """
+const url = process.argv[1];
+fetch(url, {signal: AbortSignal.timeout(12000)}).then(async response => {
+  const headers = Object.fromEntries(["x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"]
+    .map(key => [key, /^\d+$/.test(response.headers.get(key)) ? Number(response.headers.get(key)) : null]));
+  const data = response.ok ? "" : (await response.text()).toLowerCase();
+  console.log(JSON.stringify({...headers, status: response.status,
+    secondary: data.includes("secondary rate limit"), abuse: data.includes("abuse detection")}));
+}).catch(() => console.log(JSON.stringify({status: "transport_error"})));
+"""
+    return json.loads(command(["node", "-e", code, url]).stdout)
 
 
-def report_trace(raw):
+def report_trace(raw, header_read=None):
     api = {}
     for line in raw.decode("utf-8", errors="replace").splitlines():
         match = REQUEST.match(line.strip())
@@ -74,9 +72,59 @@ def report_trace(raw):
                           "status": int(status) if status else None}), flush=True)
         if parsed.netloc == "api.github.com" and parsed.path.startswith("/repos/cli/cli/") and method == "GET":
             api[parsed.path] = parsed
-    for path, parsed in api.items():
-        print(json.dumps({"source": "anonymous_header_readback", "host": parsed.netloc,
-                          "path": path, **headers_for(parsed)}), flush=True)
+    if header_read:
+        for path, parsed in api.items():
+            print(json.dumps({"source": "anonymous_header_readback", "host": parsed.netloc,
+                              "path": path, **header_read(parsed)}), flush=True)
+    clues = {
+        "failed to get github release asset": "release_asset_lookup",
+        "github attestation api query failed": "attestation_api",
+        "lock-time provenance verification failed": "provenance_verification",
+        "connection refused": "connection_refused",
+        "certificate verify failed": "certificate_verify_failed",
+        "secondary rate limit": "secondary_rate_limit",
+        "rate limit exceeded": "rate_limit_exceeded",
+        "aqua lock resolution failed": "aqua_resolution_failed",
+    }
+    text = raw.decode("utf-8", errors="replace").lower()
+    for clue, code in clues.items():
+        if clue in text:
+            print(json.dumps({"source": "mise", "error_kind": code}), flush=True)
+
+
+
+@contextmanager
+def installer_alias():
+    path = Path("/etc/hosts")
+    original = path.read_bytes()
+    try:
+        path.write_bytes(b"127.0.0.1 github.com\n" + original)
+        yield
+    finally:
+        path.write_bytes(original)
+
+
+def inspect_lock(result, version, label, header_read):
+    print("Fresh lock probe", label, version, flush=True)
+    lookup = result.stdout.partition(b"PANDBOX_LOOKUP\n")[2].partition(b"PANDBOX_LOOKUP_END\n")[0]
+    if lookup:
+        rows = json.loads(lookup)
+        print(json.dumps({"github_resolves_to_loopback": any(row["address"] in {"127.0.0.1", "::1"} for row in rows)}),
+              flush=True)
+    report_trace(result.stderr, header_read)
+    raw = result.stdout.partition(b"\nPANDBOX_TRIAL_LOCK\n")[2]
+    lock = tomllib.loads(raw.decode("utf-8")) if raw else {}
+    candidates = lock.get("tools", {}).get(BACKEND, [])
+    matching = [record for record in candidates if record.get("version") == version and record.get("backend") == BACKEND]
+    fields = matching[0].get("platforms.linux-arm64", {}) if matching else {}
+    checksum, url = fields.get("checksum", ""), fields.get("url", "")
+    verified = bool(re.fullmatch(r"sha256:[a-f0-9]{64}", checksum) and
+                    url == f"https://github.com/cli/cli/releases/download/v{version}/gh_{version}_linux_arm64.tar.gz")
+    print(json.dumps({"mise_exit": result.returncode, "lock_written": bool(raw), "matching_entry": bool(matching),
+                      "platform_table": bool(fields), "url_present": bool(url), "sha256_present": bool(checksum),
+                      "verified_fields": verified, "checksum": checksum if verified else None}), flush=True)
+    if not raw and b"TRIAL_LOCK" not in result.stdout:
+        sys.exit("Hosted trial could not run the pinned mise binary")
 
 
 def main():
@@ -88,23 +136,38 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         Path(directory, "config.json").write_text('{"auths":{}}')
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "DOCKER_CONFIG": directory, "HOME": directory}
-        result = subprocess.run(["docker", "run", "--rm", "--platform", "linux/arm64", "--entrypoint", "/bin/sh",
-                                 WORKER, "-c", SCRIPT, "trial-lock", MISE], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, check=False, timeout=180)
-    report_trace(result.stderr)
-    raw = result.stdout.partition(b"\nPANDBOX_TRIAL_LOCK\n")[2]
-    lock = tomllib.loads(raw.decode("utf-8")) if raw else {}
-    candidates = lock.get("tools", {}).get(BACKEND, [])
-    matching = [record for record in candidates if record.get("version") == VERSION and record.get("backend") == BACKEND]
-    fields = matching[0].get("platforms.linux-arm64", {}) if matching else {}
-    checksum, url = fields.get("checksum", ""), fields.get("url", "")
-    verified = bool(re.fullmatch(r"sha256:[a-f0-9]{64}", checksum)
-                    and re.fullmatch(r"https://github\.com/cli/cli/releases/download/v2\.106\.0/gh_2\.106\.0_linux_arm64\.tar\.gz", url))
-    print(json.dumps({"mise_exit": result.returncode, "lock_written": bool(raw), "matching_entry": bool(matching),
-                      "platform_table": bool(fields), "verified_fields": verified,
-                      "checksum": checksum if verified else None}), flush=True)
-    if not raw and b"TRIAL_LOCK" not in result.stdout:
-        sys.exit("Hosted trial could not run the pinned mise binary")
+
+        def docker(args, *, checked=True, timeout=45):
+            return subprocess.run(["docker", *args], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, check=checked, timeout=timeout)
+
+        network = "trial-1979-standalone"
+        docker(["network", "create", network])
+        identity = docker(["run", "--detach", "--rm", "--platform", "linux/arm64", "--network", network,
+                           "--entrypoint", "/bin/sh", WORKER, "-c", "sleep 360"], timeout=75).stdout.decode().strip()
+        assert re.fullmatch(r"[0-9a-f]{64}", identity)
+        try:
+            command = lambda args: docker(["exec", identity, *args])
+            header_read = lambda parsed: header_reader(command, parsed)
+
+            def probe(label, version, *, four=False):
+                config = f'[tools]\n"aqua:cli/cli" = "{version}"\n'
+                if four:
+                    config += ('"npm:@anthropic-ai/claude-code" = "2.1.335"\n'
+                               '"npm:@openai/codex" = "0.173.0"\n'
+                               '"gitlab:gitlab-org/cli" = "1.134.0"\n')
+                result = docker(["exec", identity, "/bin/sh", "-c", SCRIPT, "trial-lock", MISE, config],
+                                checked=False, timeout=75)
+                inspect_lock(result, version, label, header_read)
+
+            probe("standalone", "2.106.0")
+            probe("standalone", "2.106.1")
+            probe("four-tool", "2.106.0", four=True)
+            with installer_alias():
+                probe("standalone-with-installer-host-alias", "2.106.0")
+        finally:
+            docker(["rm", "--force", identity], checked=False)
+            docker(["network", "rm", network], checked=False)
 
 
 if __name__ == "__main__":
