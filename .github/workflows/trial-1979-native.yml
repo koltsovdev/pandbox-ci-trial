@@ -1,10 +1,11 @@
-name: Trial 1979 scoped asset acceptance
+name: Trial 1979 Default Worker trace
 on:
   push:
-    branches: [diag/1979-scoped-acceptance]
+    branches: [diag/1979-trace-acceptance]
 permissions: {}
 env:
-  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,BUILD_RUN_ID,BUILD_TAG_OBJECT,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64,TRIAL_MODE,TRIAL_PLATFORM
+  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,BUILD_RUN_ID,BUILD_TAG_OBJECT,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64,TRIAL_MODE,TRIAL_PLATFORM,TRIAL_TRACE_SHA
+  TRIAL_TRACE_SHA: 'a89bca740e673809775aa7d7a1999a6b4ff084c1'
   BUILD_RUN_ID: '47255738882'
   BUILD_TAG_OBJECT: '30e1ca900cd612af69d78590d12836bba1a35c7f'
   NATIVE_ID_AMD64: '15803989145'
@@ -14,7 +15,41 @@ env:
   NATIVE_RECEIPT_AMD64: '7a5ad5deebbee355f4d8ae8fef648196854056da047704e0785b9a138112bb8e'
   NATIVE_RECEIPT_ARM64: 'a59e0ca829fa8ef16fab102cfa043bb079854bd6d1bb26be77112080f741be79'
 jobs:
+  compile:
+    if: github.repository_id == '1479775932'
+    name: Build the exact-B trace Worker
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the one trace commit
+        run: |
+          git init --quiet
+          git -c credential.helper= fetch https://github.com/koltsovdev/pandbox-ci-trial.git "$TRIAL_TRACE_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$TRIAL_TRACE_SHA"
+          test "$(git rev-parse HEAD^)" = 3ab2ee789c80cf32658b8f13e9c5333a80becb42
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile the trace Worker with the release link settings
+        env:
+          CGO_ENABLED: '0'
+          GOMAXPROCS: '2'
+        run: |
+          mkdir -p "$RUNNER_TEMP/trace-worker"
+          go build -p 2 -buildvcs=false -trimpath -ldflags='-s -w -X github.com/koltsovdev/pandbox/internal/buildinfo.Revision=3ab2ee789c80cf32658b8f13e9c5333a80becb42 -X github.com/koltsovdev/pandbox/internal/buildinfo.Source=https://github.com/koltsovdev/pandbox -X github.com/koltsovdev/pandbox/internal/buildinfo.Version=v0.1.1' -o "$RUNNER_TEMP/trace-worker/pandbox-tool-worker" ./cmd/pandbox-tool-worker
+          digest=$(sha256sum "$RUNNER_TEMP/trace-worker/pandbox-tool-worker" | cut -d' ' -f1)
+          printf '{"sha256":"%s","source":"%s","base":"3ab2ee789c80cf32658b8f13e9c5333a80becb42"}\n' "$digest" "$TRIAL_TRACE_SHA" > "$RUNNER_TEMP/trace-worker/trace-build.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trace-worker
+          path: ${{ runner.temp }}/trace-worker
+          if-no-files-found: error
   acceptance:
+    needs: compile
     if: github.repository_id == '1479775932'
     name: ${{ matrix.mode }} ${{ matrix.platform }} cold ${{ matrix.sample }}
     runs-on: ${{ matrix.runner }}
@@ -26,10 +61,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {sample: 41, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 42, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 43, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
-          - {sample: 44, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 45, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 46, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 47, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 48, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 49, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 50, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 51, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
+          - {sample: 52, mode: smoke, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm}
     steps:
       - name: Check out the wrapper and exact candidate
         run: |
@@ -47,6 +86,11 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/downloads
           skip-decompress: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: trace-worker
+          path: ${{ runner.temp }}/trace-worker
           digest-mismatch: error
       - name: Run the production acceptance helper
         env:
@@ -72,3 +116,9 @@ jobs:
           name: preparation-timeline-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preparation-timeline.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: worker-preparation-trace-${{ matrix.arch }}-${{ matrix.sample }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-preparation-trace.json
+          if-no-files-found: ignore

@@ -41,6 +41,7 @@ from release_receipts import artifact_name, native_downloads
 from release_registry import Registry
 from release_upstream import PublicRegistry, platform_leaf
 from trial_1979_timeline import capture_install, utc_now
+from trial_1979_trace_worker import trace_worker
 
 
 def admitted():
@@ -275,7 +276,7 @@ def exercise(tag, platform, mode):
         def clean(engine, work, state, version, bootstrap, **options):
             nonlocal timeline
             if version == tag.version:
-                with route_candidate(), capture_install(engine, state, WORK / "preparation-timeline.json",
+                with route_candidate(), trace_worker(engine, state, WORK), capture_install(engine, state, WORK / "preparation-timeline.json",
                                                         tag.source, platform) as markers:
                     timeline = markers
                     return exact_clean(engine, work, state, version, bootstrap, **options)
