@@ -27,7 +27,7 @@ from release_build import PLATFORMS, REPOSITORIES, bounded_file, json_bytes
 from release_bundle import SignedRelease, seal
 from release_ci import exact_ci
 from release_crypto import approved_anchor, derive_public_key
-from release_host import AcceptanceError, CONTEXT, read_core_quota, run
+from release_host import AcceptanceError, CONTEXT, QUOTA_IMAGE, read_core_quota, run
 import release_native
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, read_image
 from release_payload import sha256
@@ -58,7 +58,7 @@ class TrialTag(ReleaseTag):
 
 def admission():
     assert os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
-    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-b-smokes"
+    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-a-control"
     assert revision(HERE, "HEAD") == os.environ["GITHUB_SHA"]
     ref = "refs/tags/" + TRIAL_TAG
     assert revision(HERE, ref) == "69af57e63de11854480c5ee7a37852e5cab6949a"
@@ -204,6 +204,14 @@ def safe_worker_diagnostics(stderr):
                       value.get("mise_stage", ""), value.get("mise_failure_kind", ""), value.get("mise_lock_issue", ""))
             if all(isinstance(item, str) and re.fullmatch(r"[a-z_]{0,64}", item) for item in fields):
                 codes.add(fields)
+            backend = value.get("backend")
+            if backend in TOOL_BACKENDS.values():
+                print(f"Worker lock backend {backend}", flush=True)
+            if value.get("timed_out") is True:
+                print("Worker lock timed out", flush=True)
+            code = value.get("exit_code")
+            if type(code) is int and 0 <= code <= 255:
+                print(f"Worker lock exit={code}", flush=True)
             error = value.get("error")
             if isinstance(error, str):
                 clues = {
@@ -211,6 +219,9 @@ def safe_worker_diagnostics(stderr):
                         "github_cli_platform_archive_unverified",
                     "mise output exceeded its limit": "mise_output_limit",
                     "API rate limit exceeded": "github_api_rate_limit_exceeded",
+                    "mise returned an invalid response during lock": "invalid_lock_response",
+                    "mise lock command timed out": "lock_timed_out",
+                    "mise lock command failed": "lock_command_failed",
                 }
                 for phrase, label in clues.items():
                     if phrase in error:
@@ -226,6 +237,113 @@ def safe_worker_diagnostics(stderr):
                  b"authorization required", b"buildx", b"duration exceeded"):
         if clue in stderr.lower():
             print("Installer stderr contains fixed clue:", clue.decode(), flush=True)
+
+
+TOOL_BACKENDS = {
+    "claude": "npm:@anthropic-ai/claude-code",
+    "codex": "npm:@openai/codex",
+    "github-cli": "aqua:cli/cli",
+    "gitlab-cli": "gitlab:gitlab-org/cli",
+}
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]{1,32})?")
+LOCK_SCRIPT = r"""
+dir=$(mktemp -d /tmp/pandbox-mise-command-trial-XXXXXX)
+cache=$(mktemp -d /opt/pandbox/mise-cache/pandbox-mise-cache-trial-XXXXXX)
+trap 'rm -rf -- "$dir" "$cache"' EXIT
+cd "$dir"
+umask 077
+printf '%s\n' "$1" >mise.toml
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$dir" \
+  XDG_CONFIG_HOME="$dir/config" MISE_CONFIG_DIR="$dir/config" MISE_DATA_DIR="$dir/data" \
+  MISE_CACHE_DIR="$cache" MISE_STATE_DIR="$dir/state" MISE_USE_VERSIONS_HOST=0 \
+  MISE_TRUSTED_CONFIG_PATHS="$dir" MISE_ALL_COMPILE=0 MISE_NODE_COMPILE=0 MISE_LOG_LEVEL=trace \
+  /usr/local/bin/mise --no-hooks lock --platform linux-arm64
+code=$?
+if [ -f mise.lock ]; then
+  printf '\nPANDBOX_TRIAL_LOCK\n'
+  cat mise.lock
+fi
+exit "$code"
+"""
+
+
+def safe_lock_http(stderr):
+    text = stderr.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if "api.github.com" in line:
+            status = re.search(r"(?:HTTP(?:/[0-9.]+)?\s+|status(?:\s+code)?[:= ]+)\s*([1-5][0-9]{2})", line, re.I)
+            if status:
+                print("Mise GitHub API HTTP status", status[1], flush=True)
+    labels = {
+        "secondary rate limit": "secondary_rate_limit",
+        "api rate limit exceeded": "core_rate_limit",
+        "abuse detection": "abuse_detection",
+        "connection reset": "connection_reset",
+        "timed out": "request_timeout",
+        "checksum does not match": "checksum_mismatch",
+        "no matching asset": "no_matching_asset",
+        "libatomic.so.1": "libatomic_unavailable",
+    }
+    for clue, label in labels.items():
+        if clue in text.lower():
+            print("Mise replay diagnostic", label, flush=True)
+
+
+def reproduce_lock(engine, worker, catalog):
+    versions = {row["id"]: row["version"] for row in catalog
+                if row.get("id") in TOOL_BACKENDS and VERSION_PATTERN.fullmatch(str(row.get("version")))}
+    if set(versions) != set(TOOL_BACKENDS):
+        print("Exact four-tool lock replay unavailable", flush=True)
+        return
+    cmd = ["docker", "--context", CONTEXT, "exec", worker, "/bin/sh", "-c", LOCK_SCRIPT,
+           "trial-lock", "[tools]\n" + "".join(
+               f'"{TOOL_BACKENDS[tool]}" = "{version}"\n' for tool, version in sorted(versions.items())
+           )]
+    result = run(cmd, env=engine.environment, timeout=engine.remaining(145), success=False)
+    print("Exact four-tool lock replay exit", result.returncode, flush=True)
+    safe_lock_http(result.stderr)
+    raw = result.stdout.partition(b"\nPANDBOX_TRIAL_LOCK\n")[2]
+    if not raw:
+        print("Exact four-tool lock replay produced no lock file", flush=True)
+    elif len(raw) <= 4 * 1024 * 1024:
+        lock = tomllib.loads(raw.decode("utf-8"))
+        gh = next((row for row in lock.get("tools", {}).get("aqua:cli/cli", [])
+                   if row.get("version") == versions["github-cli"] and row.get("backend") == "aqua:cli/cli"), None)
+        if gh is None:
+            print("GitHub CLI exact version/backend entry absent", flush=True)
+        else:
+            fields = gh.get("platforms.linux-arm64")
+            print('[[tools."aqua:cli/cli"]] version=' + gh["version"] + " backend=aqua:cli/cli", flush=True)
+            print('[tools."aqua:cli/cli"."platforms.linux-arm64"]', "present" if fields else "absent", flush=True)
+            if fields:
+                candidate = urlsplit(fields.get("url", ""))
+                url = candidate.geturl() if (candidate.netloc == "github.com" and candidate.scheme == "https"
+                    and not candidate.query and not candidate.fragment and re.fullmatch(
+                        r"/cli/cli/releases/download/[A-Za-z0-9_.-]+/gh_[A-Za-z0-9_.-]+\.tar\.gz", candidate.path
+                    )) else "missing_or_other"
+                checksum = fields.get("checksum", "")
+                if not re.fullmatch(r"sha256:[a-f0-9]{64}", checksum):
+                    checksum = "missing_or_invalid"
+                print("GitHub CLI platform entry url", url, "checksum", checksum, flush=True)
+    version = versions["github-cli"]
+    response = engine.call([
+        "run", "--rm", "--network", "container:" + worker, "--read-only", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", QUOTA_IMAGE, "--disable", "--noproxy", "*", "--ipv4",
+        "--silent", "--max-time", "10", "--max-filesize", "262144",
+        "--write-out", "\n%{http_code} %{header_json}",
+        f"https://api.github.com/repos/cli/cli/releases/tags/v{version}",
+    ], timeout=20)
+    body, _, trailer = response.rpartition("\n")
+    http, _, metadata = trailer.partition(" ")
+    headers = json.loads(metadata)
+    reset = headers.get("x-ratelimit-reset", ["-"])[0]
+    remaining = headers.get("x-ratelimit-remaining", ["-"])[0]
+    retry_after = headers.get("retry-after", ["-"])[0]
+    print("Worker GitHub release probe HTTP", int(http),
+          "remaining", remaining if str(remaining).isdigit() else "-",
+          "reset", reset if str(reset).isdigit() else "-",
+          "retry_after", retry_after if str(retry_after).isdigit() else "-",
+          "secondary_limit", "secondary rate limit" in body.lower(), flush=True)
 
 
 def default_preparation(engine):
@@ -281,6 +399,7 @@ print(JSON.stringify({
         command = ["docker", "--context", CONTEXT, "logs", "--tail", "150", worker]
         logs = run(command, env=engine.environment, timeout=10, success=False)
         safe_worker_diagnostics(logs.stdout + logs.stderr)
+        reproduce_lock(engine, worker, data["latest"])
     except Exception as error:
         print(f"Worker diagnostics unavailable: {type(error).__name__}", flush=True)
 
@@ -393,6 +512,27 @@ def smoke(tag, platform):
     print("Exact candidate clean install passed", platform, flush=True)
 
 
+def archived_a():
+    platform = "linux/arm64"
+    with acceptance.host_engine(platform) as (engine, engine_id, work):
+        baseline, selected = acceptance.archived_baseline(work)
+        state = work / "state"
+        with acceptance.route_assets(engine, work, acceptance.asset_routes(acceptance.BASELINE_VERSION, baseline)):
+            with patch("release_host.read_core_quota", side_effect=read_and_report_quota):
+                started = time.monotonic()
+                try:
+                    acceptance.clean_install(engine, work, state, acceptance.BASELINE_VERSION, baseline["install.py"],
+                                             quota_reserve=1100)
+                except AcceptanceError as error:
+                    if error.code == "installer_default_preparation":
+                        default_preparation(engine)
+                    raise
+                acceptance.assert_release(engine, state, platform, selected, baseline)
+                print(f"Exact archived A passed clean install after {time.monotonic() - started:.1f} s."
+                      f" Engine={engine_id}", flush=True)
+                default_preparation(engine)
+
+
 if __name__ == "__main__":
     tag = admission()
     step = sys.argv[1]
@@ -405,5 +545,7 @@ if __name__ == "__main__":
             restore(tag)
         elif step == "smoke":
             smoke(tag, sys.argv[2])
+        elif step == "a":
+            archived_a()
     except AcceptanceError as error:
         sys.exit(f"Native trial failed: {error.code}")
