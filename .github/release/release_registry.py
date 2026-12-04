@@ -23,6 +23,14 @@ import public_release as release
 REGISTRY = 'https://ghcr.io'
 INDEX = "application/vnd.oci.image.index.v1+json"
 UPLOAD_PATH = re.compile(r"(?:uploads/[A-Za-z0-9_-]{1,128}|upload/[0-9]{1,16}\.[A-Za-z0-9_-]{1,111})")
+# release-promoted-1, run 47229267829/1, artifact 15786748297.
+OLD_V011_TAG = "2e962927ef9075cf463aa783784e923c4cfdec88"
+OLD_V011_INDEXES = {
+    "manager": "sha256:292803823534d75723e58b9f191aad2ce8ac83b7c8d27654e2924db4a3a39653",
+    "tool_worker": "sha256:373d7270c4682535da78aa3463fe85e7e1b616dd4c1adf6f4fb9148166022c3a",
+    "sandbox_base": "sha256:f62d3177178a1df83aa91cd862db1cf4ebc008bebbfdb400914f9d5bf0fad53a",
+    "sandbox_prerequisites": "sha256:6a6d8a6e3b6b3a1d1fef3fe6f8e494f4c3d702f3bffddb82efcd8feb3b578e7e",
+}
 
 
 class PackageWriteRefused(ValueError):
@@ -80,21 +88,30 @@ class Registry:
             raise ValueError('GHCR token response exceeds its limit')
         return release.decode_json(body, 'GHCR token')['token']
 
-    def exact_manifest(self, reference, expected, *, anonymous=False, alias=None):
-        namespace, digest = reference.removeprefix('ghcr.io/').split('@')
+    def read_manifest(self, repository, ref, media_type, limit, *, anonymous=False):
+        namespace = repository.removeprefix("ghcr.io/")
         token = self.access_token(namespace, anonymous=anonymous)
-        url = f'{REGISTRY}/v2/{namespace}/manifests/{alias or digest}'
-        request = Request(url, headers={'Authorization': 'Bearer ' + token, 'Accept': expected['mediaType']})
+        url = f"{REGISTRY}/v2/{namespace}/manifests/{ref}"
+        request = Request(url, headers={"Authorization": "Bearer " + token, "Accept": media_type})
         try:
             with self.opener.open(request, timeout=30) as response:
-                data = response.read(expected['size'] + 1)
-                media_type = response.headers.get_content_type()
+                data = response.read(limit + 1)
+                if not 0 < len(data) <= limit or response.headers.get_content_type() != media_type:
+                    raise ValueError("GHCR manifest response differs from the required media type or size")
         except HTTPError as exc:
             if exc.code == 404:
-                return False
+                exc.close()
+                return None
             raise
-        if (len(data) != expected['size'] or 'sha256:' + release.sha256(data) != digest
-                or media_type != expected['mediaType']):
+        return data
+
+    def exact_manifest(self, reference, expected, *, anonymous=False, alias=None):
+        repository, digest = reference.split("@")
+        data = self.read_manifest(repository, alias or digest, expected["mediaType"], expected["size"],
+                                  anonymous=anonymous)
+        if data is None:
+            return False
+        if len(data) != expected["size"] or "sha256:" + release.sha256(data) != digest:
             raise ValueError('GHCR leaf manifest read-back differs from the verified bytes')
         return True
 
@@ -137,33 +154,31 @@ class Registry:
                     if not cancel_unsupported(error):
                         raise ValueError("GHCR did not confirm cancellation of the empty upload") from None
 
-    def ensure_index(self, repository, version, manifests, check_before_write):
-        data = json_bytes({
-            "schemaVersion": 2, "mediaType": INDEX,
-            "manifests": [
-                manifests[platform] | {"platform": {"os": "linux", "architecture": platform.split("/")[1]}}
-                for platform in PLATFORMS
-            ],
+    def put_index(self, repository, ref, data, expected):
+        namespace = repository.removeprefix("ghcr.io/")
+        token = self.access_token(namespace)
+        request = Request(f"{REGISTRY}/v2/{namespace}/manifests/{ref}", data=data, method="PUT", headers={
+            "Authorization": "Bearer " + token, "Content-Type": INDEX,
         })
-        expected = {"digest": "sha256:" + release.sha256(data), "size": len(data), "mediaType": INDEX}
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                if response.status != 201 or response.headers.get("Docker-Content-Digest") != expected["digest"]:
+                    raise ValueError("GHCR index publication did not match the approved bytes")
+        except HTTPError as error:
+            if error.code < 500:
+                raise
+            error.close()
+            # A server error may arrive after PUT committed. Only read back.
+        except (OSError, HTTPException):
+            # The response may have been lost after PUT committed.
+            pass
         reference = repository + "@" + expected["digest"]
-        with promotion_phase("index_readback"):
-            present = self.exact_manifest(reference, expected, alias=version)
-        if not present:
-            namespace = repository.removeprefix("ghcr.io/")
-            with promotion_phase("index_put"):
-                token = self.access_token(namespace)
-                check_before_write()
-                request = Request(f"{REGISTRY}/v2/{namespace}/manifests/{version}", data=data, method="PUT", headers={
-                    "Authorization": "Bearer " + token, "Content-Type": INDEX,
-                })
-                with self.opener.open(request, timeout=60) as response:
-                    if response.status != 201 or response.headers.get("Docker-Content-Digest") != expected["digest"]:
-                        raise ValueError("GHCR index publication did not match the approved bytes")
-        with promotion_phase("index_readback"):
-            if not self.exact_manifest(reference, expected, anonymous=True, alias=version):
-                raise ValueError("the release index is not anonymously available")
-        return expected
+        if not self.exact_manifest(reference, expected, anonymous=True, alias=ref):
+            raise ValueError("the release index is not anonymously available")
+
+    def alias_digest(self, repository, version, *, anonymous=False):
+        data = self.read_manifest(repository, version, INDEX, MAX_JSON_BYTES, anonymous=anonymous)
+        return None if data is None else "sha256:" + release.sha256(data)
 
     def copy(self, layout, selector, reference):
         if not self.skopeo:
@@ -216,6 +231,60 @@ def assemble_oci(native_root, tag, signed, target, artifacts):
     return manifests
 
 
+def index_manifest(manifests, role):
+    data = json_bytes({
+        "schemaVersion": 2, "mediaType": INDEX,
+        "manifests": [
+            manifests[platform][role] | {"platform": {"os": "linux", "architecture": platform.split("/")[1]}}
+            for platform in PLATFORMS
+        ],
+    })
+    return data, {"digest": "sha256:" + release.sha256(data), "size": len(data), "mediaType": INDEX}
+
+
+def old_index_digests(tag):
+    if (tag.repository == "koltsovdev/pandbox" and tag.repository_id == 1478543302
+            and tag.version == "v0.1.1" and tag.tag_object != OLD_V011_TAG):
+        return OLD_V011_INDEXES
+    return {}
+
+
+def alias_state(registry, repositories, version, indexes, permitted, *, anonymous=False):
+    observed = {}
+    with promotion_phase("index_alias_admission"):
+        for role, repository in repositories.items():
+            digest = registry.alias_digest(repository, version, anonymous=anonymous)
+            if digest not in (None, indexes[role]["digest"], permitted.get(role)):
+                raise ValueError("release index alias has an unknown digest")
+            observed[role] = digest
+    return observed
+
+
+def finalize_indexes(registry, repositories, version, manifests, indexes, permitted, check_draft):
+    payloads = {}
+    for role in repositories:
+        data, expected = index_manifest(manifests, role)
+        if expected != indexes[role]:
+            raise PromotionError("index_binding")
+        payloads[role] = data
+    # Reject unknown state across all aliases before changing any one of them.
+    observed = alias_state(registry, repositories, version, indexes, permitted)
+    for role, repository in repositories.items():
+        expected = indexes[role]
+        if observed[role] != expected["digest"]:
+            check_draft()
+            with promotion_phase("index_alias_put"):
+                if registry.alias_digest(repository, version) != observed[role]:
+                    raise ValueError("release index alias changed before publication")
+                registry.put_index(repository, version, payloads[role], expected)
+    with promotion_phase("index_alias_readback"):
+        for role, repository in repositories.items():
+            expected = indexes[role]
+            if not registry.exact_manifest(repository + "@" + expected["digest"], expected,
+                                           anonymous=True, alias=version):
+                raise ValueError("release index alias was not published")
+
+
 def promote_release(repo, tag, signed, native_root, scratch, token, artifacts):
     with promotion_phase("source_verify"):
         inputs, input_digest = approved_inputs(repo, tag)
@@ -246,16 +315,20 @@ def promote_release(repo, tag, signed, native_root, scratch, token, artifacts):
             with promotion_phase("leaf_readback"):
                 if not registry.exact_manifest(reference, leaf, anonymous=True):
                     raise ValueError("an exact native release leaf is not anonymously available")
-    indexes = {
-        role: registry.ensure_index(repository, tag.version, {
-            platform: manifests[platform][role][1] for platform in PLATFORMS
-        }, live)
-        for role, repository in REPOSITORIES.items()
-    }
-    return {"manifests": {
+    leaves = {
         platform: {role: data[1] for role, data in selected.items()}
         for platform, selected in manifests.items()
-    }, "indexes": indexes}
+    }
+    indexes = {}
+    for role, repository in REPOSITORIES.items():
+        data, expected = index_manifest(leaves, role)
+        digest = expected["digest"]
+        with promotion_phase("index_stage"):
+            if not registry.exact_manifest(repository + "@" + digest, expected, anonymous=True):
+                live()
+                registry.put_index(repository, digest, data, expected)
+        indexes[role] = expected
+    return {"manifests": leaves, "indexes": indexes}
 
 
 def verify_promoted(tag, signed, proof):
@@ -280,5 +353,7 @@ def verify_promoted(tag, signed, proof):
                 raise ValueError("promoted release no longer matches the signed images")
     for role, repository in REPOSITORIES.items():
         index = Descriptor.parse(indexes[role], {INDEX}, MAX_JSON_BYTES)
-        if not registry.exact_manifest(repository + "@" + index.digest, index.json(), anonymous=True, alias=tag.version):
+        if index.json() != index_manifest(manifests, role)[1]:
+            raise ValueError("promoted release index does not bind the signed leaves")
+        if not registry.exact_manifest(repository + "@" + index.digest, index.json(), anonymous=True):
             raise ValueError("promoted release index is no longer available")
