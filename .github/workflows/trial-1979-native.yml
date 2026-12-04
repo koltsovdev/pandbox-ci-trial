@@ -1,22 +1,53 @@
-name: Trial 1979 standalone GitHub CLI lock observation
+name: Trial 1979 native GitHub CLI archive transfer
 on:
   push:
-    branches: [diag/1979-gh-lock-egress]
+    branches: [diag/1979-gh-transport-frequency]
 permissions:
   contents: read
 jobs:
   lock:
     if: github.repository_id == '1479775932'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 6
+    name: ${{ matrix.platform }} sample ${{ matrix.sample }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        sample: [one, two]
+        include:
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 1
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 2
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 3
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 4
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 5
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            sample: 6
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            sample: 1
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            sample: 2
+    env:
+      TRIAL_PLATFORM: ${{ matrix.platform }}
+      TRIAL_SAMPLE: ${{ matrix.sample }}
     steps:
       - run: |
           git init --quiet
           git -c credential.helper= fetch --depth 1 https://github.com/koltsovdev/pandbox-ci-trial.git "$GITHUB_SHA"
           git -c advice.detachedHead=false checkout --detach FETCH_HEAD
-          env_keys=GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,RUNNER_ENVIRONMENT
-          sudo --non-interactive --preserve-env="$env_keys" python3 -B trial_1979_gh_egress.py
+          git init --quiet candidate
+          git -C candidate -c credential.helper= fetch --depth 1 https://github.com/koltsovdev/pandbox-ci-trial.git e3429112f654f5826fd867c1db6eecabd6c4cd2e
+          git -C candidate -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          env_keys=GITHUB_ACTIONS,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,RUNNER_ENVIRONMENT,TRIAL_PLATFORM,TRIAL_SAMPLE
+          sudo --non-interactive --preserve-env="$env_keys" python3 -B trial_1979_transport_frequency.py
