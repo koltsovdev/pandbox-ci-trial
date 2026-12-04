@@ -1,33 +1,20 @@
-name: Trial 1979 archived Worker lock and HTTP observation
+name: Trial 1979 standalone GitHub CLI lock observation
 on:
   push:
-    branches: [diag/1979-lock-http]
-permissions: {}
-concurrency:
-  group: trial-1979-lock
-  cancel-in-progress: false
-env:
-  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PLATFORM,PANDBOX_ACCEPTANCE_DEADLINE,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64
+    branches: [diag/1979-gh-lock-egress]
+permissions:
+  contents: read
 jobs:
-  archived:
+  lock:
     if: github.repository_id == '1479775932'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 7
-    permissions:
-      contents: read
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [one, two]
     steps:
-      - name: Record the acceptance deadline
-        run: printf 'PANDBOX_ACCEPTANCE_DEADLINE=%s\n' "$(( $(date +%s) + 1470 ))" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: e3429112f654f5826fd867c1db6eecabd6c4cd2e
-          path: candidate
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Replay the lock in the archived ARM64 Worker and observe real API responses
-        run: sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_native.py lock
+      - run: python3 -B trial_1979_gh_egress.py
