@@ -14,6 +14,8 @@ import subprocess
 import sys
 from threading import Thread
 import time
+import tomllib
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +58,7 @@ class TrialTag(ReleaseTag):
 
 def admission():
     assert os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
-    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-native-replay"
+    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-b-smokes"
     assert revision(HERE, "HEAD") == os.environ["GITHUB_SHA"]
     ref = "refs/tags/" + TRIAL_TAG
     assert revision(HERE, ref) == "69af57e63de11854480c5ee7a37852e5cab6949a"
@@ -94,11 +96,11 @@ def audit(tag, platform):
         stream.write("receipt_sha256=" + sha256(data) + "\n")
 
 
-def routes_from(closed):
+def routes_from(closed, platform):
     routes = {}
     for role, closure in closed.items():
         leaf = Descriptor.parse(closure["manifest"], IMAGE_TYPES, MAX_JSON_BYTES)
-        image = read_image(STORE, leaf, "linux/arm64")
+        image = read_image(STORE, leaf, platform)
         actual = image.closure()
         if actual != closure:
             raise ValueError("trial registry image differs from native audit")
@@ -283,7 +285,7 @@ print(JSON.stringify({
         print(f"Worker diagnostics unavailable: {type(error).__name__}", flush=True)
 
 
-def restore(tag):
+def signed_fixture(tag, platform):
     global STORE
     tar_root = WORK / "downloads"
     native_root = WORK / "native-receipts"
@@ -297,10 +299,10 @@ def restore(tag):
             "name": artifact_name("native", tag, platform),
         }
     native_downloads(tar_root, native_root, tag, json.dumps(artifacts))
-    arm = native_root / artifacts["linux/arm64"]["name"]
-    STORE = Layout(arm / "staging")
-    audit_receipt = json.loads((arm / "native-receipt.json").read_bytes())
-    routes = routes_from(audit_receipt["oci"])
+    target = native_root / artifacts[platform]["name"]
+    STORE = Layout(target / "staging")
+    audit_receipt = json.loads((target / "native-receipt.json").read_bytes())
+    routes = routes_from(audit_receipt["oci"], platform)
     key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ed25519"])
     prod_anchor, trial_anchor = approved_anchor(), derive_public_key(key)
     staged = WORK / "fixture-signed"
@@ -308,6 +310,13 @@ def restore(tag):
         seal(PROOF, tag, native_root, staged, key, artifacts)
     receipt = json.loads((staged / "signed-release.json").read_bytes())
     signed = SignedRelease(staged, tag, receipt, receipt["assets"], receipt["bundle_sha256"])
+
+    print("Fixture signing anchor SHA-256", sha256(trial_anchor), flush=True)
+    return signed, artifacts, audit_receipt, routes, prod_anchor, trial_anchor
+
+
+def restore(tag):
+    signed, artifacts, audit_receipt, routes, prod_anchor, trial_anchor = signed_fixture(tag, "linux/arm64")
     exact_clean = acceptance.clean_install
 
     def clean_then_extend(engine, work, state, version, bootstrap, **kwargs):
@@ -348,7 +357,6 @@ def restore(tag):
         with patch("release_acceptance.approved_anchor", return_value=trial_anchor):
             return real_staged(candidate, platform)
 
-    print("Fixture signing anchor SHA-256", sha256(trial_anchor), flush=True)
     with patch("release_acceptance.staged_candidate", side_effect=signed_trial), \
          patch("release_acceptance.clean_install", side_effect=clean_then_extend), \
          patch("release_host.read_core_quota", side_effect=read_and_report_quota):
@@ -361,6 +369,30 @@ def restore(tag):
     print("Exact ARM64 update and cutoff restore passed", flush=True)
 
 
+def smoke(tag, platform):
+    signed, artifacts, audit, routes, _, trial_anchor = signed_fixture(tag, platform)
+    exact_clean = acceptance.clean_install
+
+    def clean_with_transport(engine, work, state, version, bootstrap, **kwargs):
+        with candidate_registry(engine, routes):
+            try:
+                return exact_clean(engine, work, state, version, bootstrap, **kwargs)
+            except AcceptanceError as error:
+                if error.code == "installer_default_preparation":
+                    default_preparation(engine)
+                raise
+
+    with patch("release_acceptance.approved_anchor", return_value=trial_anchor), \
+         patch("release_acceptance.clean_install", side_effect=clean_with_transport), \
+         patch("release_host.read_core_quota", side_effect=read_and_report_quota):
+        result = acceptance.smoke(signed, platform)
+    result |= {"composite": tag.source, "tree": tag.tree, "source_audit": artifacts[platform],
+               "oci": audit["oci"], "transport": "loopback exact OCI fixture",
+               "signed_bundle_sha256": signed.bundle_sha256}
+    (WORK / "smoke-proof.json").write_bytes(json_bytes(result))
+    print("Exact candidate clean install passed", platform, flush=True)
+
+
 if __name__ == "__main__":
     tag = admission()
     step = sys.argv[1]
@@ -371,5 +403,7 @@ if __name__ == "__main__":
             {"build": build, "audit": audit}[step](tag, sys.argv[2])
         elif step == "restore":
             restore(tag)
+        elif step == "smoke":
+            smoke(tag, sys.argv[2])
     except AcceptanceError as error:
         sys.exit(f"Native trial failed: {error.code}")

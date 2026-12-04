@@ -1,17 +1,27 @@
-name: Trial 1979 exact composite ARM64 replay
+name: Trial 1979 exact composite hosted smoke diagnostics
 on:
   push:
-    branches: [diag/1979-native-replay]
+    branches: [diag/1979-b-smokes]
 permissions: {}
 concurrency:
   group: trial-1979-native
   cancel-in-progress: false
 env:
-  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PANDBOX_ACCEPTANCE_DEADLINE,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64
+  BASE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_TEMP,PLATFORM,PANDBOX_ACCEPTANCE_DEADLINE,NATIVE_ID_AMD64,NATIVE_ID_ARM64,NATIVE_DIGEST_AMD64,NATIVE_DIGEST_ARM64,NATIVE_RECEIPT_AMD64,NATIVE_RECEIPT_ARM64
 jobs:
-  restore:
+  smoke:
     if: github.repository_id == '1479775932'
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -37,8 +47,9 @@ jobs:
           path: ${{ runner.temp }}/downloads
           skip-decompress: true
           digest-mismatch: error
-      - name: Run a real archived A to exact composite B to restored A
+      - name: Clean-install the exact candidate from the retained native audit
         env:
+          PLATFORM: ${{ matrix.platform }}
           NATIVE_ID_AMD64: '15795051793'
           NATIVE_ID_ARM64: '15795315997'
           NATIVE_DIGEST_AMD64: '803162fdefa63d82cb1744cbef3e4e17432b6e74d40a81ae180ef6e7367e7d5c'
@@ -46,10 +57,10 @@ jobs:
           NATIVE_RECEIPT_AMD64: '7fc4e9aae17380237759b5babec3e2a789af3b5b38476bef31dd4b9cd551e65a'
           NATIVE_RECEIPT_ARM64: 'df21a286d6be8858fa41e474fa8b489edb19e44c7261b804d5bb314b48b6a04b'
         run: |
-          sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_native.py restore
-          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/restore-proof.json"
+          sudo --non-interactive --preserve-env="$BASE_ENV" python3 -B trial_1979_native.py smoke "$PLATFORM"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/smoke-proof.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: trial-native-restore-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/restore-proof.json
+          name: trial-native-smoke-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-proof.json
           if-no-files-found: error
