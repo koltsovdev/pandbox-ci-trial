@@ -58,7 +58,7 @@ class TrialTag(ReleaseTag):
 
 def admission():
     assert os.environ["GITHUB_REPOSITORY"] == TRIAL and os.environ["GITHUB_REPOSITORY_ID"] == str(TRIAL_ID)
-    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-a-control"
+    assert os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/diag/1979-lock-http"
     assert revision(HERE, "HEAD") == os.environ["GITHUB_SHA"]
     ref = "refs/tags/" + TRIAL_TAG
     assert revision(HERE, ref) == "69af57e63de11854480c5ee7a37852e5cab6949a"
@@ -307,7 +307,16 @@ def reproduce_lock(engine, worker, catalog):
         print("Exact four-tool lock replay produced no lock file", flush=True)
     elif len(raw) <= 4 * 1024 * 1024:
         lock = tomllib.loads(raw.decode("utf-8"))
-        gh = next((row for row in lock.get("tools", {}).get("aqua:cli/cli", [])
+        records = lock.get("tools", {}).get("aqua:cli/cli", [])
+        for row in records:
+            version = row.get("version")
+            backend = row.get("backend")
+            if isinstance(version, str) and VERSION_PATTERN.fullmatch(version):
+                print("GitHub CLI lock row", version, "backend",
+                      backend if backend == "aqua:cli/cli" else ("absent" if backend is None else "other"),
+                      "platform_table", "platforms.linux-arm64" in row,
+                      "provenance_only", set(row) <= {"version", "backend", "specifiers", "provenance"}, flush=True)
+        gh = next((row for row in records
                    if row.get("version") == versions["github-cli"] and row.get("backend") == "aqua:cli/cli"), None)
         if gh is None:
             print("GitHub CLI exact version/backend entry absent", flush=True)
@@ -326,24 +335,27 @@ def reproduce_lock(engine, worker, catalog):
                     checksum = "missing_or_invalid"
                 print("GitHub CLI platform entry url", url, "checksum", checksum, flush=True)
     version = versions["github-cli"]
-    response = engine.call([
+    request = [
         "run", "--rm", "--network", "container:" + worker, "--read-only", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", QUOTA_IMAGE, "--disable", "--noproxy", "*", "--ipv4",
         "--silent", "--max-time", "10", "--max-filesize", "262144",
-        "--write-out", "\n%{http_code} %{header_json}",
-        f"https://api.github.com/repos/cli/cli/releases/tags/v{version}",
-    ], timeout=20)
-    body, _, trailer = response.rpartition("\n")
-    http, _, metadata = trailer.partition(" ")
-    headers = json.loads(metadata)
-    reset = headers.get("x-ratelimit-reset", ["-"])[0]
-    remaining = headers.get("x-ratelimit-remaining", ["-"])[0]
-    retry_after = headers.get("retry-after", ["-"])[0]
-    print("Worker GitHub release probe HTTP", int(http),
-          "remaining", remaining if str(remaining).isdigit() else "-",
-          "reset", reset if str(reset).isdigit() else "-",
-          "retry_after", retry_after if str(retry_after).isdigit() else "-",
-          "secondary_limit", "secondary rate limit" in body.lower(), flush=True)
+        "--write-out", "\nPANDBOX_HTTP\n%{http_code}\n%header{x-ratelimit-remaining}\n"
+                       "%header{x-ratelimit-reset}\n%header{retry-after}\n",
+    ]
+    for probe, url in (
+        ("exact_release", f"https://api.github.com/repos/cli/cli/releases/tags/v{version}"),
+        ("recent_releases", "https://api.github.com/repos/cli/cli/releases?per_page=5"),
+    ):
+        response = engine.call([*request, url], timeout=20)
+        body, delimiter, trailer = response.rpartition("\nPANDBOX_HTTP\n")
+        assert delimiter
+        http, remaining, reset, retry_after, *_ = trailer.split("\n")
+        print("Worker GitHub", probe, "HTTP", int(http),
+              "remaining", remaining if remaining.isdigit() else "-",
+              "reset", reset if reset.isdigit() else "-",
+              "retry_after", retry_after if retry_after.isdigit() else "-",
+              "secondary_limit", "secondary rate limit" in body.lower(),
+              "abuse_detection", "abuse detection" in body.lower(), flush=True)
 
 
 def default_preparation(engine):
@@ -533,6 +545,25 @@ def archived_a():
                 default_preparation(engine)
 
 
+def lock_control():
+    platform = "linux/arm64"
+    pinned = {"claude": "2.1.335", "codex": "0.173.0", "github-cli": "2.106.0", "gitlab-cli": "1.134.0"}
+    with acceptance.host_engine(platform) as (engine, _, work):
+        _, selected = acceptance.archived_baseline(work)
+        reference = selected.images["tool_worker"]
+        engine.call(["pull", "--platform", platform, reference], timeout=60)
+        image = engine.inspect("image", reference)
+        assert reference in image["RepoDigests"] and image["Architecture"] == "arm64"
+        print("Exact archived A Worker", reference, flush=True)
+        worker = engine.call(["run", "--detach", "--rm", "--entrypoint", "/bin/sh", reference, "-c", "sleep 240"]).strip()
+        assert re.fullmatch(r"[a-f0-9]{64}", worker)
+        try:
+            read_and_report_quota(engine, "container:" + worker)
+            reproduce_lock(engine, worker, [{"id": tool, "version": version} for tool, version in pinned.items()])
+        finally:
+            engine.call(["rm", "--force", worker], timeout=10)
+
+
 if __name__ == "__main__":
     tag = admission()
     step = sys.argv[1]
@@ -547,5 +578,7 @@ if __name__ == "__main__":
             smoke(tag, sys.argv[2])
         elif step == "a":
             archived_a()
+        elif step == "lock":
+            lock_control()
     except AcceptanceError as error:
         sys.exit(f"Native trial failed: {error.code}")
