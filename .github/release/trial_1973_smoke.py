@@ -1,0 +1,156 @@
+"""Reproduce the failed hosted smoke with immutable artifacts from the production run."""
+from contextlib import contextmanager
+from dataclasses import asdict
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path.cwd() / "production/.github/release"))
+import release_acceptance
+import release_host
+import release_receipts
+from release_bundle import read_signed
+from release_ci import github_json
+from release_draft import read_proof
+from release_github import GitHubDrafts
+from release_registry import verify_promoted
+from release_tag import ReleaseTag
+
+TAG = ReleaseTag("koltsovdev/pandbox", 1478543302, 47229267829, 1, "v0.1.1",
+                 "2e962927ef9075cf463aa783784e923c4cfdec88", "30a629704eba8dc168a9f3888031c355d0a0d685",
+                 "59b37cf9ad31b3ff8ad1e819129f530998392173",
+                 "22fc6259d5f2555ef1a618220f5d487c05114e69e9e39e9d2c8ec2caede64c1c")
+DRAFT = 468517814
+FILES = {
+    "release-signed-1": (829685727, 2261304, "44766f449c06bb272491e97f20b1e4eee6a739c0399a58f3e0a249d0343cdaf6"),
+    "release-promoted-1": (829685726, 1095, "b74c10984e734f7e18ab4d382077986f779d4d26ba21cf5207819b1d3479e2d5"),
+}
+SIGNED_RECEIPT = "b9720c76aa165a82666e8c8374fcfc4a0c75e939486a24be1f706f5226fc80db"
+PROOF_RECEIPT = "dd83f6fc560779d053915ea9a21317a0460896dde978928cc25ac9f76f13db10"
+CANONICAL = "unix:///var/run/docker.sock"
+
+
+def stage(root, trial_token):
+    client = GitHubDrafts(trial_token, "koltsovdev/pandbox-ci-trial")
+    draft = client._json(f"/releases/{DRAFT}")
+    if draft["draft"] is not True or draft["tag_name"] != "trial-1973-smoke-inputs-47229267829":
+        raise ValueError("diagnostic inputs are not in the exact non-public draft")
+    assets = {item["id"]: item for item in draft["assets"]}
+    if set(assets) != {item[0] for item in FILES.values()}:
+        raise ValueError("diagnostic draft inventory differs")
+    for name, (identifier, size, digest) in FILES.items():
+        meta = assets[identifier]
+        if (meta["name"], meta["size"], meta["digest"]) != (name + ".zip", size, "sha256:" + digest):
+            raise ValueError("diagnostic asset metadata differs")
+        data = client.read_asset(identifier, size)
+        if len(data) != size or sha256(data).hexdigest() != digest:
+            raise ValueError("diagnostic artifact hash differs")
+        dest = root / name
+        dest.mkdir(mode=0o700)
+        with ZipFile(BytesIO(data)) as artifact:
+            for item in artifact.infolist():
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.-]+", item.filename) or item.file_size > 4*1024*1024:
+                    raise ValueError("unsafe diagnostic ZIP member")
+                with (dest / item.filename).open("xb") as stream:
+                    stream.write(artifact.read(item))
+        print(f"Verified {name} ZIP sha256:{digest}", flush=True)
+
+
+def safe_install_status(work):
+    path = work / "state/install-status.json"
+    if not path.is_file() or path.stat().st_size > 16*1024:
+        print("Installer status absent", flush=True)
+        return
+    value = json.loads(path.read_bytes())
+    for key in ("status", "stage", "reason_code"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[a-z_]{1,64}", item):
+            print(f"Installer {key}={item}", flush=True)
+    if value.get("message") in ("managed dependencies did not become ready", "managed dependencies failed to start"):
+        print(value["message"], flush=True)
+
+
+def canonical_id(engine):
+    env = dict(engine.environment)
+    env.pop("DOCKER_CONTEXT", None)
+    observed = subprocess.run(["docker", "--host", CANONICAL, "info", "--format", "{{.ID}}"], env=env,
+                              capture_output=True, text=True, check=False, timeout=8)
+    return observed.stdout.strip() if observed.returncode == 0 else None
+
+
+def exercise(signed, platform, mode):
+    run_original = release_host.run
+    popen_original = subprocess.Popen
+    host_original = release_host.host_engine
+
+    def run(command, **kwargs):
+        result = run_original(command, **kwargs)
+        if command[:2] == ["python3", "-I"]:
+            print(f"Exact installer return code {result.returncode}", flush=True)
+        return result
+
+    def popen(command, *args, **kwargs):
+        if mode == "canonical" and command[0] == "dockerd":
+            command = [*command, "--host", CANONICAL]
+        return popen_original(command, *args, **kwargs)
+
+    @contextmanager
+    def host(target):
+        with host_original(target) as (engine, engine_id, work):
+            same = canonical_id(engine) == engine_id
+            print(f"Compose socket reaches isolated Engine: {same}", flush=True)
+            if same != (mode == "canonical"):
+                raise ValueError("unexpected Compose socket identity")
+            try:
+                yield engine, engine_id, work
+            except Exception:
+                safe_install_status(work)
+                raise
+
+    try:
+        with (patch.object(release_host, "run", run), patch.object(release_host.subprocess, "Popen", popen),
+              patch.object(release_acceptance, "host_engine", host)):
+            result = release_acceptance.smoke(signed, platform)
+    except Exception as error:
+        # Only fixed source messages or HTTP statuses enter the public trial log.
+        safe = re.fullmatch(r"(?:public installer returned an unexpected status|release acceptance [a-z ]+"
+                            r"|running Manager identity differs from the deployment receipt"
+                            r"|installed release differs from the verified signed candidate"
+                            r"|HTTP Error [0-9]{3}: [A-Za-z ]+)", str(error))
+        print(f"Smoke exception {type(error).__name__}: {safe.group() if safe else 'details withheld'}", flush=True)
+        if mode == "original":
+            raise SystemExit(1)
+        raise SystemExit(2)
+    print(f"Exact clean smoke passed {result['platform']}", flush=True)
+
+
+def main():
+    assert os.environ["GITHUB_REPOSITORY_ID"] == "1479775932"
+    token = os.environ.pop("GITHUB_TOKEN")
+    with TemporaryDirectory(prefix="pandbox-smoke-inputs-") as temp:
+        root = Path(temp)
+        stage(root, token)
+        # Production artifact metadata is public. Never send the trial token across repositories.
+        with patch.object(release_receipts, "github_json", lambda path, _token, **kw: github_json(path, None, **kw)):
+            signed = read_signed(root / "release-signed-1", TAG, SIGNED_RECEIPT)
+            promoted, metadata = read_proof(root, TAG, signed, "promoted")
+        if metadata["proof_sha256"] != PROOF_RECEIPT or signed.receipt["release"] != asdict(TAG):
+            raise ValueError("unexpected proof or signed attempt")
+        verify_promoted(TAG, signed, promoted)
+        print(f"Verified signed release and anonymous promotion for run {TAG.run_id}/{TAG.run_attempt}", flush=True)
+        exercise(signed, os.environ["PLATFORM"], os.environ["MODE"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        sys.exit(f"Diagnostic stopped before smoke: {type(error).__name__}")

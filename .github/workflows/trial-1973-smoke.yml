@@ -1,0 +1,42 @@
+name: Smoke exact promoted v0.1.1 on disposable runners
+on:
+  push:
+    branches: [diag/1973-smoke-repro]
+permissions: {}
+jobs:
+  smoke:
+    if: github.repository_id == '1479775932'
+    name: ${{ matrix.mode }} / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mode: [original, canonical]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: koltsovdev/pandbox
+          ref: 30a629704eba8dc168a9f3888031c355d0a0d685
+          path: production
+          persist-credentials: false
+      - name: Verify draft input pins and run the exact release smoke
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          sudo --non-interactive --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_TOKEN,GITHUB_REPOSITORY_ID,PLATFORM,MODE \
+            python3 -B .github/release/trial_1973_smoke.py
