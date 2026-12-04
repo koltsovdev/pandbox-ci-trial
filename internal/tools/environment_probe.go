@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/artifact"
@@ -56,7 +57,11 @@ func (w *Worker) confirmEnvironmentCandidate(ctx context.Context, repo environme
 		},
 	}
 	target := req.Target()
+	preparetrace.Stage(ctx, environment.StageSandboxConfirmation)
+	preparetrace.Target(ctx, target, resolution.ArtifactGeneration)
+	preparetrace.Record(ctx, preparetrace.Event{Event: "confirmation_target", BuildKey: resolution.WorkspaceBuildKey})
 	if profilePreparationParked(profile, environment.SandboxConfirmationWorkStage, target) {
+		preparetrace.Reason(ctx, "parked")
 		return profilePublicationDeferred, nil
 	}
 	prepared, release, acquired, err := w.acquireProfilePreparation(ctx, profile.ID, environment.StageSandboxConfirmation)
@@ -73,6 +78,7 @@ func (w *Worker) confirmEnvironmentCandidate(ctx context.Context, repo environme
 		return profilePublicationUnconfirmed, err
 	}
 	if !ok {
+		preparetrace.Reason(ctx, "claim_declined")
 		return profilePublicationDeferred, nil
 	}
 	req.Claimant, req.Fence = claim.Claimant, claim.Fence
@@ -134,6 +140,9 @@ func (w *Worker) confirmEnvironmentCandidate(ctx context.Context, repo environme
 	finished, finishErr := repo.FinishEnvironmentPreparation(finishCtx, profile, claim, &failure, w.now().UTC())
 	if err := errors.Join(err, finishErr); err != nil || outcome == profilePublicationDeferred && !finished {
 		return profilePublicationUnconfirmed, err
+	}
+	if outcome == profilePublicationDeferred && finished {
+		preparetrace.Reason(ctx, "confirmation_busy_saved")
 	}
 	return outcome, nil
 }

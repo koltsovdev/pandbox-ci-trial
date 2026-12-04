@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"io"
 	"log/slog"
 	"net/http"
@@ -502,6 +503,8 @@ func (w *Worker) retainWarmConfirmed(current map[string]bool) {
 }
 
 func (w *Worker) BuildOne(ctx context.Context) (resultErr error) {
+	ctx = preparetrace.Begin(ctx, "build_one", "")
+	preparetrace.Stage(ctx, "claiming")
 	ctx, release, acquired, err := w.acquirePreparation(ctx)
 	if err != nil || !acquired {
 		return err
@@ -516,6 +519,7 @@ func (w *Worker) BuildOne(ctx context.Context) (resultErr error) {
 	recoveryKey, _ := PreparationRecoveryTarget(ctx)
 	recovering := recoveryKey != ""
 	if recovering {
+		preparetrace.Reason(ctx, "recovery")
 		if reader, ok := w.repository.(interface {
 			Artifact(context.Context, string) (Artifact, error)
 		}); ok {
@@ -560,9 +564,15 @@ func (w *Worker) BuildOne(ctx context.Context) (resultErr error) {
 	}
 	artifact, ok, err := w.repository.ClaimArtifact(ctx, w.id, w.config.Lease)
 	if err != nil {
+		if !recovering {
+			preparetrace.Reason(ctx, "claim_error")
+		}
 		return err
 	}
 	if !ok {
+		if !recovering {
+			preparetrace.Reason(ctx, "empty_queue")
+		}
 		if !recovering && claimTurn {
 			if consumed, err := side(); consumed {
 				return err
@@ -572,6 +582,10 @@ func (w *Worker) BuildOne(ctx context.Context) (resultErr error) {
 			return w.finishPreparationReconcile(ctx)
 		}
 		return nil
+	}
+	preparetrace.Target(ctx, artifact.BuildKey, artifact.Generation)
+	if !recovering {
+		preparetrace.Reason(ctx, "claim")
 	}
 	if err := w.preparationStage(ctx, artifact, "build", "claimed"); err != nil {
 		return err
@@ -798,6 +812,7 @@ func (w *Worker) sideWork(ctx context.Context, turn uint64, claimTurn bool, fail
 				continue
 			}
 			if handled, err := w.retryCapabilities(ctx, repository, reprober); handled || err != nil {
+				preparetrace.Reason(ctx, "verification")
 				return true, err
 			}
 		case 1:
@@ -805,21 +820,25 @@ func (w *Worker) sideWork(ctx context.Context, turn uint64, claimTurn bool, fail
 				continue
 			}
 			if handled, err := w.verifyRequestedArtifact(ctx); handled || err != nil {
+				preparetrace.Reason(ctx, "verification")
 				return true, err
 			}
 		case 2:
 			if !claimTurn && w.sweepCanarySideTurn(ctx) {
+				preparetrace.Reason(ctx, "canary_sweep")
 				return true, nil
 			}
 			handled, err := w.cleanupOne(ctx)
 			*failed = errors.Join(*failed, err)
 			if handled && err == nil {
+				preparetrace.Reason(ctx, "recovery")
 				return true, nil
 			}
 		case 3:
 			handled, err := w.retainOne(ctx)
 			*failed = errors.Join(*failed, err)
 			if handled && err == nil {
+				preparetrace.Reason(ctx, "retention")
 				return true, nil
 			}
 		}

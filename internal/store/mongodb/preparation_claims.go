@@ -28,7 +28,7 @@ func (s *Store) preparationClaims(ctx context.Context, slots []tools.Preparation
 		}}
 		filter = bson.M{"$or": bson.A{filter, tracked}}
 	}
-	fields := options.Find().SetProjection(bson.M{"generation": 1, "lease_expires_at": 1, "attempt": 1})
+	fields := options.Find().SetProjection(bson.M{"generation": 1, "lease_expires_at": 1, "attempt": 1, "stage": 1, "claimant": 1})
 	cursor, err := s.database.Collection(ToolArtifactsCollection).Find(ctx, filter, fields)
 	if err != nil {
 		return result, err

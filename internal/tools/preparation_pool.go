@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"log/slog"
 	"time"
 )
@@ -134,6 +135,7 @@ func (w *Worker) preparationStage(ctx context.Context, a Artifact, kind, stage s
 }
 
 func (w *Worker) acquireProfilePreparation(ctx context.Context, profileID, stage string) (context.Context, func(), bool, error) {
+	preparetrace.Stage(ctx, stage)
 	if slot, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot); slot != nil {
 		slot.Stage = stage
 		return ctx, func() {}, true, w.repository.(PreparationWorkerRepository).UpdatePreparationSlot(ctx, *slot)
@@ -145,6 +147,8 @@ func (w *Worker) acquireProfilePreparation(ctx context.Context, profileID, stage
 	slot, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot)
 	if slot != nil {
 		if slot.Recovery {
+			preparetrace.Reason(ctx, "recovery_handed_back")
+			preparetrace.Record(ctx, preparetrace.Event{Event: "acquire", Operation: slot.OperationID, Kind: slot.Kind, BuildKey: slot.BuildKey})
 			release()
 			return ctx, func() {}, false, nil
 		}
@@ -216,6 +220,7 @@ func (w *Worker) finishPreparationReconcile(ctx context.Context) error {
 			if err := w.preparationStage(ctx, a, "verification", "verifying"); err != nil {
 				return err
 			}
+			preparetrace.Reason(ctx, "verification")
 			bounded, stop := context.WithTimeout(ctx, ArtifactVerificationTimeout)
 			err := verifier.VerifyArtifact(bounded, a)
 			stop()

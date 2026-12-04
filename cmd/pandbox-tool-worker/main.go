@@ -19,6 +19,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/config"
 	"github.com/koltsovdev/pandbox/internal/environmentprobe"
 	"github.com/koltsovdev/pandbox/internal/observability"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"github.com/koltsovdev/pandbox/internal/storage"
 	"github.com/koltsovdev/pandbox/internal/store/mongodb"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -91,6 +92,7 @@ func mainExit() int {
 }
 
 func run(ctx context.Context) error {
+	preparetrace.DumpOnSignal(ctx, "/run/pandbox-worker/default-trace.json")
 	heartbeatPath := strings.TrimSpace(os.Getenv("PANDBOX_TOOL_WORKER_HEARTBEAT_FILE"))
 	markReady, stopHeartbeat := startWorkerHeartbeat(ctx, heartbeatPath)
 	defer stopHeartbeat()

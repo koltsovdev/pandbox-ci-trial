@@ -3,6 +3,7 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"log/slog"
 	"strings"
 	"time"
@@ -123,7 +124,10 @@ func (s *Store) ReleasePreparationSlot(ctx context.Context, slot tools.Preparati
 				slot.LeaseUntil = a.LeaseExpiresAt.Add(time.Second)
 			}
 			// This is release by the exact operation, including after its deadline.
-			_, err = s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_slots.operation_id": slot.OperationID}, bson.M{"$set": bson.M{"preparation_slots.$": slot}, "$inc": bson.M{"preparation_revision": int64(1)}})
+			saved, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_slots.operation_id": slot.OperationID}, bson.M{"$set": bson.M{"preparation_slots.$": slot}, "$inc": bson.M{"preparation_revision": int64(1)}})
+			if err == nil && saved.MatchedCount > 0 {
+				traceSlotRelease(ctx, slot, "retained_recovery")
+			}
 			return err
 		}
 		if a.Status == tools.ArtifactBuilding && a.Claimant == slot.WorkerID && a.Generation == slot.Generation {
@@ -134,6 +138,9 @@ func (s *Store) ReleasePreparationSlot(ctx context.Context, slot tools.Preparati
 		}
 	}
 	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_slots.operation_id": slot.OperationID}, bson.M{"$pull": bson.M{"preparation_slots": bson.M{"operation_id": slot.OperationID, "worker_id": slot.WorkerID}}, "$inc": bson.M{"preparation_revision": int64(1)}})
+	if err == nil && result.MatchedCount > 0 {
+		traceSlotRelease(ctx, slot, "")
+	}
 	if err == nil && result.MatchedCount > 0 && slot.Kind != "dispatch" {
 		slog.Info("Preparation slot released", "event", "preparation_slot_release", "operation_id", slot.OperationID, "worker_id", slot.WorkerID, "artifact_key", slot.BuildKey, "stage", slot.Stage, "configured_concurrency", tools.PreparationConcurrency)
 	}
@@ -157,4 +164,9 @@ func (s *Store) ReleasePreparationProbe(ctx context.Context, worker string) erro
 	}
 	_, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_probe_worker": worker}, bson.M{"$unset": bson.M{"preparation_probe_worker": "", "preparation_probe_until": ""}})
 	return err
+}
+
+func traceSlotRelease(ctx context.Context, slot tools.PreparationSlot, outcome string) {
+	preparetrace.Record(ctx, preparetrace.Event{Event: "release", Operation: slot.OperationID, Kind: slot.Kind, HolderStage: slot.Stage,
+		HolderProfile: slot.ProfileID, BuildKey: slot.BuildKey, StartedMS: slot.StartedAt.UnixMilli(), LeaseMS: slot.LeaseUntil.UnixMilli(), HolderOutcome: outcome})
 }

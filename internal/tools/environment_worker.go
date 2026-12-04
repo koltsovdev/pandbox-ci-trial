@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"log/slog"
 	"sort"
 	"time"
@@ -78,6 +79,7 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 	}
 	failed := func(err error, reason string) error {
 		if errors.Is(err, ErrCatalogPending) {
+			preparetrace.Reason(ctx, "catalog_pending")
 			return nil
 		}
 		_, storeErr := repository.FailEnvironmentResolutionCAS(ctx, profile, reason, w.now().UTC())
@@ -146,11 +148,15 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 			} else {
 				// The live Engine lookup and runtime export use the same capacity
 				// as a build. Keep the reservation if the profile needs to rebuild.
+				preparetrace.Target(ctx, previous.WorkspaceBuildKey, previous.ArtifactGeneration)
 				if acquired, err := acquire("runtime_identity"); err != nil || !acquired {
 					return err
 				}
 				observation, err = w.observeWorkspaceReuse(ctx, presence)
 				if err != nil || observation.outcome == "deferred" {
+					if err == nil {
+						preparetrace.Reason(ctx, "runtime_reuse_deferred")
+					}
 					return err
 				}
 				if observation.outcome == "reused" {
@@ -176,7 +182,10 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 		}
 
 		const stage = "freezing_inputs"
+		preparetrace.Stage(ctx, stage)
+		preparetrace.Target(ctx, target, 0)
 		if profilePreparationParked(profile, stage, target) {
+			preparetrace.Reason(ctx, "parked")
 			return nil
 		}
 		if acquired, err := acquire(stage); err != nil || !acquired {
@@ -184,6 +193,9 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 		}
 		claimed, ok, err := repository.ClaimEnvironmentPreparation(ctx, profile, stage, target, w.id, w.now().UTC())
 		if err != nil || !ok {
+			if err == nil {
+				preparetrace.Reason(ctx, "claim_declined")
+			}
 			return err
 		}
 		work = &claimed
@@ -256,9 +268,13 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 		resolution.PreparationOwner = work.Claimant
 		resolution.PreparationFence = work.Fence
 	}
+	preparetrace.Target(ctx, resolution.WorkspaceBuildKey, 0)
 	if profile.Desired == nil || profile.Desired.EnvironmentFingerprint != resolution.EnvironmentFingerprint || !profile.Desired.ValidUntil.Equal(resolution.ValidUntil) {
 		applied, err := repository.SetEnvironmentDesiredCAS(ctx, profile.ID, profile.Revision, resolution, w.now().UTC())
 		if err != nil || !applied {
+			if err == nil {
+				preparetrace.Reason(ctx, "desired_cas_declined")
+			}
 			return err
 		}
 	} else {
@@ -272,6 +288,7 @@ func (w *Worker) reconcileEnvironmentProfile(ctx context.Context, repository env
 		artifact := Artifact{Kind: ArtifactWorkspaceEnvironment, BuildKey: resolution.WorkspaceBuildKey, Environment: &resolution, Platform: resolution.Platform, BaseImage: resolution.BaseImage, BuildInput: input, BuildInputDigest: resolution.BuildInputDigest, Priority: priority, Status: ArtifactQueued}
 		if _, _, err := w.repository.EnsureArtifact(ctx, artifact, w.config.MaxQueued); err != nil {
 			if errors.Is(err, ErrPreparationCapacity) {
+				preparetrace.Reason(ctx, "queue_capacity")
 				return nil
 			}
 			return err
@@ -465,11 +482,13 @@ func (w *Worker) publishEnvironmentProfile(ctx context.Context, repository envir
 		artifact, err = repository.Artifact(ctx, resolution.WorkspaceBuildKey)
 		if err != nil {
 			if errors.Is(err, session.ErrToolUnavailable) {
+				preparetrace.Reason(ctx, "artifact_absent")
 				return nil
 			}
 			return err
 		}
 	}
+	preparetrace.Target(ctx, artifact.BuildKey, artifact.Generation)
 	if artifact.Kind != ArtifactWorkspaceEnvironment || artifact.Environment == nil || artifact.BuildKey != resolution.WorkspaceBuildKey {
 		return errors.New("workspace artifact does not match profile resolution")
 	}
@@ -480,6 +499,7 @@ func (w *Worker) publishEnvironmentProfile(ctx context.Context, repository envir
 	}
 	retryTargets := profile.RetryRequested && profile.RetryFingerprint == resolution.EnvironmentFingerprint && profile.RetryArtifactGeneration == artifact.Generation
 	if artifact.EvictionRemoving() {
+		preparetrace.Reason(ctx, "artifact_evicting")
 		// Cleanup still owns this attempt: preparation resumes after the
 		// removal is confirmed. A profile Retry of this generation is the same
 		// Retry as the operator's: it reopens a blocked or interrupted cleanup
@@ -519,6 +539,7 @@ func (w *Worker) publishEnvironmentProfile(ctx context.Context, repository envir
 		return err
 	}
 	if artifact.Status != ArtifactReady {
+		preparetrace.Reason(ctx, "artifact_not_ready")
 		return nil
 	}
 	if err := validateBuildResult(artifact, artifact.Image, artifact.Evidence); err != nil {
@@ -541,6 +562,7 @@ func (w *Worker) publishEnvironmentProfile(ctx context.Context, repository envir
 		(profile.Ready.ArtifactGeneration == 0 || profile.Ready.ArtifactGeneration == artifact.Generation)
 	if sameRelease && profile.PublishedDefinition == profile.TargetDefinition().PublicationDefinition() &&
 		profile.ReadyForCreate(w.now()) && profile.Ready.ValidUntil.Equal(resolution.ValidUntil) {
+		preparetrace.Reason(ctx, "already_current")
 		return nil
 	}
 	resolution.WorkspaceImage = artifact.Image

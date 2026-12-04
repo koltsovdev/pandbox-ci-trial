@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"log/slog"
 	"sync"
 	"time"
@@ -342,7 +343,10 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 			states[kind+":"+id] = state.ForSelector(selector)
 			return nil
 		}
-		resolveProfile := func() error {
+		resolveProfile := func() (passErr error) {
+			ctx := preparetrace.Begin(ctx, "profile", profile.ID)
+			preparetrace.Record(ctx, preparetrace.Event{Event: "pass_entry"})
+			defer func() { preparetrace.End(ctx, passErr) }()
 			definition := profile.TargetDefinition()
 			for _, choice := range definition.Tools {
 				if err := collect("tools", choice.ID, choice.Selector); err != nil {
@@ -377,6 +381,9 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 					}
 					applied, err := repository.MarkEnvironmentRetryScheduledCAS(ctx, profile.ID, profile.Revision, profile.RetrySequence, fingerprint, w.now().UTC())
 					if err != nil || !applied {
+						if err == nil {
+							preparetrace.Reason(ctx, "retry_intent_cas_declined")
+						}
 						return err
 					}
 					profile.RetryRequested = false

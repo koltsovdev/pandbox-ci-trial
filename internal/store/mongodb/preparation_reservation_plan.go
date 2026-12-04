@@ -1,6 +1,8 @@
 package mongodb
 
 import (
+	"context"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"slices"
 	"time"
 
@@ -93,7 +95,7 @@ func (p *preparationReservationPlan) countProfileClaims() {
 	}
 }
 
-func planPreparationReservation(pool preparationPool, claims preparationClaims, candidate tools.PreparationSlot) ([]tools.PreparationSlot, tools.PreparationSlot, bool) {
+func planPreparationReservation(pool preparationPool, claims preparationClaims, candidate tools.PreparationSlot, trace ...context.Context) ([]tools.PreparationSlot, tools.PreparationSlot, bool) {
 	plan := preparationReservationPlan{candidate: candidate, claims: claims, now: candidate.StartedAt, kept: make([]tools.PreparationSlot, 0, len(pool.Slots)+1), recoveryIndex: -1}
 	plan.recoverReservations(pool.Slots)
 	plan.countArtifactClaims()
@@ -101,10 +103,42 @@ func planPreparationReservation(pool preparationPool, claims preparationClaims, 
 	// A dispatched Solve is recovered first regardless of slot order. Work
 	// that could start a new Solve waits until the live reservations drain.
 	if plan.candidate.RecoveryAttemptID == nil && plan.live >= tools.PreparationConcurrency {
+		if len(trace) != 0 {
+			plan.traceHolders(trace[0], pool.Revision)
+		}
 		return nil, tools.PreparationSlot{}, false
 	}
 	if plan.recoveryIndex >= 0 {
 		plan.kept = slices.Delete(plan.kept, plan.recoveryIndex, plan.recoveryIndex+1)
 	}
 	return append(plan.kept, plan.candidate), plan.candidate, true
+}
+
+func (p *preparationReservationPlan) traceHolders(ctx context.Context, revision int64) {
+	artifacts := map[string]tools.Artifact{}
+	for _, claim := range p.claims.artifacts {
+		artifacts[claim.BuildKey] = claim
+	}
+	for _, slot := range p.kept {
+		if p.expired(slot, artifacts) {
+			continue
+		}
+		preparetrace.Record(ctx, preparetrace.Event{Event: "holder", Revision: revision, Operation: slot.OperationID,
+			Kind: slot.Kind, HolderStage: slot.Stage, HolderProfile: slot.ProfileID, BuildKey: slot.BuildKey,
+			Claimant: slot.WorkerID, StartedMS: slot.StartedAt.UnixMilli(), LeaseMS: slot.LeaseUntil.UnixMilli()})
+	}
+	for _, claim := range p.claims.artifacts {
+		if claim.LeaseExpiresAt == nil || !p.now.Before(*claim.LeaseExpiresAt) || slices.ContainsFunc(p.kept, func(slot tools.PreparationSlot) bool { return slot.BuildKey == claim.BuildKey }) {
+			continue
+		}
+		preparetrace.Record(ctx, preparetrace.Event{Event: "holder", Revision: revision, Kind: "artifact_claim", HolderStage: claim.Stage,
+			BuildKey: claim.BuildKey, Claimant: claim.Claimant, LeaseMS: claim.LeaseExpiresAt.UnixMilli()})
+	}
+	for _, profile := range p.claims.profiles {
+		if slices.ContainsFunc(p.kept, func(slot tools.PreparationSlot) bool { return slot.ProfileID == profile.ID }) {
+			continue
+		}
+		preparetrace.Record(ctx, preparetrace.Event{Event: "holder", Revision: revision, Kind: "profile_claim", HolderStage: profile.Work.Stage,
+			HolderProfile: profile.ID, Claimant: profile.Work.Claimant, StartedMS: profile.Work.StartedAt.UnixMilli(), LeaseMS: profile.Work.LeaseUntil.UnixMilli()})
+	}
 }

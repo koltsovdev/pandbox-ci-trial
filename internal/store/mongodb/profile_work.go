@@ -3,6 +3,7 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"github.com/koltsovdev/pandbox/internal/preparetrace"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
@@ -21,6 +22,7 @@ func (s *Store) ClaimEnvironmentPreparation(ctx context.Context, p environment.P
 	var current environment.Profile
 	err := s.profileCollection().FindOne(ctx, bson.M{"_id": p.ID, "revision": p.Revision, "active": true}).Decode(&current)
 	if errors.Is(err, mongo.ErrNoDocuments) {
+		preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "profile_changed"})
 		return environment.PreparationWork{}, false, nil
 	}
 	if err != nil {
@@ -34,6 +36,7 @@ func (s *Store) ClaimEnvironmentPreparation(ctx context.Context, p environment.P
 		filter["work.fence"] = old.Fence
 		w.Fence = old.Fence
 		if old.Phase == "running" && now.Before(old.LeaseUntil) && now.Before(old.Deadline) {
+			preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "active_lease", HolderStage: old.Stage, Claimant: old.Claimant, LeaseMS: old.LeaseUntil.UnixMilli()})
 			return w, false, nil
 		}
 		if old.Stage == stage && old.Target == target {
@@ -48,9 +51,11 @@ func (s *Store) ClaimEnvironmentPreparation(ctx context.Context, p environment.P
 				// Keep its reserved attempt even if another Worker takes it.
 				reuseAttempt = old.IsSandboxConfirmation() && old.Phase == "retry_wait" && old.ReasonCode == environment.ProbeBusyCode
 				if old.Phase == "failed" || old.Phase == "idle" {
+					preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "parked"})
 					return w, false, nil
 				}
 				if old.IsSandboxConfirmation() && !reuseAttempt && (old.Phase == "running" || old.Claimant != worker) {
+					preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "interrupted"})
 					const message = "Sandbox confirmation was interrupted. Retry to run another check."
 					filter["work.phase"] = old.Phase
 					_, err = s.profileCollection().UpdateOne(ctx, filter, bson.M{
@@ -61,9 +66,11 @@ func (s *Store) ClaimEnvironmentPreparation(ctx context.Context, p environment.P
 					return w, false, err
 				}
 				if old.NextAttemptAt != nil && now.Before(*old.NextAttemptAt) {
+					preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "retry_not_due"})
 					return w, false, nil
 				}
 				if !now.Before(old.Deadline) || (!reuseAttempt && old.Attempts >= tools.ArtifactMaxAttempts) {
+					preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "exhausted"})
 					_, err = s.profileCollection().UpdateOne(ctx, filter, bson.M{"$set": bson.M{"work.phase": "failed", "work.reason_code": "profile_retry_exhausted", "work.reason": "Preparation stopped after its retry budget was exhausted.", "work.updated_at": now, "status": "failed", "failure": "Preparation stopped after its retry budget was exhausted."}})
 					return w, false, err
 				}
@@ -91,6 +98,7 @@ func (s *Store) ClaimEnvironmentPreparation(ctx context.Context, p environment.P
 	var result environment.Profile
 	err = s.profileCollection().FindOneAndUpdate(ctx, filter, bson.M{"$set": set}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&result)
 	if errors.Is(err, mongo.ErrNoDocuments) {
+		preparetrace.Record(ctx, preparetrace.Event{Event: "claim_declined", Reason: "claim_cas_changed"})
 		return w, false, nil
 	}
 	if err != nil {
