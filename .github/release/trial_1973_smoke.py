@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path.cwd() / "production/.github/release"))
@@ -18,7 +19,6 @@ import release_acceptance
 import release_host
 import release_receipts
 from release_bundle import read_signed
-from release_ci import github_json
 from release_draft import read_proof
 from release_github import GitHubDrafts
 from release_registry import verify_promoted
@@ -74,7 +74,7 @@ def safe_install_status(work):
         item = value.get(key)
         if isinstance(item, str) and re.fullmatch(r"[a-z_]{1,64}", item):
             print(f"Installer {key}={item}", flush=True)
-    if value.get("message") in ("managed dependencies did not become ready", "managed dependencies failed to start"):
+    if value.get("message") == "managed dependencies did not become healthy":
         print(value["message"], flush=True)
 
 
@@ -138,8 +138,9 @@ def main():
     with TemporaryDirectory(prefix="pandbox-smoke-inputs-") as temp:
         root = Path(temp)
         stage(root, token)
-        # Production artifact metadata is public. Never send the trial token across repositories.
-        with patch.object(release_receipts, "github_json", lambda path, _token, **kw: github_json(path, None, **kw)):
+        # The trial token cannot list production artifacts. Use the authenticated metadata
+        # captured when the exact hash-pinned ZIPs were copied into the trial draft.
+        with patch.object(release_receipts, "github_json", recorded_artifact_metadata):
             signed = read_signed(root / "release-signed-1", TAG, SIGNED_RECEIPT)
             promoted, metadata = read_proof(root, TAG, signed, "promoted")
         if metadata["proof_sha256"] != PROOF_RECEIPT or signed.receipt["release"] != asdict(TAG):
@@ -147,6 +148,16 @@ def main():
         verify_promoted(TAG, signed, promoted)
         print(f"Verified signed release and anonymous promotion for run {TAG.run_id}/{TAG.run_attempt}", flush=True)
         exercise(signed, os.environ["PLATFORM"], os.environ["MODE"])
+
+
+def recorded_artifact_metadata(path, _token, **_options):
+    target = urlsplit(path)
+    if target.path != f"/repos/{TAG.repository}/actions/runs/{TAG.run_id}/artifacts":
+        raise ValueError("unexpected artifact metadata path")
+    name, = parse_qs(target.query)["name"]
+    kind = {"release-signed-1": "signed", "release-promoted-1": "promoted"}[name]
+    record = Path(__file__).with_name("trial-smoke-evidence") / (kind + ".json")
+    return {"artifacts": [json.loads(record.read_bytes())], "total_count": 1}
 
 
 if __name__ == "__main__":
