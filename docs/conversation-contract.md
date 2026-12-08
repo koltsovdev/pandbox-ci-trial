@@ -1,0 +1,168 @@
+# Conversation API
+
+The [OpenAPI specification](../api/openapi.yaml) defines the endpoints and
+request schemas. The conversation API manages one or two participants in a
+headless sandbox. The first is `primary` and the optional second is `peer`.
+Participant roles are collaboration rules, not operating-system isolation.
+
+Use an authenticated browser session or a service token with `sessions:read`
+or `sessions:write`, as required by the endpoint. Handle errors by
+`error.code`. The accompanying message is for people.
+
+## Commands
+
+- Create a conversation with `POST /v1/conversations`. Save the conversation
+  ID together with the installation ID from `GET /v1/instance`.
+- Submit input to a participant with `POST /v1/conversations/{id}/messages`.
+  The result means the input was accepted. Wait for a delivery event or read the
+  message outcome to learn whether it reached the agent. An `unknown` outcome
+  may have reached the process. Retry the same key to read that outcome.
+- To send files with input, upload them to the conversation's sandbox first.
+  Pass the uploaded names with `attachments`. The participant receives their
+  sandbox paths. Editing a message keeps its existing attachments.
+- A turn cancel targets the specified participant and the turn that was active
+  when the operation was accepted. Wait for the operation's terminal state.
+  Stopping the conversation waits for the participant processes to end.
+- Create, send and cancel use the `Idempotency-Key` header. Repeat the same
+  request and key after a lost response. Pandbox returns the same recorded
+  resource and rejects a different request with the same key. Create keys
+  are scoped to the owner. Message and cancel keys share a space within the
+  conversation.
+- A send can carry `client_ref`, a client's reference for one logical send:
+  16 to 64 characters from `A-Z a-z 0-9 _ -`. Absent, `null` and `""` all mean
+  none. Generate it and the `Idempotency-Key` as two independent random values
+  (for example two UUIDs), and freeze both with the request: a retry repeats
+  the same body. A reference equal to the key is `400 invalid_request`; a
+  missing key is `400 idempotency_key_required` first. The reference is part of
+  the request, so the same key with another reference, or none after one, is
+  `409 idempotency_conflict`, and that error carries no message and no
+  reference.
+- The reference comes back unchanged as `client_ref` on the message (the 202,
+  GET, PATCH, DELETE and the error envelopes that carry the message) and on its
+  `user.input` event, in `/history` pages and on the event stream. It is
+  immutable: an edit, a delivery, a cancel and the archived outcome keep it. A
+  client matches it only against its own unconfirmed rows in one conversation,
+  in either order of the 202 and the event. It is a correlation hint, not an
+  identity: the server neither enforces nor promises uniqueness, never merges
+  two messages by it, and `message_id` stays the row's key. Two messages with
+  one reference are a client error. A replay of the request makes no second
+  event, so no second Telegram or Mattermost quote; neither messenger ever
+  shows the reference, and logs never carry it. Messages sent without one
+  (older ones, messenger input, partner and sandbox messages) have no
+  `client_ref`; clients must cope with its absence.
+
+## Snapshot and cursor
+
+`GET /v1/conversations/{id}` returns the current conversation and participant
+state. The snapshot's `state_seq` is the last event reflected in that state.
+Its `event_seq` is the last event published to the stream. A higher
+`state_seq` means some events still await publication.
+
+Keep a cursor per conversation for the last event or gap processed. Load and
+render the snapshot, then resume the stream from that cursor. An event at or
+below the snapshot's `state_seq` can fill in history but must not be applied
+to the snapshot again. Apply later events to update live state.
+
+Use the participant's `role` and `generation` to identify a process
+generation. A later generation ends still-open tools and background tasks
+of the previous one without implying a successful outcome. Treat IDs as
+opaque. For history, deduplicate events by installation, conversation and
+sequence. For tools and background tasks, include the role and generation in
+the key. For turns, include the role.
+
+Unknown values are usually omitted. Some context and compaction figures use
+`null`. Use provider-reported source times and durations when available.
+The event's `at` timestamp is when Pandbox recorded it.
+
+## Events
+
+`GET /v1/conversations/{id}/events` returns `text/event-stream`. Resume with
+`Last-Event-ID` or the `after` query parameter. The default cursor is zero.
+
+| SSE frame | Data |
+|---|---|
+| `conversation` | One event described below. The frame ID is the event's `seq`. |
+| `gap` | Missing `from_seq` through `through_seq` in retained history, with reason `retention_expired`. Advance the history cursor through the range. |
+| `caught_up` | The served `seq`, current `state_seq`, and each participant's role, generation and process or runtime stream identity when known. Sent once after the backlog. |
+| `end` | The final `conversation` snapshot. Sent after the terminal conversation's tail. |
+| `error` | An error `code` and `retryable` where provided. Reconnect with the last processed cursor if retryable. |
+
+History is retained by size under the conversation-history setting. A retention
+gap does not remove the state reflected in the snapshot. An `agent.output_gap`
+reports missing process output instead. Its process cursors are separate from
+the conversation sequence.
+
+### Envelope
+
+Every event has `conversation_id`, `seq`, `type`, `at` and `data`.
+Participant events can add `role`, `agent`, `generation`, `execution_id`
+and `turn_id`. Treat unknown fields and event types as forward-compatible.
+The stream exposes a bounded view of text, tools and subagent output.
+
+### Types
+
+Fields may be absent when they do not apply or are unknown.
+
+| Type | Event data |
+|---|---|
+| `conversation.status` | `status`, `reason`, and `idle_seconds` for an idle stop. |
+| `pair.resumed` | `reason` when a conversation stored by an older release is resumed. |
+| `agent.status` | `state`, `reason`, `generation`; when relevant, `phase`, `code`, `execution_id`, `waiting`, `exit_code`, and `stderr_tail`. |
+| `agent.turn` | `phase`, `kind`, `started_at`, `message_ids`. Completion can include `status`, `model`, `effort`, `service_tier`, `completed_at`, `duration_ms`, `usage`, `usage_incomplete`, `output_gap`, `failure`, and `reason`. |
+| `agent.text` | `text` is a complete text item. |
+| `agent.tool` | `tool_id`, `phase`, `name`, `input`, `output`, `is_error`, `exit_code`, `started_at`, `completed_at`, and `duration_ms`. |
+| `agent.file.export` | `export_id`, `name` (safe basename) and `size` in bytes. A file was queued for the linked chat. This event confirms admission to the queue. |
+| `agent.context` | `model`, `used`, `window`, `threshold`, `percentage_base`, `limit`, and `percentage`. |
+| `agent.compact` | `occurrence_id`, `trigger`, `threshold`, `before_tokens`, and `after_tokens`. |
+| `agent.background` | `task_id`, `phase`, and `description`. |
+| `agent.stream` | `state` and `runtime_incarnation` for Pandbox's connection to a participant process. |
+| `agent.output_gap` | `from_cursor`, `through_cursor`, and `reason` for process output Pandbox could not read. |
+| `agent.notice`, `agent.notice.delivered` | `message_id`, `to`, and, on the initial notice, `reason` and `text`. |
+| `agent.process` | `reason` for a confirmed participant process start. |
+| `agent.subagent` | Identifiers and status of subagent work, including `kind`, `phase`, `tool_id`, `name`, `status`, `tool`, `parent_tool_use_id`, `agent_id`, `task_id`, `thread_id`, and `reason`. |
+| `user.input` | `message_id`, `to`, `text`, `delivery`, optional `attachments` with `file` and `path`, `from_web: true` for an input admitted from a browser principal, and `client_ref` when the send had one. |
+| `message`, `message.refused` | Participant-to-participant messages. Accepted messages include `message_id`, `from`, `to`, `from_agent`, `to_agent`, and `text`. A refusal includes `from`, `to`, `code`, and `reason`. |
+| `message.sending`, `message.delivered` | `message_id`, `to`, and the `generation` being written or the confirmed `turn_id`, respectively. |
+| `message.dropped`, `message.unknown`, `message.requeued` | `message_id`, `to`, and `reason`. Requeued input was not delivered and returns to accepted. |
+| `message.edited` | `message_id`, `revision`, `text`, and any retained `attachments`. |
+| `sandbox.message` | `message_id`, `direction`, `from`, `to`, `text`, and `admission` for sent messages. Endpoints identify the sandbox, session and conversation. |
+| `sandbox.message.refused` | `sandbox`, `code`, `reason`, and, when the destination is known, `message_id` and `to`. |
+| `operation.state` | `operation_id`, `kind`, `state`, `state_reason`, `target_turn_id`, and when known `message_id`, `answer`, and `target_end`. |
+
+Codex output events can include `data.author_selection` with the model
+and effort confirmed for the producing generation. Usage belongs to the turn
+that reported it. Missing usage is distinct from zero usage.
+
+See the [Claude](../testdata/contract-fixtures/claude/events.sse) and
+[Codex](../testdata/contract-fixtures/codex/events.sse) event fixtures for
+examples.
+
+## Service-controlled turns
+
+A service credential with `sessions:write` and `executions:write` can adopt a ready
+headless sandbox for a solo Conversation. Create binds the Conversation to the
+sandbox's logical launch. A repeated Create with the same key returns that
+Conversation. Provider processes start only when a turn is admitted.
+
+Each operation key binds one prompt, trusted instructions, a relative result
+path and an absolute deadline. An authorized caller can read back the same key
+after a lost response. A successor must name the current key after release.
+The result endpoint can read only the bound file, up to 256 KiB, after the
+recorded turn completes and its execution resources drain on the same sandbox
+incarnation. The caller records the disposition before releasing the turn.
+A stopped turn cannot be dispatched again.
+
+The sandbox history endpoint returns the current feed in `current` and the
+readable history membership in `conversations`. An open Conversation takes
+precedence over a stopped canonical launch binding, including when an older
+release reopened the sandbox during rollback. When that separate Conversation
+stops, the canonical feed becomes current again. A single older record remains
+current when there is no canonical binding. Multiple older closed records
+without a binding have no default. Each history remains readable by its
+original ID.
+
+An owner can list the authorized IDs with `GET /v1/sessions/{id}/conversations`
+and open `/workspace/sandboxes/{sandbox-id}?history={conversation-id}` in the
+browser. That page is read-only, including when it opens the current
+Conversation or a retained sandbox. The sandbox page opens its current feed
+directly. Historical membership remains available through the owner API.

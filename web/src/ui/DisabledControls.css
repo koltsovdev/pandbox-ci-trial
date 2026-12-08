@@ -1,0 +1,9 @@
+/* Disabled paint has precedence over the enabled variant and appearance. */
+:root :is(button:disabled, button[data-disabled], input.account-switch:disabled,
+  .ui-radio-choices[data-appearance="settings"] input:disabled + span) {
+  color: var(--color-disabled) !important;
+  background-color: var(--color-subtle) !important;
+  border-color: var(--color-divider) !important;
+  opacity: 1;
+  cursor: not-allowed;
+}

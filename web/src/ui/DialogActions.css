@@ -1,0 +1,14 @@
+.auth-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+  gap: .4rem;
+  margin: .2rem 0 0;
+}
+.auth-dialog-actions[data-align="start"] { justify-content: start; }
+
+@media (max-width: 420px) {
+  .auth-dialog-actions { gap: .25rem; }
+  .auth-dialog-actions .ui-button { padding-inline: .6rem; }
+}

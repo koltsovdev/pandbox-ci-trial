@@ -1,0 +1,120 @@
+package workspaceinit
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRunPublishesOwnedCompletedStagingExactlyOnce(t *testing.T) {
+	root := t.TempDir()
+	operation := "prepare-session"
+	fingerprint := strings.Repeat("a", 64)
+	staging := filepath.Join(root, ".pandbox-init-"+operation)
+	if err := os.MkdirAll(filepath.Join(staging, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cloneURL := "https://gitlab.example/group/project.git"
+	runGit(t, staging, "init", "-b", "main")
+	runGit(t, staging, "config", "user.email", "test@example.com")
+	runGit(t, staging, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(staging, "README.md"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, staging, "add", "README.md")
+	runGit(t, staging, "commit", "-m", "fixture")
+	runGit(t, staging, "remote", "add", "origin", cloneURL)
+	commit, err := exec.Command("git", "-C", staging, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := Receipt{Version: 1, OperationID: operation, SpecFingerprint: fingerprint, CloneURL: cloneURL, Branch: "main", Commit: strings.TrimSpace(string(commit))}
+	data, _ := json.Marshal(receipt)
+	if err := os.WriteFile(filepath.Join(staging, ReceiptPath), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	request := Request{Workspace: root, OperationID: operation, SpecFingerprint: fingerprint, CloneURL: receipt.CloneURL, Branch: "main"}
+	if err := Run(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), request); err != nil {
+		t.Fatalf("idempotent retry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "repo", ReceiptPath)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runGit(t *testing.T, directory string, args ...string) {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", directory}, args...)...)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, output)
+	}
+}
+
+func TestRunPreservesUnexpectedWorkspaceFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "repo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "repo", "user.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), Request{Workspace: root, OperationID: "prepare-session", SpecFingerprint: strings.Repeat("a", 64), CloneURL: "https://gitlab.example/group/project.git", Branch: "main"})
+	if err == nil {
+		t.Fatal("unexpected user files were accepted")
+	}
+	if data, readErr := os.ReadFile(filepath.Join(root, "repo", "user.txt")); readErr != nil || string(data) != "keep" {
+		t.Fatalf("user file changed: %q %v", data, readErr)
+	}
+}
+
+func TestRunRejectsCredentialBearingCloneURL(t *testing.T) {
+	err := Run(context.Background(), Request{Workspace: t.TempDir(), OperationID: "prepare-session", SpecFingerprint: strings.Repeat("a", 64), CloneURL: "https://token@gitlab.example/project.git", Branch: "main"})
+	if err == nil {
+		t.Fatal("URL userinfo was accepted")
+	}
+}
+
+// A handed-over workspace must reach every branch, not only the default one.
+func TestRunClonesEveryBranchWithTheStandardRefspec(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSL_NO_VERIFY", "true")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	served := t.TempDir()
+	source := filepath.Join(t.TempDir(), "source")
+	runGit(t, filepath.Dir(source), "init", "-q", "-b", "main", source)
+	if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, source, "add", "README.md")
+	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+	runGit(t, source, "branch", "feature/handoff")
+	runGit(t, served, "clone", "-q", "--bare", source, filepath.Join(served, "repo.git"))
+	runGit(t, filepath.Join(served, "repo.git"), "update-server-info")
+	server := httptest.NewTLSServer(http.FileServer(http.Dir(served)))
+	t.Cleanup(server.Close)
+
+	root := t.TempDir()
+	request := Request{Workspace: root, OperationID: "prepare-session", SpecFingerprint: strings.Repeat("b", 64), CloneURL: server.URL + "/repo.git", Branch: "main"}
+	if err := Run(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	refspec, err := exec.Command("git", "-C", repo, "config", "--get-all", "remote.origin.fetch").Output()
+	if err != nil || strings.TrimSpace(string(refspec)) != "+refs/heads/*:refs/remotes/origin/*" {
+		t.Fatalf("fetch refspec = %q, %v", refspec, err)
+	}
+	runGit(t, repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/feature/handoff")
+	runGit(t, repo, "checkout", "-q", "feature/handoff")
+}

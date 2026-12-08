@@ -1,0 +1,93 @@
+# Pandbox ingress contract v1. This file belongs in nginx's http context.
+map $http_upgrade $pandbox_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+limit_conn_zone $binary_remote_addr zone=pandbox_streams:10m;
+limit_req_zone $binary_remote_addr zone=pandbox_interactive:10m rate=60r/m;
+limit_req_zone $binary_remote_addr zone=pandbox_background:10m rate=30r/m;
+
+server {
+    # Terminate TLS here or in an outer trusted load balancer.
+    listen 8080;
+    server_name pandbox.example.com;
+
+    limit_req_status 429;
+    error_page 429 = @pandbox_rate_limited;
+
+    location @pandbox_rate_limited {
+        internal;
+        default_type application/json;
+        add_header Retry-After 2 always;
+        add_header X-Request-ID $request_id always;
+        return 429 '{"error":{"code":"rate_limited","message":"Request rate limit exceeded","correlation_id":"$request_id"}}';
+    }
+
+    # State stream: one owner-scoped connection supplies the Workspace
+    # projection. Frames do not consume HTTP request-rate capacity.
+    location = /v1/workspace/stream {
+        limit_conn pandbox_streams 8;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $pandbox_connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Interactive PTY streams use a separate connection budget.
+    location ~ ^/v1/terminals/[^/]+/attach$ {
+        limit_conn pandbox_streams 32;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $pandbox_connection_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Commands retain an IP-level abuse guard. Authenticated owner quotas are
+    # enforced by Pandbox and are not derived from a caller-controlled header.
+    location /v1/ {
+        limit_req zone=pandbox_interactive burst=12 nodelay;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # Voice transcription streams one recording (at most 25 MB plus multipart
+    # framing) to Pandbox and waits for OpenAI, which Pandbox bounds at 60 s.
+    location = /api/v1/voice/transcriptions {
+        limit_req zone=pandbox_interactive burst=12 nodelay;
+        client_max_body_size 26m;
+        proxy_request_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 120s;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    location ~ ^/(?:v1/tools|api/v1/integrations)(?:/|$) {
+        limit_req zone=pandbox_background burst=6 nodelay;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_pass http://127.0.0.1:8081;
+    }
+
+    # The manager serves the immutable browser bundle and fallback document.
+    # Keeping this route in the versioned example lets operators expose one
+    # origin for the UI, HTTP API and WebSockets.
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_pass http://127.0.0.1:8081;
+    }
+}
