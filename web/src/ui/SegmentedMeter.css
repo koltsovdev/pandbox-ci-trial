@@ -1,0 +1,23 @@
+.ui-segmented-meter-bar {
+  display: flex;
+  height: .42rem;
+  overflow: hidden;
+  border-radius: .3rem;
+}
+
+.ui-segmented-meter-bar > span { flex-basis: 0; }
+
+.ui-segmented-meter-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem .9rem;
+  padding: 0;
+  margin: .48rem 0 0;
+  list-style: none;
+  font-size: .75rem;
+  color: var(--color-secondary);
+}
+
+.ui-segmented-meter-legend li { display: flex; align-items: center; gap: .32rem; }
+.ui-segmented-meter-legend li > span { width: .43rem; height: .43rem; border-radius: .15rem; }
+.ui-segmented-meter-legend strong { font-weight: 600; color: var(--color-text); white-space: nowrap; }

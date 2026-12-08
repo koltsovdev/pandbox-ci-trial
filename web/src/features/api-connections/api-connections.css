@@ -1,0 +1,134 @@
+.profile-api-connections { margin: 1.5rem 0; }
+.profile-api-connections label { display: flex; align-items: center; gap: .5rem; margin: .6rem 0; }
+.profile-api-connections input[type=checkbox] { width: auto; }
+
+.api-connections-design {
+  --connection-divider: var(--color-divider);
+  --connection-muted: var(--color-secondary);
+  max-width: 54rem;
+}
+
+.api-connections-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .7rem 1rem;
+  margin-bottom: 1.05rem;
+}
+.api-connections-design .api-connections-heading h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+}
+.api-connections-heading p {
+  margin: .2rem 0 0;
+  color: var(--connection-muted);
+  font-size: .875rem;
+}
+.api-connections-design .api-connection-add {
+  padding: .55rem .8rem;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: .875rem;
+  white-space: nowrap;
+}
+.api-connections-design .api-connection-add:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+.api-connection-list {
+  border: 1px solid var(--connection-divider);
+  border-radius: .8rem;
+  background: var(--color-surface);
+}
+.api-connection-row + .api-connection-row { border-top: 1px solid var(--connection-divider); }
+.api-connection-row h3 { margin: 0; font-size: .95rem; font-weight: 650; }
+.api-connections-design .api-connection-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: .8rem;
+  row-gap: .18rem;
+  width: 100%;
+  padding: .7rem .85rem;
+  border: 0;
+  border-radius: .7rem;
+  background: transparent;
+  color: var(--color-text);
+  line-height: 1.35;
+  text-align: start;
+  font: inherit;
+  font-weight: inherit;
+}
+.api-connections-design .api-connection-summary:focus-visible { outline-offset: -3px; }
+.api-connection-summary::after { grid-column: 2; grid-row: 1 / 3; align-self: center; color: var(--connection-muted); }
+.api-connection-name, .api-connection-endpoint { grid-column: 1; overflow-wrap: anywhere; }
+.api-connection-summary:hover .api-connection-name,
+.api-connection-summary[aria-expanded="true"] .api-connection-name { color: var(--color-accent); }
+.api-connection-endpoint { color: var(--connection-muted); font-size: .8rem; font-weight: 400; }
+
+.api-connection-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .45rem 1rem;
+  margin: 0 .85rem;
+  padding: .7rem 0 .85rem;
+  border-top: 1px solid var(--connection-divider);
+  overflow-wrap: anywhere;
+}
+.api-connection-details dl { display: grid; gap: .55rem; margin: 0; }
+.api-connection-details dt { margin-bottom: .16rem; color: var(--connection-muted); font-size: .75rem; }
+.api-connection-details dd { margin: 0; font-size: .85rem; white-space: pre-wrap; }
+.api-connection-details .api-connection-profiles { display: flex; flex-wrap: wrap; gap: .3rem; }
+.api-connection-profiles span { padding: .08rem .42rem; border-radius: .3rem; background: var(--color-subtle); font-size: .75rem; }
+.api-connection-details .api-connection-id { color: var(--connection-muted); font-family: ui-monospace, monospace; font-size: .75rem; }
+.api-connection-status { color: var(--color-secondary); }
+.api-connection-status[data-state="connected"] { color: var(--color-success); }
+.api-connection-status[data-state="connected_with_error"] { color: var(--color-danger); }
+.api-connection-credential { display: grid; gap: .4rem; min-width: 0; }
+.api-connection-credential .api-connection-status { font-size: .85rem; }
+.api-connection-problem { display: block; color: var(--color-secondary); }
+.api-connection-details .design-link { padding-inline: .3rem; margin-top: -.25rem; font-size: .82rem !important; }
+.api-connection-empty { color: var(--connection-muted); font-size: .875rem; }
+.api-connection-summary, .api-connection-details button, .api-connection-add { scroll-margin-block: 4rem 1rem; }
+
+.api-connection-form { display: grid; gap: .9rem; margin-top: 1.1rem; }
+.api-connection-form textarea { min-height: 5rem; resize: vertical; }
+.api-connection-form .form-field-control { font-weight: 600; }
+.api-connection-form .form-field-hint { color: var(--color-secondary); font-size: .8125rem; }
+.api-connection-form p { margin: 0; font-size: .78rem; }
+.api-connection-form [role="status"] { margin-top: -.55rem; color: var(--color-secondary); }
+.api-connection-form [role="alert"] { color: var(--color-danger); }
+.api-connection-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .35rem .55rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.api-connection-form legend {
+  margin-bottom: .45rem;
+  padding: 0;
+  color: var(--color-text);
+  font-size: .875rem;
+  font-weight: 600;
+}
+.api-connection-dialog .api-actions { gap: .7rem; }
+.integration-dialog.api-connection-dialog .design-primary {
+  width: auto;
+  min-height: 46px;
+  padding: 12px 20px;
+  border-radius: 10px;
+  color: var(--color-on-accent);
+  font-weight: 600;
+}
+.integration-dialog.api-connection-dialog .api-connection-delete {
+  justify-self: start;
+  min-height: 0;
+  padding: 0;
+  color: var(--color-danger);
+}
+.api-connection-delete-message { margin: .8rem 0 1.15rem; color: var(--color-secondary); font-size: .875rem; }
+.api-connection-dialog .danger { background: var(--color-danger); color: var(--color-on-accent); }

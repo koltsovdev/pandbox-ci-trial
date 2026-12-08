@@ -1,0 +1,136 @@
+/* Approved Appearance palette (prototype 5af16138). */
+:root {
+  color-scheme: dark;
+  --neutral-black: #030303;
+  --neutral-paper: #fff;
+  --neutral-page: #0a0a0a;
+  --neutral-panel: #141414;
+  --neutral-raised: #1a1c20;
+  --neutral-subtle: #23262c;
+  --neutral-divider: #292b2e;
+  --neutral-control: #747e8d;
+  --neutral-muted: #8f8f8f;
+  --neutral-secondary: #aeb4bd;
+  --neutral-text: #f0f0f0;
+  --tone-accent: #70b7fb;
+  --tone-success: #70d9a6;
+  --tone-danger: #ff5c6c;
+  --tone-warning: #efbd7b;
+  --tone-series: #c7a3fa;
+  --shadow-strength: 60%;
+  --scrim-strength: 67%;
+}
+
+:root[data-mantine-color-scheme="light"] {
+  color-scheme: light;
+  --neutral-page: var(--neutral-paper);
+  --neutral-panel: #f8fafc;
+  --neutral-raised: var(--neutral-paper);
+  --neutral-subtle: #eef2f7;
+  --neutral-divider: #e0e6ee;
+  --neutral-control: #647287;
+  --neutral-muted: #536173;
+  --neutral-secondary: #445268;
+  --neutral-text: #121417;
+  --tone-accent: #075da8;
+  --tone-success: #176340;
+  --tone-danger: #a61f35;
+  --tone-warning: #765012;
+  --tone-series: #654ba3;
+  --shadow-strength: 20%;
+  --scrim-strength: 45%;
+  --color-sidebar: var(--color-page);
+  --color-panel: var(--color-page);
+  --color-surface: var(--neutral-panel);
+  --color-switch-thumb: var(--neutral-paper);
+  --color-on-accent: var(--neutral-paper);
+  --color-overlay-boundary: var(--neutral-raised);
+  --color-terminal: var(--neutral-paper);
+}
+
+:root {
+  --tint-strength: 12%;
+  --tint-hover-strength: 17%;
+  --tone-border-strength: 77%;
+
+  --color-page: var(--neutral-page);
+  --color-sidebar: color-mix(in srgb, var(--neutral-page) 60%, var(--neutral-panel));
+  --color-panel: var(--neutral-panel);
+  --color-surface: color-mix(in srgb, var(--neutral-panel), var(--neutral-raised));
+  --color-raised: var(--neutral-raised);
+  --color-input: color-mix(in srgb, var(--neutral-page) 55%, var(--neutral-raised));
+  --color-subtle: var(--neutral-subtle);
+  --color-active: color-mix(in srgb, var(--neutral-text) 8%, var(--neutral-page));
+  --color-hover: color-mix(in srgb, var(--neutral-text) 9%, var(--color-surface));
+  --color-divider: var(--neutral-divider);
+  --color-control: var(--neutral-control);
+  --color-control-hover: color-mix(in srgb, var(--neutral-control) 80%, var(--neutral-text));
+  --color-overlay-boundary: var(--neutral-control);
+  --color-text: var(--neutral-text);
+  --color-muted: var(--neutral-muted);
+  --color-secondary: var(--neutral-secondary);
+
+  --color-accent: var(--tone-accent);
+  --color-on-accent: var(--neutral-black);
+  --color-accent-hover: color-mix(in srgb, var(--tone-accent) 85%, var(--neutral-text));
+  --color-accent-tint: color-mix(in srgb, var(--tone-accent) var(--tint-strength), var(--color-surface));
+  --color-accent-tint-hover: color-mix(in srgb, var(--tone-accent) var(--tint-hover-strength), var(--color-surface));
+  --color-accent-border: color-mix(in srgb, var(--tone-accent) var(--tone-border-strength), var(--color-surface));
+  --color-success: var(--tone-success);
+  --color-success-tint: color-mix(in srgb, var(--tone-success) var(--tint-strength), var(--color-surface));
+  --color-danger: var(--tone-danger);
+  --color-danger-hover: color-mix(in srgb, var(--tone-danger) 85%, var(--neutral-text));
+  --color-danger-tint: color-mix(in srgb, var(--tone-danger) var(--tint-strength), var(--color-surface));
+  --color-danger-border: color-mix(in srgb, var(--tone-danger) var(--tone-border-strength), var(--color-surface));
+  --color-warning: var(--tone-warning);
+  --color-warning-tint: color-mix(in srgb, var(--tone-warning) var(--tint-strength), var(--color-surface));
+  --color-disabled: color-mix(in srgb, var(--neutral-secondary) 92%, var(--neutral-subtle));
+
+  --color-switch-thumb: var(--neutral-text);
+  --color-shadow: color-mix(in srgb, var(--neutral-black) var(--shadow-strength), transparent);
+  --color-scrim: color-mix(in srgb, var(--neutral-black) var(--scrim-strength), transparent);
+  --color-terminal: var(--neutral-black);
+  --color-selection: color-mix(in srgb, var(--tone-accent) 28%, var(--color-terminal));
+  --color-chart-cpu: var(--tone-accent);
+  --color-chart-ram: var(--tone-success);
+  --color-chart-disk: var(--tone-warning);
+  --color-chart-selection: var(--tone-series);
+  --color-chart-selection-tint: color-mix(in srgb, var(--tone-series) var(--tint-strength), var(--color-surface));
+  --color-mattermost-icon-surface: #e7edf6;
+  --color-code-surface: color-mix(in srgb, var(--neutral-text) 8%, transparent);
+  --color-header-background: color-mix(in srgb, var(--color-sidebar) 80%, transparent);
+  --color-footer-background: color-mix(in srgb, var(--color-page) 96%, transparent);
+  --color-ansi-cyan: color-mix(in srgb, var(--tone-accent) 53%, var(--tone-success));
+  --ansi-bright-strength: 65%;
+  accent-color: var(--color-accent);
+}
+
+:root[data-mantine-color-scheme] {
+  --mantine-color-body: var(--color-page);
+  --mantine-color-text: var(--color-text);
+  --mantine-color-dimmed: var(--color-muted);
+  --mantine-color-default: var(--color-input);
+  --mantine-color-default-color: var(--color-text);
+  --mantine-color-default-border: var(--color-control);
+  --mantine-color-default-hover: var(--color-hover);
+  --mantine-primary-color-filled: var(--color-accent);
+  --mantine-primary-color-filled-hover: var(--color-accent-hover);
+  --mantine-primary-color-light-color: var(--color-accent);
+  --mantine-primary-color-light: var(--color-accent-tint);
+  --mantine-primary-color-light-hover: var(--color-accent-tint-hover);
+  --mantine-color-blue-filled: var(--color-accent);
+  --mantine-color-blue-filled-hover: var(--color-accent-hover);
+  --mantine-color-red-filled: var(--color-danger);
+  --mantine-color-red-filled-hover: var(--color-danger-hover);
+  --mantine-color-red-light: var(--color-danger-tint);
+  --mantine-color-red-light-hover: var(--color-danger-tint);
+  --mantine-color-red-light-color: var(--color-danger);
+  --mantine-color-gray-light: var(--color-subtle);
+  --mantine-color-gray-light-hover: var(--color-hover);
+  --mantine-color-gray-light-color: var(--color-secondary);
+  --mantine-color-yellow-filled: var(--color-warning);
+  --mantine-color-teal-4: var(--color-success);
+  --mantine-color-gray-5: var(--color-muted);
+}
+
+::selection { color: var(--color-text); background: var(--color-selection); }
