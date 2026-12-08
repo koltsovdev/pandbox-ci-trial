@@ -1,0 +1,11 @@
+.theme-loading { padding: 1rem; }
+.theme-status { padding: .5rem .75rem; border-radius: .5rem; background: var(--color-raised); color: var(--color-text); }
+.app-shell .sidebar-footer:has(.theme-toggle) { justify-content: space-between; align-items: center; }
+.app-shell .sidebar-footer .theme-toggle {
+  flex: 0 0 2.25rem;
+  width: 2.25rem;
+  height: 2.25rem;
+  background: transparent;
+  color: var(--color-secondary);
+}
+.app-shell .sidebar-footer .theme-toggle:not(:disabled):hover { background: var(--color-active); color: var(--color-text); }

@@ -1,0 +1,85 @@
+{
+  "schema": "pandbox.default-tool-pins.v1",
+  "selections": [
+    {
+      "tool": "claude",
+      "platform": "linux/amd64",
+      "backend": "npm:@anthropic-ai/claude-code",
+      "version": "2.1.337",
+      "source_identity": "npm:@anthropic-ai/claude-code@2.1.337",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "codex",
+      "platform": "linux/amd64",
+      "backend": "npm:@openai/codex",
+      "version": "0.174.0",
+      "source_identity": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0.tgz",
+      "integrity": "sha512-lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ==",
+      "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0.tgz",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "github-cli",
+      "platform": "linux/amd64",
+      "backend": "aqua:cli/cli",
+      "version": "2.106.1",
+      "source_identity": "aqua:cli/cli@2.106.1",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "gitlab-cli",
+      "platform": "linux/amd64",
+      "backend": "gitlab:gitlab-org/cli",
+      "version": "1.135.0",
+      "source_identity": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases?per_page=100#v1.135.0",
+      "integrity": "45d86ac243d76370c5c9e0bcd7766e4fe3096b842a871acf0736d94c8a9a6536",
+      "source_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0/downloads/glab_1.135.0_linux_amd64.tar.gz",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "claude",
+      "platform": "linux/arm64",
+      "backend": "npm:@anthropic-ai/claude-code",
+      "version": "2.1.337",
+      "source_identity": "npm:@anthropic-ai/claude-code@2.1.337",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "codex",
+      "platform": "linux/arm64",
+      "backend": "npm:@openai/codex",
+      "version": "0.174.0",
+      "source_identity": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0.tgz",
+      "integrity": "sha512-lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ==",
+      "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0.tgz",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "github-cli",
+      "platform": "linux/arm64",
+      "backend": "aqua:cli/cli",
+      "version": "2.106.1",
+      "source_identity": "aqua:cli/cli@2.106.1",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "gitlab-cli",
+      "platform": "linux/arm64",
+      "backend": "gitlab:gitlab-org/cli",
+      "version": "1.135.0",
+      "source_identity": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases?per_page=100#v1.135.0",
+      "integrity": "00420e2354523f5e587e45ee3b396a545d4cca3ab9f1c04b35b2ef5117c271e9",
+      "source_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0/downloads/glab_1.135.0_linux_arm64.tar.gz",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    }
+  ]
+}

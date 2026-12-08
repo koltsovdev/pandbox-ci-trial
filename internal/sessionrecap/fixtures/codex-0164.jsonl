@@ -1,0 +1,10 @@
+{"type":"session_meta","payload":{"id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","source":"exec","cli_version":"0.164.0"}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"type":"response_item","timestamp":"2026-10-26T12:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix login"}]}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:01Z","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","id":"user-1","content":[{"type":"text","text":"Fix login","text_elements":[]}]}}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:02Z","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"Reasoning","id":"reason-1","summary_text":["PRIVATE_REASONING"],"raw_content":[]}}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:03Z","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"CommandExecution","id":"tool-1","command":"test","status":"completed","aggregated_output":"PRIVATE_TOOL_OUTPUT","exit_code":0}}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:04Z","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"AgentMessage","id":"agent-1","content":[{"type":"Text","text":"Login fixed; tests pass."}],"phase":"final_answer"}}}
+{"type":"response_item","timestamp":"2026-10-26T12:00:04Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Login fixed; tests pass."}],"phase":"final_answer"}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:04Z","payload":{"type":"agent_message","message":"Login fixed; tests pass."}}
+{"type":"event_msg","timestamp":"2026-10-26T12:00:05Z","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":"Login fixed; tests pass."}}

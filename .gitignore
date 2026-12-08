@@ -1,0 +1,14 @@
+/pandbox
+/web/dist/
+/web/node_modules/
+/runtime-agent/node_modules/
+/web/playwright-report/
+/web/test-results/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.key
+secrets/*
+!secrets/README.md
+__pycache__/

@@ -1,0 +1,11 @@
+{
+  "project_name": "pandbox-v1",
+  "state_dir": "/var/lib/pandbox-v1",
+  "public_url": "http://127.0.0.1:8080",
+  "tls_mode": "edge",
+  "bind_address": "127.0.0.1",
+  "port": 8080,
+  "bootstrap_owner": "alice",
+  "docker_config_dir": "",
+  "logging": {"graylog_addr": "", "environment": "v1", "level": "info"}
+}

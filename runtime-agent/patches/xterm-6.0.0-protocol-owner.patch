@@ -1,0 +1,471 @@
+diff --git a/src/browser/TestUtils.test.ts b/src/browser/TestUtils.test.ts
+--- a/src/browser/TestUtils.test.ts
++++ b/src/browser/TestUtils.test.ts
+@@ -39,6 +39,9 @@ export class MockTerminal implements ITerminal {
+   public onLineFeed!: Event<void>;
+   public onSelectionChange!: Event<void>;
+   public onData!: Event<string>;
++  public onUserData!: Event<{ data: string, encoding: 'utf8' | 'binary' }>;
++  public onColor!: Event<Array<{ type: number, index?: number, color?: [number, number, number] }>>;
++  public onRequestSendFocus!: Event<void>;
+   public onBinary!: Event<string>;
+   public onTitleChange!: Event<string>;
+   public onBell!: Event<void>;
+diff --git a/src/browser/public/Terminal.ts b/src/browser/public/Terminal.ts
+--- a/src/browser/public/Terminal.ts
++++ b/src/browser/public/Terminal.ts
+@@ -72,6 +72,9 @@ export class Terminal extends Disposable implements ITerminalApi {
+   public get onBinary(): Event<string> { return this._core.onBinary; }
+   public get onCursorMove(): Event<void> { return this._core.onCursorMove; }
+   public get onData(): Event<string> { return this._core.onData; }
++  public get onUserData(): Event<{ data: string, encoding: 'utf8' | 'binary' }> { return this._core.onUserData; }
++  public get onColor(): Event<Array<{ type: number, index?: number, color?: [number, number, number] }>> { return this._core.onColor; }
++  public get onRequestSendFocus(): Event<void> { return this._core.onRequestSendFocus; }
+   public get onKey(): Event<{ key: string, domEvent: KeyboardEvent }> { return this._core.onKey; }
+   public get onLineFeed(): Event<void> { return this._core.onLineFeed; }
+   public get onRender(): Event<{ start: number, end: number }> { return this._core.onRender; }
+diff --git a/src/common/CoreTerminal.ts b/src/common/CoreTerminal.ts
+--- a/src/common/CoreTerminal.ts
++++ b/src/common/CoreTerminal.ts
+@@ -26,7 +26,7 @@ import { InstantiationService } from 'common/services/InstantiationService';
+ import { LogService } from 'common/services/LogService';
+ import { BufferService, MINIMUM_COLS, MINIMUM_ROWS } from 'common/services/BufferService';
+ import { OptionsService } from 'common/services/OptionsService';
+-import { IDisposable, IAttributeData, ICoreTerminal, IScrollEvent } from 'common/Types';
++import { IColorEvent, IDisposable, IAttributeData, ICoreTerminal, IScrollEvent } from 'common/Types';
+ import { CoreService } from 'common/services/CoreService';
+ import { CoreMouseService } from 'common/services/CoreMouseService';
+ import { UnicodeService } from 'common/services/UnicodeService';
+@@ -61,6 +61,12 @@ export abstract class CoreTerminal extends Disposable implements ICoreTerminal {
+ 
+   private readonly _onBinary = this._register(new Emitter<string>());
+   public readonly onBinary = this._onBinary.event;
++  private readonly _onUserData = this._register(new Emitter<{ data: string, encoding: 'utf8' | 'binary' }>());
++  public readonly onUserData = this._onUserData.event;
++  private readonly _onColor = this._register(new Emitter<IColorEvent>());
++  public readonly onColor = this._onColor.event;
++  private readonly _onRequestSendFocus = this._register(new Emitter<void>());
++  public readonly onRequestSendFocus = this._onRequestSendFocus.event;
+   private readonly _onData = this._register(new Emitter<string>());
+   public readonly onData = this._onData.event;
+   protected _onLineFeed = this._register(new Emitter<void>());
+@@ -130,6 +136,9 @@ export abstract class CoreTerminal extends Disposable implements ICoreTerminal {
+     this._register(Event.forward(this._bufferService.onResize, this._onResize));
+     this._register(Event.forward(this.coreService.onData, this._onData));
+     this._register(Event.forward(this.coreService.onBinary, this._onBinary));
++    this._register(Event.forward(this.coreService.onUserData, this._onUserData));
++    this._register(Event.forward(this._inputHandler.onColor, this._onColor));
++    this._register(Event.forward(this._inputHandler.onRequestSendFocus, this._onRequestSendFocus));
+     this._register(this.coreService.onRequestScrollToBottom(() => this.scrollToBottom(true)));
+     this._register(this.coreService.onUserInput(() =>  this._writeBuffer.handleUserInput()));
+     this._register(this.optionsService.onMultipleOptionChange(['windowsMode', 'windowsPty'], () => this._handleWindowsPtyOptionChange()));
+diff --git a/src/common/TestUtils.test.ts b/src/common/TestUtils.test.ts
+--- a/src/common/TestUtils.test.ts
++++ b/src/common/TestUtils.test.ts
+@@ -107,6 +107,7 @@ export class MockCoreService implements ICoreService {
+   };
+   public onData: Event<string> = new Emitter<string>().event;
+   public onUserInput: Event<void> = new Emitter<void>().event;
++  public onUserData: Event<{ data: string, encoding: 'utf8' | 'binary' }> = new Emitter<{ data: string, encoding: 'utf8' | 'binary' }>().event;
+   public onBinary: Event<string> = new Emitter<string>().event;
+   public onRequestScrollToBottom: Event<void> = new Emitter<void>().event;
+   public reset(): void { }
+diff --git a/src/common/services/CoreService.ts b/src/common/services/CoreService.ts
+--- a/src/common/services/CoreService.ts
++++ b/src/common/services/CoreService.ts
+@@ -38,6 +38,8 @@ export class CoreService extends Disposable implements ICoreService {
+   public readonly onData = this._onData.event;
+   private readonly _onUserInput = this._register(new Emitter<void>());
+   public readonly onUserInput = this._onUserInput.event;
++  private readonly _onUserData = this._register(new Emitter<{ data: string, encoding: 'utf8' | 'binary' }>());
++  public readonly onUserData = this._onUserData.event;
+   private readonly _onBinary = this._register(new Emitter<string>());
+   public readonly onBinary = this._onBinary.event;
+   private readonly _onRequestScrollToBottom = this._register(new Emitter<void>());
+@@ -73,6 +75,7 @@ export class CoreService extends Disposable implements ICoreService {
+     // Fire onUserInput so listeners can react as well (eg. clear selection)
+     if (wasUserInput) {
+       this._onUserInput.fire();
++      this._onUserData.fire({ data, encoding: 'utf8' });
+     }
+ 
+     // Fire onData API
+@@ -88,5 +91,6 @@ export class CoreService extends Disposable implements ICoreService {
+     this._logService.debug(`sending binary "${data}"`);
+     this._logService.trace(`sending binary (codes)`, () => data.split('').map(e => e.charCodeAt(0)));
+     this._onBinary.fire(data);
++    this._onUserData.fire({ data, encoding: 'binary' });
+   }
+ }
+diff --git a/src/common/services/Services.ts b/src/common/services/Services.ts
+--- a/src/common/services/Services.ts
++++ b/src/common/services/Services.ts
+@@ -88,6 +88,7 @@ export interface ICoreService {
+ 
+   readonly onData: Event<string>;
+   readonly onUserInput: Event<void>;
++  readonly onUserData: Event<{ data: string, encoding: 'utf8' | 'binary' }>;
+   readonly onBinary: Event<string>;
+   readonly onRequestScrollToBottom: Event<void>;
+ 
+diff --git a/src/headless/public/Terminal.ts b/src/headless/public/Terminal.ts
+--- a/src/headless/public/Terminal.ts
++++ b/src/headless/public/Terminal.ts
+@@ -76,6 +76,9 @@ export class Terminal extends Disposable implements ITerminalApi {
+   public get onBinary(): Event<string> { return this._core.onBinary; }
+   public get onCursorMove(): Event<void> { return this._core.onCursorMove; }
+   public get onData(): Event<string> { return this._core.onData; }
++  public get onUserData(): Event<{ data: string, encoding: 'utf8' | 'binary' }> { return this._core.onUserData; }
++  public get onColor(): Event<Array<{ type: number, index?: number, color?: [number, number, number] }>> { return this._core.onColor; }
++  public get onRequestSendFocus(): Event<void> { return this._core.onRequestSendFocus; }
+   public get onLineFeed(): Event<void> { return this._core.onLineFeed; }
+   public get onResize(): Event<{ cols: number, rows: number }> { return this._core.onResize; }
+   public get onScroll(): Event<number> { return this._core.onScroll; }
+diff --git a/test/playwright/TestUtils.ts b/test/playwright/TestUtils.ts
+--- a/test/playwright/TestUtils.ts
++++ b/test/playwright/TestUtils.ts
+@@ -117,6 +117,9 @@ type TerminalProxyAsyncMethodOverrides = 'hasSelection' | 'getSelection' | 'getS
+ type TerminalProxyCustomOverrides = 'buffer' | (
+   // The below are not implemented yet
+   'element' |
++  'onUserData' |
++  'onColor' |
++  'onRequestSendFocus' |
+   'textarea' |
+   'markers' |
+   'unicode' |
+diff --git a/typings/xterm-headless.d.ts b/typings/xterm-headless.d.ts
+--- a/typings/xterm-headless.d.ts
++++ b/typings/xterm-headless.d.ts
+@@ -724,6 +724,26 @@ declare module '@xterm/headless' {
+      */
+     onData: IEvent<string>;
+ 
++    /** Data originating from explicit user input, never parser replies. */
++    onUserData: IEvent<{
++      data: string;
++      encoding: 'utf8' | 'binary';
++    }>;
++
++    /**
++     * Structured OSC color operations emitted by xterm's parser. Indices
++     * 0..255 address the ANSI palette; 256, 257 and 258 are foreground,
++     * background and cursor. Types are report=0, set=1, restore=2.
++     */
++    onColor: IEvent<Array<{
++      type: number;
++      index?: number;
++      color?: [number, number, number];
++    }>>;
++
++    /** Fires when output enables focus reporting and needs current focus. */
++    onRequestSendFocus: IEvent<void>;
++
+     /**
+      * Adds an event listener for when a line feed is added.
+      * @returns an `IDisposable` to stop listening.
+diff --git a/typings/xterm.d.ts b/typings/xterm.d.ts
+--- a/typings/xterm.d.ts
++++ b/typings/xterm.d.ts
+@@ -942,6 +942,25 @@ declare module '@xterm/xterm' {
+      */
+     onData: IEvent<string>;
+ 
++    /**
++     * Fires only for bytes originating from real user interaction. Parser
++     * replies emitted while rendering output are deliberately excluded.
++     */
++    onUserData: IEvent<{
++      data: string;
++      encoding: 'utf8' | 'binary';
++    }>;
++
++    /** Structured OSC color operations: report=0, set=1, restore=2. */
++    onColor: IEvent<Array<{
++      type: number;
++      index?: number;
++      color?: [number, number, number];
++    }>>;
++
++    /** Fires when output enables focus reporting and needs current focus. */
++    onRequestSendFocus: IEvent<void>;
++
+     /**
+      * Adds an event listener for when a key is pressed. The event value
+      * contains the string that will be sent in the data event as well as the
+diff --git a/src/browser/CoreBrowserTerminal.ts b/src/browser/CoreBrowserTerminal.ts
+index 38ad467..6661ebb 100644
+--- a/src/browser/CoreBrowserTerminal.ts
++++ b/src/browser/CoreBrowserTerminal.ts
+@@ -51,7 +51,7 @@ import { C0, C1_ESCAPED } from 'common/data/EscapeSequences';
+ import { evaluateKeyboardEvent } from 'common/input/Keyboard';
+ import { toRgbString } from 'common/input/XParseColor';
+ import { DecorationService } from 'common/services/DecorationService';
+-import { IDecorationService } from 'common/services/Services';
++import { IDecorationService, ITheme } from 'common/services/Services';
+ import { WindowsOptionsReportType } from '../common/InputHandler';
+ import { AccessibilityManager } from './AccessibilityManager';
+ import { Linkifier } from './Linkifier';
+@@ -88,7 +88,7 @@ export class CoreBrowserTerminal extends CoreTerminal implements ITerminal {
+   private _coreBrowserService: ICoreBrowserService | undefined;
+   private _mouseService: IMouseService | undefined;
+   private _renderService: IRenderService | undefined;
+-  private _themeService: IThemeService | undefined;
++  private _themeService: ThemeService | undefined;
+   private _characterJoinerService: ICharacterJoinerService | undefined;
+   private _selectionService: ISelectionService | undefined;
+
+@@ -212,16 +212,16 @@ export class CoreBrowserTerminal extends CoreTerminal implements ITerminal {
+       switch (req.type) {
+         case ColorRequestType.REPORT:
+           const colorRgb = color.toColorRGB(acc === 'ansi'
+-            ? this._themeService.colors.ansi[req.index]
+-            : this._themeService.colors[acc]);
++            ? this._themeService.logicalColors.ansi[req.index]
++            : this._themeService.logicalColors[acc]);
+           this.coreService.triggerDataEvent(`${C0.ESC}]${ident};${toRgbString(colorRgb)}${C1_ESCAPED.ST}`);
+           break;
+         case ColorRequestType.SET:
+           if (acc === 'ansi') {
+-            this._themeService.modifyColors(colors => colors.ansi[req.index] = channels.toColor(...req.color));
++            this._themeService.modifyColors(colors => colors.ansi[req.index] = channels.toColor(...req.color), req.index);
+           } else {
+             const narrowedAcc = acc;
+-            this._themeService.modifyColors(colors => colors[narrowedAcc] = channels.toColor(...req.color));
++            this._themeService.modifyColors(colors => colors[narrowedAcc] = channels.toColor(...req.color), req.index);
+           }
+           break;
+         case ColorRequestType.RESTORE:
+@@ -237,6 +237,14 @@ export class CoreBrowserTerminal extends CoreTerminal implements ITerminal {
+     this._customKeyEventHandler = undefined;
+   }
+
++  public setPresentationTheme(theme: ITheme): void {
++    this._themeService?.setPresentationTheme(theme);
++  }
++
++  public setExplicitVTColors(slots: readonly number[]): void {
++    this._themeService?.setExplicitVTColors(slots);
++  }
++
+   /**
+    * Convenience property to active buffer.
+    */
+@@ -469,8 +477,12 @@ export class CoreBrowserTerminal extends CoreTerminal implements ITerminal {
+     this._charSizeService = this._instantiationService.createInstance(CharSizeService, this._document, this._helperContainer);
+     this._instantiationService.setService(ICharSizeService, this._charSizeService);
+
+-    this._themeService = this._instantiationService.createInstance(ThemeService);
+-    this._instantiationService.setService(IThemeService, this._themeService);
++    const themeService = this._themeService = this._instantiationService.createInstance(ThemeService);
++    this._instantiationService.setService(IThemeService, themeService);
++    const viewport = this._viewportElement;
++    this._register(Event.runAndSubscribe(themeService.onChangeColors, () => {
++      viewport.style.backgroundColor = themeService.colors.background.css;
++    }));
+
+     this._characterJoinerService = this._instantiationService.createInstance(CharacterJoinerService);
+     this._instantiationService.setService(ICharacterJoinerService, this._characterJoinerService);
+diff --git a/src/browser/TestUtils.test.ts b/src/browser/TestUtils.test.ts
+index f17fca4..47ad92a 100644
+--- a/src/browser/TestUtils.test.ts
++++ b/src/browser/TestUtils.test.ts
+@@ -41,6 +41,8 @@ export class MockTerminal implements ITerminal {
+   public onData!: Event<string>;
+   public onUserData!: Event<{ data: string, encoding: 'utf8' | 'binary' }>;
+   public onColor!: Event<Array<{ type: number, index?: number, color?: [number, number, number] }>>;
++  public setPresentationTheme(): void {}
++  public setExplicitVTColors(): void {}
+   public onRequestSendFocus!: Event<void>;
+   public onBinary!: Event<string>;
+   public onTitleChange!: Event<string>;
+diff --git a/src/browser/public/Terminal.ts b/src/browser/public/Terminal.ts
+index dc64bfc..85a8fc5 100644
+--- a/src/browser/public/Terminal.ts
++++ b/src/browser/public/Terminal.ts
+@@ -5,14 +5,14 @@
+
+ import * as Strings from 'browser/LocalizableStrings';
+ import { CoreBrowserTerminal as TerminalCore } from 'browser/CoreBrowserTerminal';
+-import { IBufferRange, ITerminal } from 'browser/Types';
++import { IBufferRange } from 'browser/Types';
+ import { Disposable } from 'vs/base/common/lifecycle';
+ import { ITerminalOptions } from 'common/Types';
+ import { AddonManager } from 'common/public/AddonManager';
+ import { BufferNamespaceApi } from 'common/public/BufferNamespaceApi';
+ import { ParserApi } from 'common/public/ParserApi';
+ import { UnicodeApi } from 'common/public/UnicodeApi';
+-import { IBufferNamespace as IBufferNamespaceApi, IDecoration, IDecorationOptions, IDisposable, ILinkProvider, ILocalizableStrings, IMarker, IModes, IParser, ITerminalAddon, Terminal as ITerminalApi, ITerminalInitOnlyOptions, IUnicodeHandling } from '@xterm/xterm';
++import { IBufferNamespace as IBufferNamespaceApi, IDecoration, IDecorationOptions, IDisposable, ILinkProvider, ILocalizableStrings, IMarker, IModes, IParser, ITerminalAddon, Terminal as ITerminalApi, ITerminalInitOnlyOptions, ITheme, IUnicodeHandling } from '@xterm/xterm';
+ import type { Event } from 'vs/base/common/event';
+
+ /**
+@@ -23,7 +23,7 @@ const CONSTRUCTOR_ONLY_OPTIONS = ['cols', 'rows'];
+ let $value = 0;
+
+ export class Terminal extends Disposable implements ITerminalApi {
+-  private _core: ITerminal;
++  private _core: TerminalCore;
+   private _addonManager: AddonManager;
+   private _parser: IParser | undefined;
+   private _buffer: BufferNamespaceApi | undefined;
+@@ -133,6 +133,12 @@ export class Terminal extends Disposable implements ITerminalApi {
+   public get options(): Required<ITerminalOptions> {
+     return this._publicOptions;
+   }
++  public setPresentationTheme(theme: ITheme): void {
++    this._core.setPresentationTheme(theme);
++  }
++  public setExplicitVTColors(slots: readonly number[]): void {
++    this._core.setExplicitVTColors(slots);
++  }
+   public set options(options: ITerminalOptions) {
+     for (const propName in options) {
+       this._publicOptions[propName] = options[propName];
+diff --git a/src/browser/services/ThemeService.ts b/src/browser/services/ThemeService.ts
+index cd85e0f..6a19500 100644
+--- a/src/browser/services/ThemeService.ts
++++ b/src/browser/services/ThemeService.ts
+@@ -29,6 +29,22 @@ const DEFAULT_SELECTION = {
+   rgba: 0xFFFFFF4D
+ };
+ const DEFAULT_OVERVIEW_RULER_BORDER = DEFAULT_FOREGROUND;
++const PRESENTATION_ANSI = [
++  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
++  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite'
++] as const;
++
++function parsePresentation(theme: ITheme) {
++  const resolve = (value: string | undefined) => value ? parseColor(value, NULL_COLOR) : NULL_COLOR;
++  return {
++    foreground: resolve(theme.foreground),
++    background: resolve(theme.background),
++    cursor: resolve(theme.cursor),
++    cursorAccent: resolve(theme.cursorAccent),
++    selection: resolve(theme.selectionBackground),
++    ansi: PRESENTATION_ANSI.map(name => resolve(theme[name]))
++  };
++}
+
+ export class ThemeService extends Disposable implements IThemeService {
+   public serviceBrand: undefined;
+@@ -38,7 +54,12 @@ export class ThemeService extends Disposable implements IThemeService {
+   private _halfContrastCache: IColorContrastCache = new ColorContrastCache();
+   private _restoreColors!: IRestoreColorSet;
+
+-  public get colors(): ReadonlyColorSet { return this._colors; }
++  private _presentation: ReturnType<typeof parsePresentation> | undefined;
++  private _displayColors: IColorSet | undefined;
++  private _explicitVTColors = new Set<number>();
++
++  public get colors(): ReadonlyColorSet { return this._displayColors ?? this._colors; }
++  public get logicalColors(): ReadonlyColorSet { return this._colors; }
+
+   private readonly _onChangeColors = this._register(new Emitter<ReadonlyColorSet>());
+   public readonly onChangeColors = this._onChangeColors.event;
+@@ -136,12 +157,18 @@ export class ThemeService extends Disposable implements IThemeService {
+     this._contrastCache.clear();
+     this._halfContrastCache.clear();
+     this._updateRestoreColors();
+-    this._onChangeColors.fire(this.colors);
++    this._explicitVTColors.clear();
++    this._emitColors();
+   }
+
+   public restoreColor(slot?: AllColorIndex): void {
+     this._restoreColor(slot);
+-    this._onChangeColors.fire(this.colors);
++    if (slot === undefined) {
++      for (let index = 0; index < 256; index++) this._explicitVTColors.delete(index);
++    } else {
++      this._explicitVTColors.delete(slot);
++    }
++    this._emitColors();
+   }
+
+   private _restoreColor(slot: AllColorIndex | undefined): void {
+@@ -167,9 +194,52 @@ export class ThemeService extends Disposable implements IThemeService {
+     }
+   }
+
+-  public modifyColors(callback: (colors: IColorSet) => void): void {
++  public modifyColors(callback: (colors: IColorSet) => void, slot?: AllColorIndex): void {
+     callback(this._colors);
+-    // Assume the change happened
++    if (slot !== undefined) this._explicitVTColors.add(slot);
++    this._emitColors();
++  }
++
++  public setPresentationTheme(theme: ITheme): void {
++    this._presentation = parsePresentation(theme);
++    this._emitColors();
++  }
++
++  public setExplicitVTColors(slots: readonly number[]): void {
++    this._explicitVTColors = new Set(slots);
++    this._emitColors();
++  }
++
++  private _emitColors(): void {
++    const presentation = this._presentation;
++    if (presentation) {
++      const logical = this._colors;
++      const display = { ...logical, ansi: logical.ansi.slice() };
++      const visible = (slot: number, preferred: IColor, fallback: IColor): IColor =>
++        this._explicitVTColors.has(slot) || preferred === NULL_COLOR ? fallback : preferred;
++      display.foreground = visible(SpecialColorIndex.FOREGROUND, presentation.foreground, logical.foreground);
++      display.background = visible(SpecialColorIndex.BACKGROUND, presentation.background, logical.background);
++      display.cursor = visible(SpecialColorIndex.CURSOR, presentation.cursor, logical.cursor);
++      display.cursorAccent = presentation.cursorAccent === NULL_COLOR ? logical.cursorAccent : presentation.cursorAccent;
++      if (presentation.foreground !== NULL_COLOR) {
++        display.scrollbarSliderBackground = color.opacity(presentation.foreground, 0.2);
++        display.scrollbarSliderHoverBackground = color.opacity(presentation.foreground, 0.4);
++        display.scrollbarSliderActiveBackground = color.opacity(presentation.foreground, 0.5);
++        display.overviewRulerBorder = presentation.foreground;
++      }
++      if (presentation.selection !== NULL_COLOR) {
++        const opaque = color.blend(display.background, presentation.selection);
++        const transparent = color.isOpaque(presentation.selection) ? color.opacity(presentation.selection, 0.3) : presentation.selection;
++        display.selectionBackgroundOpaque = display.selectionInactiveBackgroundOpaque = opaque;
++        display.selectionBackgroundTransparent = display.selectionInactiveBackgroundTransparent = transparent;
++      }
++      presentation.ansi.forEach((preferred, index) => {
++        display.ansi[index] = visible(index, preferred, logical.ansi[index]);
++      });
++      this._displayColors = display;
++      this._contrastCache.clear();
++      this._halfContrastCache.clear();
++    }
+     this._onChangeColors.fire(this.colors);
+   }
+
+diff --git a/test/playwright/TestUtils.ts b/test/playwright/TestUtils.ts
+index 20ba171..b14bc19 100644
+--- a/test/playwright/TestUtils.ts
++++ b/test/playwright/TestUtils.ts
+@@ -119,6 +119,8 @@ type TerminalProxyCustomOverrides = 'buffer' | (
+   'element' |
+   'onUserData' |
+   'onColor' |
++  'setPresentationTheme' |
++  'setExplicitVTColors' |
+   'onRequestSendFocus' |
+   'textarea' |
+   'markers' |
+diff --git a/typings/xterm.d.ts b/typings/xterm.d.ts
+index 81b9be9..e86aa95 100644
+--- a/typings/xterm.d.ts
++++ b/typings/xterm.d.ts
+@@ -951,6 +951,12 @@ declare module '@xterm/xterm' {
+       encoding: 'utf8' | 'binary';
+     }>;
+
++    /** Replace browser-rendered defaults after open without changing VT colors or buffers. */
++    setPresentationTheme(theme: ITheme): void;
++
++    /** Restore explicit VT color slots after applying a snapshot. */
++    setExplicitVTColors(slots: readonly number[]): void;
++
+     /** Structured OSC color operations: report=0, set=1, restore=2. */
+     onColor: IEvent<Array<{
+       type: number;

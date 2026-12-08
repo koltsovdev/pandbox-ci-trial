@@ -1,0 +1,14 @@
+deploy/assets.list
+deploy/install.sh
+deploy/host-adapter.sh
+deploy/host-adapter.py
+deploy/compose.yaml
+deploy/config.example.json
+deploy/release-assets.sh
+deploy/source-build.sh
+deploy/release.py
+deploy/prepared-update.py
+deploy/desktop_binds.py
+deploy/update_diagnostics.py
+deploy/update_engine.py
+deploy/coordination.py

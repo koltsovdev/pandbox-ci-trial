@@ -1,0 +1,32 @@
+.account-time-zone { container-type: inline-size; }
+.account-time-zone-controls {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  width: min(100%, 19rem);
+  flex: none;
+}
+.account-time-zone-controls .ui-select { flex: 1; }
+.account-time-zone-current { display: flex; align-items: baseline; gap: .4rem; white-space: nowrap; }
+.account-time-zone-current > span { overflow: hidden; text-overflow: ellipsis; }
+.account-time-zone-current > small { flex: none; }
+.account-time-zone-controls .ui-select-dropdown { min-width: min(100cqw, 14rem); }
+.account-time-zone-controls .ui-listbox-option {
+  align-items: baseline;
+  gap: .65rem;
+  padding: .45rem .4rem;
+  border-radius: .35rem;
+  color: inherit;
+  font-size: .8rem;
+}
+.account-time-zone-controls .ui-listbox-option-copy strong { font: inherit; }
+.account-time-zone-controls .ui-listbox-option-meta { flex: none; color: var(--color-secondary); font-size: .73rem; }
+.account-time-zone-controls .ui-select-option[data-combobox-active] { color: var(--color-accent); }
+.account-time-zone-controls .ui-select-option:is(:hover, [data-combobox-selected]) { background: var(--color-accent-tint); }
+.account-time-zone-message { margin: -.15rem 1rem .75rem; }
+.account-time-zone-message p { margin: 0 0 .45rem; color: var(--color-danger); font-size: .8rem; }
+
+@container (max-width: 30rem) {
+  .account-time-zone-row { align-items: stretch; flex-direction: column; }
+  .account-time-zone-controls { width: 100%; }
+}
