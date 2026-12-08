@@ -1,0 +1,220 @@
+[
+  {
+    "path": "tar header:var/lib/dpkg/info/libgssapi-krb5-2:amd64.triggers",
+    "object_sha256": "84d55644da25e3f8ccc3e1043456e8694539cd1e98182920aae1f0093a23625a",
+    "rule_id": "generic-api-key",
+    "value_sha256": "c25fcc48806b3d8a1cd1fbb62195d5c77f9eb52d3461e6882f4769eb2b0f9dc4",
+    "match_sha256": "6718f0ebe8772137ae0170ac1612a38bbb3e69b58d908234353bb0fe3111234f",
+    "upstream": "Debian Bookworm signed package index: libgssapi-krb5-2 1.20.1-2+deb12u5 (amd64) sha256:d8b87aea91b956b416c01a28c44ff6228315ae3b73de40acddac3dc5043607d2",
+    "reason": "The package architecture suffix in the installed dpkg trigger member name. The member content matches the signed Debian control archive."
+  },
+  {
+    "path": "tar header:var/lib/dpkg/info/libkeyutils1:amd64.triggers",
+    "object_sha256": "ef6d479898b1fe2f9b82f48c437928858fde092c27ade06aa73a1dfffa0ed4e2",
+    "rule_id": "generic-api-key",
+    "value_sha256": "c25fcc48806b3d8a1cd1fbb62195d5c77f9eb52d3461e6882f4769eb2b0f9dc4",
+    "match_sha256": "a437058e7f0dd5e4e646f7ae3b29708058e93d633f0be952dd135d442a3b8514",
+    "upstream": "Debian Bookworm signed package index: libkeyutils1 1.6.3-2 (amd64) sha256:cfac89e6a7a54ff3c6a4f843310e25efeddaa771baeae470bd98bd588c373563",
+    "reason": "The package architecture suffix in the installed dpkg trigger member name. The member content matches the signed Debian control archive."
+  },
+  {
+    "path": "tar name:var/lib/dpkg/info/libgssapi-krb5-2:amd64.triggers",
+    "object_sha256": "fb46c104e3ef44f1353c323c847b2ed7e224eb3d23b1e7df90ec0253f10f9270",
+    "rule_id": "generic-api-key",
+    "value_sha256": "c25fcc48806b3d8a1cd1fbb62195d5c77f9eb52d3461e6882f4769eb2b0f9dc4",
+    "match_sha256": "6718f0ebe8772137ae0170ac1612a38bbb3e69b58d908234353bb0fe3111234f",
+    "upstream": "Debian Bookworm signed package index: libgssapi-krb5-2 1.20.1-2+deb12u5 (amd64) sha256:d8b87aea91b956b416c01a28c44ff6228315ae3b73de40acddac3dc5043607d2",
+    "reason": "The package architecture suffix in the installed dpkg trigger member name. The member content matches the signed Debian control archive."
+  },
+  {
+    "path": "tar name:var/lib/dpkg/info/libkeyutils1:amd64.triggers",
+    "object_sha256": "e03287709e8e16898a6834541beaf96414631cae385a54a63fcfb55826381725",
+    "rule_id": "generic-api-key",
+    "value_sha256": "c25fcc48806b3d8a1cd1fbb62195d5c77f9eb52d3461e6882f4769eb2b0f9dc4",
+    "match_sha256": "a437058e7f0dd5e4e646f7ae3b29708058e93d633f0be952dd135d442a3b8514",
+    "upstream": "Debian Bookworm signed package index: libkeyutils1 1.6.3-2 (amd64) sha256:cfac89e6a7a54ff3c6a4f843310e25efeddaa771baeae470bd98bd588c373563",
+    "reason": "The package architecture suffix in the installed dpkg trigger member name. The member content matches the signed Debian control archive."
+  },
+  {
+    "path": "usr/bin/openssl",
+    "object_sha256": "47d16a00c9b3f43d44a19a9e3fd109ac64e9dbab78061f13e21378a1d3ea5cc1",
+    "rule_id": "generic-api-key",
+    "value_sha256": "d0720d84879472284611dc023d47fc39cf655d377117a9fb879c7da7ec807e6b",
+    "match_sha256": "b611412af984e15c3e4b691ed7f82f98cc3f4a281c12c14a820e1f475da7718e",
+    "upstream": "Debian Bookworm signed package index: openssl 3.0.22-1~deb12u2 (arm64) sha256:416af916dd59f08e996ec887acf3d267039169ef40ee4d38b44829b5ec3e92a4",
+    "reason": "Public OpenSSL FIPS self-test HMAC key, documented as derived from a public string in Configure, lines 276\u2013279."
+  },
+  {
+    "path": "usr/bin/openssl",
+    "object_sha256": "66521161cfad981e189bbc746560e0cc71a141b3765b3fe3658704d877c6ad7d",
+    "rule_id": "generic-api-key",
+    "value_sha256": "d0720d84879472284611dc023d47fc39cf655d377117a9fb879c7da7ec807e6b",
+    "match_sha256": "b611412af984e15c3e4b691ed7f82f98cc3f4a281c12c14a820e1f475da7718e",
+    "upstream": "Debian Bookworm signed package index: openssl 3.0.22-1~deb12u2 (amd64) sha256:5cdf0b735b1c8a96ae0bf83ed328c83c2170f8320dedb035e98705b60b2d0cfe",
+    "reason": "Public OpenSSL FIPS self-test HMAC key, documented as derived from a public string in Configure, lines 276\u2013279."
+  },
+  {
+    "path": "usr/lib/aarch64-linux-gnu/libssh2.so.1.0.1",
+    "object_sha256": "04fe4e89ed64e56a7e2bbdcb4bf26ff72f030171df80ac7122b864036dac2834",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ed04e516f79e6ecb67c1682b212273b1581bb2654bfacb7ced00462da7147532",
+    "match_sha256": "48b815fe3c23c365cfafc55f20bab811af5917e4612d9be43fd28dea1dbec1f2",
+    "upstream": "Debian Bookworm signed package index: libssh2-1 1.10.0-3+deb12u1 (arm64) sha256:72db6dc64cb0dd4c8a6b0f1b998063338956a7b3eb8a27125beb27bee0d7cc46",
+    "reason": "Key-file-format error diagnostic from libssh2 src/openssl.c, line 2993."
+  },
+  {
+    "path": "usr/lib/aarch64-linux-gnu/perl/5.36.0/CORE/cop.h",
+    "object_sha256": "3a96fa94a9666d269d5e3f29f249532c5187ab198d61dd33e708a64a310cf201",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ae0ecefb746baae9e8bf99353a1b49da911c49da15203ab501315b24f14ad341",
+    "match_sha256": "375485b1e1353459eea2cf95c79c8d948c66a74789b7e2c074200fed044a6b38",
+    "upstream": "Debian Bookworm signed package index: libperl5.36 5.36.0-7+deb12u4 (arm64) sha256:35013c8ce9c319abd608d27719d71ff5d2090002e5a424708df26c11d18bffb3",
+    "reason": "The argument name in the Perl cop.h documentation for cophh_fetch_pv, line 206 upstream."
+  },
+  {
+    "path": "usr/lib/node_modules/npm/node_modules/just-diff/index.cjs",
+    "object_sha256": "1b73ffb5cba2f5ba219ef8fff57f9b34f77d7dd4b0229f6396c022f796e7993d",
+    "rule_id": "generic-api-key",
+    "value_sha256": "59e3fbea8ff197e5558e16ef0ffb5c5b02eb412a1b35c7683874d363cd902dff",
+    "match_sha256": "2c54d829597894223b6f5a53d995f78cb55197fe9f0d8cf80d322569d93f86be",
+    "upstream": "Alpine v3.24 community signed APK: npm 11.12.1-r0 (amd64) sha256:015fa1cf5fac5ede0d2675581389883c0cd01059ba8be8d7e4af0382129630c8; Alpine v3.24 community signed APK: npm 11.12.1-r0 (arm64) sha256:447d8304ed66a2d49267f5b239de43912554d7d152eb467c493bb6d213666583",
+    "reason": "Object.keys calls for the two inputs of getDiff, just-diff 6.0.2 index.cjs:84,86 and index.mjs:79,81."
+  },
+  {
+    "path": "usr/lib/node_modules/npm/node_modules/just-diff/index.cjs",
+    "object_sha256": "1b73ffb5cba2f5ba219ef8fff57f9b34f77d7dd4b0229f6396c022f796e7993d",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ae3f07e6360d7dd1659f31f82ec070fb390a25bc6a127485f9bf60828f4aff7f",
+    "match_sha256": "83ee14fe1f1aebd4af7590449617806d719be22659fb740436e34dd37ee0deab",
+    "upstream": "Alpine v3.24 community signed APK: npm 11.12.1-r0 (amd64) sha256:015fa1cf5fac5ede0d2675581389883c0cd01059ba8be8d7e4af0382129630c8; Alpine v3.24 community signed APK: npm 11.12.1-r0 (arm64) sha256:447d8304ed66a2d49267f5b239de43912554d7d152eb467c493bb6d213666583",
+    "reason": "Object.keys calls for the two inputs of getDiff, just-diff 6.0.2 index.cjs:84,86 and index.mjs:79,81."
+  },
+  {
+    "path": "usr/lib/node_modules/npm/node_modules/just-diff/index.mjs",
+    "object_sha256": "2d3eef1b11e8da9dcd695711f8fe468b7320058652196b82290c53321cecfb93",
+    "rule_id": "generic-api-key",
+    "value_sha256": "59e3fbea8ff197e5558e16ef0ffb5c5b02eb412a1b35c7683874d363cd902dff",
+    "match_sha256": "2c54d829597894223b6f5a53d995f78cb55197fe9f0d8cf80d322569d93f86be",
+    "upstream": "Alpine v3.24 community signed APK: npm 11.12.1-r0 (amd64) sha256:015fa1cf5fac5ede0d2675581389883c0cd01059ba8be8d7e4af0382129630c8; Alpine v3.24 community signed APK: npm 11.12.1-r0 (arm64) sha256:447d8304ed66a2d49267f5b239de43912554d7d152eb467c493bb6d213666583",
+    "reason": "Object.keys calls for the two inputs of getDiff, just-diff 6.0.2 index.cjs:84,86 and index.mjs:79,81."
+  },
+  {
+    "path": "usr/lib/node_modules/npm/node_modules/just-diff/index.mjs",
+    "object_sha256": "2d3eef1b11e8da9dcd695711f8fe468b7320058652196b82290c53321cecfb93",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ae3f07e6360d7dd1659f31f82ec070fb390a25bc6a127485f9bf60828f4aff7f",
+    "match_sha256": "83ee14fe1f1aebd4af7590449617806d719be22659fb740436e34dd37ee0deab",
+    "upstream": "Alpine v3.24 community signed APK: npm 11.12.1-r0 (amd64) sha256:015fa1cf5fac5ede0d2675581389883c0cd01059ba8be8d7e4af0382129630c8; Alpine v3.24 community signed APK: npm 11.12.1-r0 (arm64) sha256:447d8304ed66a2d49267f5b239de43912554d7d152eb467c493bb6d213666583",
+    "reason": "Object.keys calls for the two inputs of getDiff, just-diff 6.0.2 index.cjs:84,86 and index.mjs:79,81."
+  },
+  {
+    "path": "usr/lib/x86_64-linux-gnu/libssh2.so.1.0.1",
+    "object_sha256": "e481655791a9b75f4d5957e40101d7d0b5d9c13a18d1ca233731d03365ad0aec",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ed04e516f79e6ecb67c1682b212273b1581bb2654bfacb7ced00462da7147532",
+    "match_sha256": "48b815fe3c23c365cfafc55f20bab811af5917e4612d9be43fd28dea1dbec1f2",
+    "upstream": "Debian Bookworm signed package index: libssh2-1 1.10.0-3+deb12u1 (amd64) sha256:fff72a194e493f88e100a2567e22472bb4ab828d429c2956965c6f2f134f1b3a",
+    "reason": "Key-file-format error diagnostic from libssh2 src/openssl.c, line 2993."
+  },
+  {
+    "path": "usr/lib/x86_64-linux-gnu/perl/5.36.0/CORE/cop.h",
+    "object_sha256": "3a96fa94a9666d269d5e3f29f249532c5187ab198d61dd33e708a64a310cf201",
+    "rule_id": "generic-api-key",
+    "value_sha256": "ae0ecefb746baae9e8bf99353a1b49da911c49da15203ab501315b24f14ad341",
+    "match_sha256": "375485b1e1353459eea2cf95c79c8d948c66a74789b7e2c074200fed044a6b38",
+    "upstream": "Debian Bookworm signed package index: libperl5.36 5.36.0-7+deb12u4 (amd64) sha256:ed8480b621ad574c25aea30d36194d0133ea74093756ecbe3dff157d0510ef7f",
+    "reason": "The argument name in the Perl cop.h documentation for cophh_fetch_pv, line 206 upstream."
+  },
+  {
+    "path": "usr/local/bin/mise",
+    "object_sha256": "8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9",
+    "rule_id": "generic-api-key",
+    "value_sha256": "2ee8b51e098c9d3ab96dbe2e1143370bac00c7e07dd0046dda7461572de6db7f",
+    "match_sha256": "0ece06b025741fedccaa0929926556641cb878dc7411e65200502f7918e9a3d2",
+    "upstream": "jdx/mise GitHub release, also pinned by the frozen Dockerfile: mise 2026.9.16 (arm64) sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9",
+    "reason": "Compiled source location followed by the AWS config tracing message from Cargo-locked aws-config 1.12.0 src/profile/credentials.rs:524. The match crosses those two public strings."
+  },
+  {
+    "path": "usr/local/bin/mise",
+    "object_sha256": "8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9",
+    "rule_id": "private-key",
+    "value_sha256": "40034773b5f2ac3f686c7ecf75a2ae6380bf4dbbe23d9c2e1c3628ecba4321ba",
+    "match_sha256": "40034773b5f2ac3f686c7ecf75a2ae6380bf4dbbe23d9c2e1c3628ecba4321ba",
+    "context_sha256": "84421903d8b545b4ca483d6f98d3283bcfcc6e8974a469156146a73cda8a6126",
+    "upstream": "jdx/mise GitHub release, also pinned by the frozen Dockerfile: mise 2026.9.16 (arm64) sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9",
+    "reason": "Four adjacent parser delimiters with zero body bytes. Cargo-locked age 0.12.1 src/ssh/identity.rs:333,358,366,371 (same delimiters in age 0.11.5). The full match and surrounding bytes are pinned."
+  },
+  {
+    "path": "usr/local/bin/mise",
+    "object_sha256": "9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d",
+    "rule_id": "generic-api-key",
+    "value_sha256": "2ee8b51e098c9d3ab96dbe2e1143370bac00c7e07dd0046dda7461572de6db7f",
+    "match_sha256": "0ece06b025741fedccaa0929926556641cb878dc7411e65200502f7918e9a3d2",
+    "upstream": "jdx/mise GitHub release, also pinned by the frozen Dockerfile: mise 2026.9.16 (amd64) sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d",
+    "reason": "Compiled source location followed by the AWS config tracing message from Cargo-locked aws-config 1.12.0 src/profile/credentials.rs:524. The match crosses those two public strings."
+  },
+  {
+    "path": "usr/local/bin/mise",
+    "object_sha256": "9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d",
+    "rule_id": "private-key",
+    "value_sha256": "40034773b5f2ac3f686c7ecf75a2ae6380bf4dbbe23d9c2e1c3628ecba4321ba",
+    "match_sha256": "40034773b5f2ac3f686c7ecf75a2ae6380bf4dbbe23d9c2e1c3628ecba4321ba",
+    "context_sha256": "88c00b964e08f20b7b3bd3966695bc19118887cc1cd3b5295c345a1cdf8fc583",
+    "upstream": "jdx/mise GitHub release, also pinned by the frozen Dockerfile: mise 2026.9.16 (amd64) sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d",
+    "reason": "Four adjacent parser delimiters with zero body bytes. Cargo-locked age 0.12.1 src/ssh/identity.rs:333,358,366,371 (same delimiters in age 0.11.5). The full match and surrounding bytes are pinned."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/croatian_cp1250.vim",
+    "object_sha256": "6bc6f553e789cbd201d0192b87be1be59ceb0acddb040a13ea342014d2376b82",
+    "rule_id": "generic-api-key",
+    "value_sha256": "7e1ed5fa11277f4d0185108631fa719c13afd3ebe68f6a386deea19c55f16a01",
+    "match_sha256": "3e1de93be2cf6c6609db2cd8d5837a19ab160323ae4752b44332755132387fc4",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim keymap name assignment in line 8."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/croatian_utf-8.vim",
+    "object_sha256": "5be5a1846f45d25433092bd2710dac2eb76fd06e96f0cfbb2ebc6e9628ab66d9",
+    "rule_id": "generic-api-key",
+    "value_sha256": "2297a7caf761ca20f8ee7507273d27d360e1dd9133616a94f240a90036a1aa4d",
+    "match_sha256": "4db2ad3003ef91170ff23cc6900562ef4c3a42775cbe57714b398cd6de9eec2b",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim keymap name assignment in line 8."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/serbian-latin_utf-8.vim",
+    "object_sha256": "2f3749d8f4132cf0b2a41a42ffb1b8e0b75e19e925e8f864628e74fe0e6db013",
+    "rule_id": "generic-api-key",
+    "value_sha256": "1a07519552cdba19a0bb89b01504eaf94b83bf62379f2a045d5f44c7da28aaae",
+    "match_sha256": "170d1e47ef891946e6f1b993713de9cea558816196df7c428e2e4a8e973dfdca",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim keymap name assignment in line 9."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/serbian_cp1250.vim",
+    "object_sha256": "77e2b763d39bfda263724df1612d229f455b159c62a58cb36567a1c8d589d255",
+    "rule_id": "generic-api-key",
+    "value_sha256": "930a945e0ba6878e08eeb83ac9cd9996f5dfe3f703357a24b1bbd15f2e661fcb",
+    "match_sha256": "7cd4f0a6c4cc21135b0d08128395eaab6ed7cc2a7366c855700a392bfba9b8fc",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim comment describing the keymap in line 4."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/serbian_cp1251.vim",
+    "object_sha256": "c89cc5c537f7309de2ed96e5a2c53d56ca130caf55f12a59bb0d5d04e7e5e8bb",
+    "rule_id": "generic-api-key",
+    "value_sha256": "5a87b23b11490cf91fa2541e84b25a6b8de9256a220b75a328a8b3ea99f5aff1",
+    "match_sha256": "75b3d5a00c43ddc1cbd0c86473872d04f66db7b46343be9b34782eb47b017582",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim comment describing the keymap in line 5."
+  },
+  {
+    "path": "usr/share/vim/vim90/keymap/serbian_utf-8.vim",
+    "object_sha256": "ca580dd37dd4689fd8b9faf0572e48f55332f4b407867047678819369f5fcefd",
+    "rule_id": "generic-api-key",
+    "value_sha256": "1a07519552cdba19a0bb89b01504eaf94b83bf62379f2a045d5f44c7da28aaae",
+    "match_sha256": "170d1e47ef891946e6f1b993713de9cea558816196df7c428e2e4a8e973dfdca",
+    "upstream": "Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (amd64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e; Debian Bookworm signed package index: vim-runtime 2:9.0.1378-2+deb12u2 (arm64) sha256:6a3dd2317a593742cb247f3494d986b3127887dbe1449253b8efa6112289854e",
+    "reason": "Vim comment describing the keymap in line 4."
+  }
+]

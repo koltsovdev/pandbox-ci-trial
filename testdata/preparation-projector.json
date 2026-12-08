@@ -1,0 +1,492 @@
+{
+  "building": {
+    "api_connection_ids": null,
+    "api_connections_revision": 0,
+    "admission": {
+      "state": "waiting",
+      "reason_code": "environment_preparing",
+      "preparation_id": "3d60ea6eaecd8a040fcc88685aba9bcba20fddff9bfc87c8a32c180b13f9369a",
+      "metadata_fresh": false
+    },
+    "preparation": {
+      "identity": "3d60ea6eaecd8a040fcc88685aba9bcba20fddff9bfc87c8a32c180b13f9369a",
+      "profile_revision": 1,
+      "desired_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561",
+      "state": "running",
+      "stage": "materializing",
+      "stage_started_at": "2099-01-01T00:00:00Z",
+      "last_progress_at": "0001-01-01T00:00:00Z",
+      "artifact_generation": 3,
+      "progress_revision": 7,
+      "attempt": 1,
+      "max_attempts": 3,
+      "infrastructure_retries": 0,
+      "can_retry": false,
+      "observed_at": "2099-01-01T00:00:00Z",
+      "percentage": null
+    },
+    "id": "chat-wars",
+    "name": "Chat Wars",
+    "revision": 1,
+    "definition": {
+      "tools": [
+        {
+          "id": "codex",
+          "selector": {
+            "kind": "exact",
+            "version": "0.155.0"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "exact",
+            "version": "8.0.4"
+          },
+          "mongo_mode": "standalone"
+        }
+      ]
+    },
+    "desired": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "status": "preparing",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  "failed": {
+    "api_connection_ids": null,
+    "api_connections_revision": 0,
+    "admission": {
+      "state": "rejected",
+      "reason_code": "service_image_unavailable",
+      "preparation_id": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "metadata_fresh": false
+    },
+    "preparation": {
+      "identity": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "profile_revision": 1,
+      "desired_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561",
+      "state": "failed",
+      "stage": "service_images",
+      "stage_started_at": "2099-01-01T00:00:00Z",
+      "last_progress_at": "2098-12-31T23:59:00Z",
+      "artifact_generation": 0,
+      "progress_revision": 2,
+      "attempt": 1,
+      "max_attempts": 3,
+      "infrastructure_retries": 0,
+      "retry_available_at": "2098-12-31T23:59:30Z",
+      "reason_code": "service_image_unavailable",
+      "reason": "The service image is unavailable.",
+      "can_retry": true,
+      "observed_at": "2099-01-01T00:00:02Z",
+      "percentage": null
+    },
+    "id": "chat-wars",
+    "name": "Chat Wars",
+    "revision": 1,
+    "definition": {
+      "tools": [
+        {
+          "id": "codex",
+          "selector": {
+            "kind": "exact",
+            "version": "0.155.0"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "exact",
+            "version": "8.0.4"
+          },
+          "mongo_mode": "standalone"
+        }
+      ]
+    },
+    "desired": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "status": "failed",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  "fallback": {
+    "api_connection_ids": null,
+    "api_connections_revision": 0,
+    "admission": {
+      "state": "admitted",
+      "release_id": "5e412c00dad2749f0ac62f6cf02d8612bdd37f782dd3b17e466e37e4cc77e3d0",
+      "preparation_id": "3d60ea6eaecd8a040fcc88685aba9bcba20fddff9bfc87c8a32c180b13f9369a",
+      "metadata_fresh": true
+    },
+    "preparation": {
+      "identity": "3d60ea6eaecd8a040fcc88685aba9bcba20fddff9bfc87c8a32c180b13f9369a",
+      "profile_revision": 1,
+      "desired_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561",
+      "state": "failed",
+      "stage": "failed",
+      "stage_started_at": "2098-12-31T23:50:00Z",
+      "last_progress_at": "2098-12-31T23:50:00Z",
+      "artifact_generation": 3,
+      "progress_revision": 9,
+      "attempt": 1,
+      "max_attempts": 3,
+      "infrastructure_retries": 0,
+      "retry_available_at": "2098-12-31T23:50:30Z",
+      "reason_code": "workspace_claude_behavior_mismatch",
+      "reason": "Claude 2.1.316: Claude artifact behavior could not be verified: resume changed identity",
+      "can_retry": true,
+      "observed_at": "2099-01-01T00:00:00Z",
+      "percentage": null
+    },
+    "id": "chat-wars",
+    "name": "Chat Wars",
+    "revision": 1,
+    "definition": {
+      "tools": [
+        {
+          "id": "codex",
+          "selector": {
+            "kind": "exact",
+            "version": "0.155.0"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "exact",
+            "version": "8.0.4"
+          },
+          "mongo_mode": "standalone"
+        }
+      ]
+    },
+    "desired": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "ready": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.154.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "2222222222222222222222222222222222222222222222222222222222222222",
+      "local_image": {
+        "engine_id": "test-engine",
+        "image_id": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "platform": "linux/amd64"
+      },
+      "workspace_image": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "431644bf9a993975612eebc4ba5ea9de4d0a9176fc325125cf42e01e4be9c4ed"
+    },
+    "status": "ready",
+    "failure": "Claude 2.1.316: Claude artifact behavior could not be verified: resume changed identity",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  "ready": {
+    "api_connection_ids": null,
+    "api_connections_revision": 0,
+    "admission": {
+      "state": "admitted",
+      "release_id": "b21d0fc32b2bc22c15e03b12e850ef8b910b4f33ed2401e216ddee6d783c7bf1",
+      "preparation_id": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "metadata_fresh": true
+    },
+    "preparation": {
+      "identity": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "profile_revision": 1,
+      "desired_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561",
+      "state": "ready",
+      "stage": "ready",
+      "artifact_generation": 0,
+      "progress_revision": 0,
+      "attempt": 0,
+      "max_attempts": 3,
+      "infrastructure_retries": 0,
+      "can_retry": false,
+      "observed_at": "2099-01-01T00:00:03Z",
+      "percentage": null
+    },
+    "id": "chat-wars",
+    "name": "Chat Wars",
+    "revision": 1,
+    "definition": {
+      "tools": [
+        {
+          "id": "codex",
+          "selector": {
+            "kind": "exact",
+            "version": "0.155.0"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "exact",
+            "version": "8.0.4"
+          },
+          "mongo_mode": "standalone"
+        }
+      ]
+    },
+    "desired": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "ready": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "local_image": {
+        "engine_id": "test-engine",
+        "image_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "platform": "linux/amd64"
+      },
+      "workspace_image": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "status": "ready",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  },
+  "services": {
+    "api_connection_ids": null,
+    "api_connections_revision": 0,
+    "admission": {
+      "state": "waiting",
+      "reason_code": "environment_preparing",
+      "preparation_id": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "metadata_fresh": false
+    },
+    "preparation": {
+      "identity": "15cf72d2f370d7c99a38e511d59944ba0d0436fed06e6c12efaf67d19e40f40f",
+      "profile_revision": 1,
+      "desired_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561",
+      "state": "running",
+      "stage": "service_images",
+      "stage_started_at": "2099-01-01T00:00:00Z",
+      "last_progress_at": "2099-01-01T00:00:00Z",
+      "artifact_generation": 0,
+      "progress_revision": 2,
+      "attempt": 1,
+      "max_attempts": 3,
+      "infrastructure_retries": 0,
+      "can_retry": false,
+      "observed_at": "2099-01-01T00:00:01Z",
+      "percentage": null
+    },
+    "id": "chat-wars",
+    "name": "Chat Wars",
+    "revision": 1,
+    "definition": {
+      "tools": [
+        {
+          "id": "codex",
+          "selector": {
+            "kind": "exact",
+            "version": "0.155.0"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "exact",
+            "version": "8.0.4"
+          },
+          "mongo_mode": "standalone"
+        }
+      ]
+    },
+    "desired": {
+      "resolved_at": "0001-01-01T00:00:00Z",
+      "valid_until": "0001-01-01T00:00:00Z",
+      "platform": "linux/amd64",
+      "base_image": "base",
+      "build_contract": "",
+      "installer_identity": "",
+      "tools": [
+        {
+          "id": "codex",
+          "version": "0.155.0",
+          "backend": "",
+          "source_identity": "",
+          "catalog_revision": 0
+        }
+      ],
+      "build_input_digest": "inputs",
+      "workspace_build_key": "1111111111111111111111111111111111111111111111111111111111111111",
+      "services": [
+        {
+          "id": "mongo",
+          "version": "8.0.4",
+          "image": "docker.io/library/mongo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "platform_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mongo_mode": "standalone"
+        }
+      ],
+      "environment_fingerprint": "dd093ce93328ff9eced9a7461ef68a70aa0272fd5ada12638ad37d70ad16c561"
+    },
+    "status": "preparing",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z"
+  }
+}

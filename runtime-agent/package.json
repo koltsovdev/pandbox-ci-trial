@@ -1,0 +1,19 @@
+{
+  "name": "pandbox-runtime-agent",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs && node --test --test-concurrency=1 --test-force-exit test/*.e2e.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-serialize": "0.14.0",
+    "@xterm/headless": "6.0.0",
+    "node-pty": "1.1.0",
+    "p-queue": "9.0.1",
+    "ws": "^8.18.3"
+  }
+}

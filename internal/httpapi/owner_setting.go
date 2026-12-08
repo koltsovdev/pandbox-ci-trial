@@ -1,0 +1,57 @@
+package httpapi
+
+import (
+	"context"
+	"net/http"
+	"strings"
+)
+
+type ownerSetting[T any] struct {
+	path            string
+	title           string
+	savedName       string
+	unavailableCode string
+	conflictMessage string
+	load            func(context.Context, string) (T, error)
+	describe        func(T) string
+}
+
+func (s ownerSetting[T]) register(mux *http.ServeMux, auth authAPI, update sessionHandler, respond func(http.ResponseWriter, *http.Request, T, error)) {
+	mux.HandleFunc("GET "+s.path, auth.authorizeOwnerBrowser(s.title, func(w http.ResponseWriter, r *http.Request, id string) {
+		value, err := s.load(r.Context(), id)
+		respond(w, r, value, err)
+	}))
+	mux.HandleFunc("PUT "+s.path, auth.mutation(auth.authorizeOwnerBrowser(s.title, update)))
+}
+
+func (a authAPI) authorizeOwnerBrowser(label string, next sessionHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			writeAPIError(w, http.StatusForbidden, "browser_owner_required", label+" require an owner browser session")
+			return
+		}
+		principal, err := a.service.AuthenticatePrincipal(r.Context(), r)
+		if err != nil {
+			writePrincipalError(w, err)
+			return
+		}
+		next(w, r, principal.Owner.ID)
+	}
+}
+
+func (s ownerSetting[T]) respond(w http.ResponseWriter, r *http.Request, value T, err error) {
+	if err != nil {
+		logRequestError(r, strings.ToLower(s.title), err)
+		writeAPIError(w, http.StatusServiceUnavailable, s.unavailableCode, s.title+" are unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+
+func (s ownerSetting[T]) conflict(w http.ResponseWriter, r *http.Request, owner string) {
+	message := s.conflictMessage
+	if saved, err := s.load(r.Context(), owner); err == nil {
+		message += " Saved " + s.savedName + ": " + s.describe(saved) + "."
+	}
+	writeAPIError(w, http.StatusConflict, "revision_conflict", message)
+}

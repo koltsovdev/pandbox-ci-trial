@@ -1,0 +1,4 @@
+.account-avatar { position: relative; flex: none; }
+.account-avatar img { object-fit: cover; }
+.account-avatar .ui-editable-icon-pencil { width: 1.4rem; height: 1.4rem; }
+.account-avatar .ui-editable-icon-pencil svg { width: .875rem; height: .875rem; }
