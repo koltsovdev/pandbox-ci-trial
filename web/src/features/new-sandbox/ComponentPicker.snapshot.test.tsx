@@ -1,0 +1,78 @@
+// @vitest-environment jsdom
+import {createElement} from 'react';
+import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
+import {afterEach, expect, it, vi} from 'vitest';
+import {api} from "../../api";
+import {ComponentPicker} from "./ComponentPicker";
+
+afterEach(()=>{cleanup();vi.restoreAllMocks();vi.useRealTimers()});
+
+it('disables browser correction for component and version queries', () => {
+ const props = {
+  definition: {tools: [], services: []},
+  onClose: () => {},
+  onComponent: () => {},
+  onVersion: () => {},
+  onLatest: () => {},
+ };
+ const expectCorrectionDisabled = (name: string) => {
+  const input = screen.getByRole('combobox', {name});
+  expect(input.getAttribute('spellcheck')).toBe('false');
+  expect(input.getAttribute('autocorrect')).toBe('off');
+  expect(input.getAttribute('autocapitalize')).toBe('none');
+ };
+ const {rerender} = render(createElement(ComponentPicker, {...props, picker: {type: 'components'}}));
+ expectCorrectionDisabled('Search components');
+ rerender(createElement(ComponentPicker, {
+  ...props,
+  picker: {type: 'versions', kind: 'services', name: 'MongoDB', choice: {id: 'mongo', selector: {kind: 'latest'}}},
+ }));
+ expectCorrectionDisabled('Search versions for MongoDB');
+});
+
+it('does not append a late history page from an earlier catalog revision',async()=>{
+ vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','performance']});
+ let firstPages=0;
+ let releasePage:(v:any)=>void=()=>{throw new Error('missing page request')};
+ const snapshot=(revision:number,phase:string,versions:string[],next:number|null)=>({
+  catalog_revision:revision,saved_release_count:versions.length,versions:versions.map(version=>({version})),next_page:next,
+  latest_version:revision===2?'9.0.40':null,latest:null,fresh:revision===2,complete:revision===2,
+  server_time:new Date().toISOString(),published_at:new Date().toISOString(),retry_after_ms:2000,
+  refresh:{phase,generation:1,attempts:1},history_progress:{pages:revision,scanned:revision===2},
+ });
+ const old=snapshot(1,'running',Array.from({length:20},(_,i)=>`8.0.${40-i}`),2);
+ const newer=snapshot(2,'idle',Array.from({length:20},(_,i)=>`9.0.${40-i}`),2);
+ vi.spyOn(api,'componentVersions').mockImplementation(async(_kind,_id,_q,page)=>{
+  if(page===2)return await new Promise(resolve=>{releasePage=resolve}) as any;
+  return (firstPages++===0?old:newer) as any;
+ });
+ const choice={id:'mongo',key:'services:mongo',kind:'services',selector:{kind:'exact',version:'8.0.40'}};
+ render(createElement(ComponentPicker,{picker:{type:'versions',kind:'services',choice} as any,
+  definition:{tools:[],services:[]},onClose:()=>{},onComponent:()=>{},onVersion:()=>{},onLatest:()=>{}}));
+ await act(async()=>{await vi.advanceTimersByTimeAsync(150)});
+ expect(screen.getByRole('option',{name:'8.0.40'})).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Show more'}));
+ await act(async()=>{await vi.advanceTimersByTimeAsync(2000)});
+ expect(screen.getByRole('option',{name:'9.0.40'})).toBeTruthy();
+ await act(async()=>{releasePage(snapshot(1,'running',['8.0.20'],99));await Promise.resolve()});
+ expect(screen.queryByRole('option',{name:'8.0.20'})).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Show more'}));
+ expect(vi.mocked(api.componentVersions).mock.calls.at(-1)?.[3]).toBe(2);
+ expect(vi.mocked(api.componentVersions).mock.calls.at(-1)?.[5]).toBe(2);
+});
+
+it('removes expired Latest when polling keeps the same release revision', async () => {
+ vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','performance']});
+ const snapshot=(fresh:boolean)=>({catalog_revision:1,saved_release_count:1,versions:[{version:'8.0.4'}],next_page:null,
+  latest_version:'8.0.4',latest:null,fresh,complete:false,server_time:new Date().toISOString(),
+  published_at:new Date().toISOString(),retry_after_ms:500,refresh:{phase:'running',generation:1,attempts:1}});
+ vi.spyOn(api,'componentVersions').mockResolvedValueOnce(snapshot(true) as any).mockResolvedValue(snapshot(false) as any);
+ const choice={id:'mongo',key:'services:mongo',kind:'services',selector:{kind:'exact',version:'8.0.4'}};
+ render(createElement(ComponentPicker,{picker:{type:'versions',kind:'services',choice} as any,
+   definition:{tools:[],services:[]},onClose:()=>{},onComponent:()=>{},onVersion:()=>{},onLatest:()=>{}}));
+ await act(async()=>{await vi.advanceTimersByTimeAsync(150)});
+ expect(screen.getByRole('option',{name:/Latest/})).toBeTruthy();
+ await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
+ expect(screen.queryByRole('option',{name:/Latest/})).toBeNull();
+ expect(screen.getByRole('option',{name:'8.0.4'})).toBeTruthy();
+});

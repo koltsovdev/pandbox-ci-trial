@@ -1,0 +1,26 @@
+.ui-copyable-code {
+  display: grid;
+  gap: .55rem;
+  min-width: 0;
+  padding: 0 1rem 1rem;
+}
+
+.ui-copyable-code > code {
+  padding: .65rem .75rem;
+  border: 1px solid var(--color-divider);
+  border-radius: .45rem;
+  background: var(--color-input);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+  font-size: .82rem;
+  line-height: 1.45;
+}
+
+.ui-copyable-code-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .7rem;
+  color: var(--color-secondary);
+  font-size: .8rem;
+}

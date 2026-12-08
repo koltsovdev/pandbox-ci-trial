@@ -1,0 +1,11 @@
+.ui-jump-to-latest.ui-button {
+  position: absolute;
+  z-index: 2;
+  inset-block-end: .75rem;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  width: max-content;
+  max-width: calc(100% - 1rem);
+  background: var(--color-raised);
+  box-shadow: 0 .45rem 1.2rem var(--color-shadow);
+}

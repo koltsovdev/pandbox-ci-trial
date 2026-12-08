@@ -1,0 +1,19 @@
+{
+  "events": [
+    {"seq": 1, "type": "agent.reasoning", "role": "primary", "generation": 1, "execution_id": "primary-1", "turn_id": "primary-turn-1", "data": {"text": "Primary before the gap."}},
+    {"seq": 2, "type": "agent.output_gap", "role": "primary", "generation": 1, "execution_id": "primary-1", "turn_id": "primary-turn-1", "data": {"from_cursor": 1, "through_cursor": 2}},
+    {"seq": 3, "type": "agent.tool", "role": "primary", "generation": 1, "execution_id": "primary-1", "turn_id": "primary-turn-1", "data": {"phase": "started", "tool_id": "gap", "name": "gap-check"}},
+    {"seq": 4, "type": "agent.tool", "role": "primary", "generation": 1, "execution_id": "primary-1", "turn_id": "primary-turn-1", "data": {"phase": "completed", "tool_id": "gap", "duration_ms": 100}},
+    {"seq": 5, "type": "agent.reasoning", "role": "peer", "generation": 1, "execution_id": "peer-1", "turn_id": "peer-turn-1", "data": {"text": "Peer stays on this anchor."}},
+    {"seq": 6, "type": "agent.process", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"reason": "restart"}},
+    {"seq": 7, "type": "agent.tool", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"phase": "started", "tool_id": "new", "name": "new-process"}},
+    {"seq": 8, "type": "agent.process", "role": "primary", "generation": 1, "execution_id": "primary-1", "turn_id": "primary-turn-1", "data": {"reason": "old"}},
+    {"seq": 9, "type": "agent.tool", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"phase": "started", "tool_id": "old", "name": "after-old"}},
+    {"seq": 10, "type": "agent.process", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"reason": "repeat"}},
+    {"seq": 11, "type": "agent.tool", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"phase": "started", "tool_id": "repeat", "name": "after-repeat"}},
+    {"seq": 12, "type": "agent.stream", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"state": "attached"}},
+    {"seq": 13, "type": "agent.tool", "role": "primary", "generation": 2, "execution_id": "primary-2", "turn_id": "primary-turn-2", "data": {"phase": "started", "tool_id": "attach", "name": "after-attach"}},
+    {"seq": 14, "type": "agent.tool", "role": "peer", "generation": 1, "execution_id": "peer-1", "turn_id": "peer-turn-1", "data": {"phase": "started", "tool_id": "peer", "name": "peer-check"}}
+  ],
+  "tool_anchors": [{"seq": 3, "anchor_seq": 1}, {"seq": 7, "anchor_seq": 7}, {"seq": 9, "anchor_seq": 7}, {"seq": 11, "anchor_seq": 7}, {"seq": 13, "anchor_seq": 7}, {"seq": 14, "anchor_seq": 5}]
+}

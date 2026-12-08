@@ -1,0 +1,76 @@
+: conversation events
+
+id: 1
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":1,"type":"conversation.status","at":"2026-11-06T10:00:00Z","data":{"reason":"sandbox_ready","status":"active"}}
+
+id: 2
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":2,"type":"agent.status","role":"primary","agent":"codex","at":"2026-11-06T10:00:00Z","data":{"generation":0,"reason":"not_started","state":"idle"}}
+
+id: 3
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":3,"type":"user.input","role":"primary","agent":"codex","at":"2026-11-06T10:00:01.5Z","data":{"delivery":"steer","message_id":"00000002-0000-4000-8000-000000000002","text":"Run the tests and fix what fails.","to":"primary"}}
+
+id: 4
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":4,"type":"agent.status","role":"primary","agent":"codex","generation":1,"at":"2026-11-06T10:00:01.5Z","data":{"generation":1,"reason":"started_for_input","state":"starting"}}
+
+id: 5
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":5,"type":"agent.process","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","at":"2026-11-06T10:00:01.5Z","data":{"reason":"started_for_input"}}
+
+id: 6
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":6,"type":"agent.status","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","at":"2026-11-06T10:00:01.5Z","data":{"generation":1,"reason":"started_for_input","state":"ready"}}
+
+id: 7
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":7,"type":"message.sending","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","at":"2026-11-06T10:00:01.5Z","data":{"generation":1,"message_id":"00000002-0000-4000-8000-000000000002","to":"primary"}}
+
+id: 8
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":8,"type":"message.delivered","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"message_id":"00000002-0000-4000-8000-000000000002","to":"primary","turn_id":"turn-1"}}
+
+id: 9
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":9,"type":"agent.turn","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"kind":"user","phase":"started"}}
+
+id: 10
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":10,"type":"agent.context","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"limit":258400,"model":"gpt-6.1-sol","percentage":0,"percentage_base":"window","threshold":null,"used":47,"window":258400}}
+
+id: 11
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":11,"type":"agent.tool","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"author_selection":{"effort":"high","model":"gpt-6.1-sol"},"input":"git diff","is_error":false,"name":"shell","phase":"started","tool_id":"c1"}}
+
+id: 12
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":12,"type":"agent.tool","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"author_selection":{"effort":"high","model":"gpt-6.1-sol"},"exit_code":0,"input":"git diff","is_error":false,"name":"shell","output":"diff","phase":"completed","tool_id":"c1"}}
+
+id: 13
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":13,"type":"agent.text","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"author_selection":{"effort":"high","model":"gpt-6.1-sol"},"text":"codex answer"}}
+
+id: 14
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":14,"type":"agent.turn","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","turn_id":"turn-1","at":"2026-11-06T10:00:01.5Z","data":{"author_selection":{"effort":"high","model":"gpt-6.1-sol"},"effort":"high","kind":"user","model":"gpt-6.1-sol","phase":"completed","service_tier":"fast","status":"completed","usage":{"cached_input_tokens":8,"input_tokens":40,"output_tokens":7,"reasoning_output_tokens":2}}}
+
+id: 15
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":15,"type":"agent.stream","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","at":"2026-11-06T10:00:01.5Z","data":{"runtime_incarnation":"runtime-1","state":"attached"}}
+
+id: 16
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":16,"type":"agent.status","role":"primary","agent":"codex","generation":1,"execution_id":"exec-1","at":"2026-11-06T10:00:03.5Z","data":{"generation":1,"reason":"user_stopped","state":"stopped"}}
+
+id: 17
+event: conversation
+data: {"conversation_id":"000000000000000000000000c0de0001","seq":17,"type":"conversation.status","at":"2026-11-06T10:00:03.5Z","data":{"reason":"user_stopped","status":"stopped"}}
+
+event: caught_up
+data: {"seq":17,"state_seq":17,"participants":[{"role":"primary","generation":1,"execution_id":"exec-1"}]}
+
+event: end
+data: {"conversation":{"id":"000000000000000000000000c0de0001","session_id":"sandbox-1","status":"stopped","status_reason":"user_stopped","state_seq":17,"event_seq":17,"created_at":"2026-11-06T10:00:00Z","updated_at":"2026-11-06T10:00:03.5Z","stopped_at":"2026-11-06T10:00:03.5Z","participants":[{"role":"primary","agent":{"kind":"codex","model":"gpt-6.1-sol","effort":"high","service_tier":"fast"},"native_conversation_id":"thread-1","state":"stopped","state_reason":"user_stopped","generation":1,"execution_id":"exec-1","active_tools":[],"background_tasks":[],"busy":[],"inbox":[],"operations":[],"context":{"model":"gpt-6.1-sol","used":47,"window":258400,"threshold":null,"percentage_base":"window","limit":258400,"percentage":0},"last_turn":{"turn_id":"turn-1","generation":1,"kind":"user","status":"completed","selection":{"model":"gpt-6.1-sol","effort":"high","service_tier":"fast"},"usage":{"input_tokens":40,"cached_input_tokens":8,"output_tokens":7,"reasoning_output_tokens":2}},"usage_totals":{"usage":{"input_tokens":40,"cached_input_tokens":8,"output_tokens":7,"reasoning_output_tokens":2},"incomplete":[]}}]}}
+
