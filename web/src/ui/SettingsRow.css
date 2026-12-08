@@ -1,0 +1,15 @@
+.account-row {
+  display: flex;
+  min-height: 4.3rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: .85rem 1rem;
+}
+.account-row-copy { display: grid; min-width: 0; gap: .16rem; }
+.account-row-copy > strong { font-size: .92rem; font-weight: 600; }
+.account-row-copy > span { color: var(--color-secondary); font-size: .8rem; line-height: 1.42; }
+
+@media (max-width: 520px) {
+  .account-row { gap: .6rem; padding-inline: .8rem; }
+}

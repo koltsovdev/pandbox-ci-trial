@@ -1,0 +1,17 @@
+.git
+web/node_modules
+web/dist
+runtime-agent/node_modules
+
+# Local state and review artifacts are never build inputs.
+docs/
+web/test-results/
+web/playwright-report/
+web/.vite/
+**/*.log
+**/*.tsbuildinfo
+**/.DS_Store
+
+# Production dist does not compile test sources. Tests use the current checkout.
+web/src/**/*.test.*
+web/src/test/

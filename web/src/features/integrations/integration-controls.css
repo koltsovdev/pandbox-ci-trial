@@ -1,0 +1,51 @@
+.integration-dialog {
+  border: 1px solid var(--color-overlay-boundary);
+  border-radius: .85rem;
+  background: var(--color-raised);
+  color: var(--color-text);
+  box-shadow: 0 20px 60px var(--color-shadow);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+  overscroll-behavior: contain;
+}
+.integration-dialog[data-pending]:focus { outline: 1px auto var(--color-accent); }
+.integration-dialog .mantine-Modal-header { min-height: 0; padding: 1.2rem 1.35rem 0; background: var(--color-raised); }
+.integration-dialog .mantine-Modal-title { margin: 0; font-size: 1.2rem; line-height: 1.55; font-weight: 650; }
+.integration-dialog .mantine-Modal-body { padding: 0 1.35rem 1.2rem; }
+.integration-dialog button.ui-button {
+  padding: .7rem 1rem;
+  font-weight: 720;
+}
+
+.integration-dialog .ui-button[data-variant="secondary"] { color: var(--color-secondary); background: var(--color-subtle); }
+.integration-dialog .ui-button[data-variant="danger"] { color: var(--color-on-accent); }
+:is(.services-design, .api-connections-design, .pandbox-api-design, .integration-dialog) button.ui-button:focus-visible {
+  outline-color: var(--color-accent);
+}
+.integration-dialog button.design-link, .api-connections-design button.design-link, .pandbox-api-design button.design-danger {
+  padding: 0;
+  min-height: 30px;
+  background: transparent;
+  color: var(--color-accent);
+}
+.integration-dialog button.design-link:hover:not(:disabled), .api-connections-design button.design-link:hover:not(:disabled) {
+  color: var(--color-accent-hover);
+}
+.pandbox-api-design button.design-danger { color: var(--color-danger); }
+.api-connection-summary::after, .token-summary::after {
+  display: inline-block;
+  width: .32rem;
+  height: .32rem;
+  margin: 0 .04rem .13rem .35rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  content: "";
+}
+.api-connection-summary[aria-expanded="true"]::after, details[open] > .token-summary::after {
+  margin-bottom: -.05rem;
+  transform: rotate(225deg);
+}
+
+@media (max-width: 400px) {
+  .integration-dialog .mantine-Modal-header, .integration-dialog .mantine-Modal-body { padding-inline: 1rem; }
+}

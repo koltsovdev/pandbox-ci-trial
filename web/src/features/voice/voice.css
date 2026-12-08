@@ -1,0 +1,12 @@
+.voice-control { position: relative; display: flex; align-items: center; }
+.voice-control .voice-recording { color: var(--color-danger) !important; }
+.voice-notice { position: absolute; z-index: 15; top: calc(100% + .35rem); right: 0; margin: 0; padding: .35rem .55rem; border: 1px solid var(--color-control); border-radius: .45rem; color: var(--color-text); background: var(--color-panel); font-size: .72rem; white-space: nowrap; }
+.voice-popover { width: min(28rem, calc(100vw - 2rem)); }
+.voice-status { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; color: var(--color-text); font-size: .8rem; }
+.voice-status span { flex: 1 1 12rem; }
+.voice-result { display: grid; gap: .4rem; padding: .55rem; border: 1px solid var(--color-control); border-radius: .6rem; background: var(--color-input); }
+.voice-result textarea { width: 100%; min-height: 3.5rem; max-height: 10rem; resize: vertical; color: var(--color-text); background: var(--color-input); font: inherit; font-size: .8rem; }
+.voice-result small { color: var(--color-muted); text-transform: none; }
+.voice-result-actions { display: flex; align-items: center; justify-content: flex-end; gap: .4rem; }
+/* Above every dialog layer: the sandbox dialog (200) and its confirmations (220). */
+.attachment-popover.voice-dock { position: fixed; z-index: 300; top: auto; right: 1rem; bottom: 1rem; }

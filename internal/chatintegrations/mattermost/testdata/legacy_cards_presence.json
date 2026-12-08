@@ -1,0 +1,367 @@
+{
+  "cards": [
+    {
+      "Name": "running tool",
+      "Kind": "agent.tool",
+      "Agent": "claude",
+      "Role": "primary",
+      "Data": {
+        "input": "git status --short",
+        "name": "Bash",
+        "phase": "started",
+        "started_at": "2026-11-24T10:30:00Z"
+      },
+      "At": "2026-11-24T10:30:00Z",
+      "Clock": "2026-11-24T10:30:07Z",
+      "Card": {
+        "fallback": "🔧 Bash",
+        "color": "#3c6fd8",
+        "title": "🔧 Bash",
+        "text": "```\ngit status --short\n```",
+        "footer": "in progress · 0:07"
+      }
+    },
+    {
+      "Name": "completed tool",
+      "Kind": "agent.tool",
+      "Agent": "codex",
+      "Role": "peer",
+      "Data": {
+        "duration_ms": 1234,
+        "input": "git diff",
+        "name": "shell",
+        "output": "Résumé 🧪",
+        "phase": "completed"
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "fallback": "🔧 shell",
+        "color": "#2e7d32",
+        "title": "🔧 shell",
+        "text": "```\ngit diff\n```\n```\nRésumé 🧪\n```",
+        "footer": "1.2s"
+      }
+    },
+    {
+      "Name": "failed tool without input",
+      "Kind": "agent.tool",
+      "Agent": "claude",
+      "Role": "primary",
+      "Data": {
+        "is_error": true,
+        "output": "permission denied",
+        "phase": "completed"
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "fallback": "🔧 tool",
+        "color": "#c62828",
+        "title": "🔧 tool",
+        "text": "\n```\npermission denied\n```",
+        "footer": "duration unknown"
+      }
+    },
+    {
+      "Name": "done with usage",
+      "Kind": "agent.turn",
+      "Agent": "codex",
+      "Role": "peer",
+      "Data": {
+        "duration_ms": 130123,
+        "effort": "low",
+        "kind": "background",
+        "model": "gpt-6.2-sol",
+        "phase": "completed",
+        "service_tier": "fast",
+        "status": "completed",
+        "usage": {
+          "cached_input_tokens": 0,
+          "input_tokens": 1025000,
+          "output_tokens": 2300
+        },
+        "usage_incomplete": [
+          "output_tokens"
+        ]
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "color": "#57F287",
+        "title": "Done · background turn",
+        "fields": [
+          {
+            "title": "Model",
+            "value": "GPT-6.2 Sol",
+            "short": true
+          },
+          {
+            "title": "Effort",
+            "value": "Low",
+            "short": true
+          },
+          {
+            "title": "Service Tier",
+            "value": "Fast",
+            "short": true
+          },
+          {
+            "title": "Input Total",
+            "value": "1.0M",
+            "short": true
+          },
+          {
+            "title": "Output Total",
+            "value": "≈2.3k (incomplete)",
+            "short": true
+          },
+          {
+            "title": "Cached Total",
+            "value": "0",
+            "short": true
+          },
+          {
+            "title": "Execution time",
+            "value": "2m10.1s",
+            "short": true
+          }
+        ]
+      }
+    },
+    {
+      "Name": "done with unknowns",
+      "Kind": "agent.turn",
+      "Agent": "claude",
+      "Role": "primary",
+      "Data": {
+        "phase": "completed",
+        "status": "completed",
+        "usage": {
+          "input_tokens": 0
+        }
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "color": "#57F287",
+        "title": "Done",
+        "fields": [
+          {
+            "title": "Model",
+            "value": "unknown",
+            "short": true
+          },
+          {
+            "title": "Effort",
+            "value": "unknown",
+            "short": true
+          },
+          {
+            "title": "Input Total",
+            "value": "0",
+            "short": true
+          },
+          {
+            "title": "Output Total",
+            "value": "unknown",
+            "short": true
+          },
+          {
+            "title": "Execution time",
+            "value": "unknown",
+            "short": true
+          }
+        ]
+      }
+    },
+    {
+      "Name": "done with no usage",
+      "Kind": "agent.turn",
+      "Agent": "codex",
+      "Role": "peer",
+      "Data": {
+        "phase": "completed",
+        "status": "completed"
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "color": "#57F287",
+        "title": "Done",
+        "fields": [
+          {
+            "title": "Model",
+            "value": "unknown",
+            "short": true
+          },
+          {
+            "title": "Effort",
+            "value": "unknown",
+            "short": true
+          },
+          {
+            "title": "Service Tier",
+            "value": "Unknown",
+            "short": true
+          },
+          {
+            "title": "Execution time",
+            "value": "unknown",
+            "short": true
+          }
+        ]
+      }
+    },
+    {
+      "Name": "automatic compaction",
+      "Kind": "agent.compact",
+      "Agent": "codex",
+      "Role": "peer",
+      "Data": {
+        "after_tokens": 20500,
+        "author_selection": {
+          "model": "gpt-6.2-sol"
+        },
+        "before_tokens": 158000,
+        "occurrence_id": "compact-1",
+        "threshold": 160000,
+        "trigger": "auto"
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "fallback": "Context compacted",
+        "color": "#E67E22",
+        "title": "Context compacted",
+        "text": "Codex compacted its conversation's context (auto — threshold 160k). Before: 158k. After: 20.5k.",
+        "fields": [
+          {
+            "title": "Trigger",
+            "value": "auto",
+            "short": true
+          },
+          {
+            "title": "Model",
+            "value": "gpt-6.2-sol",
+            "short": true
+          }
+        ]
+      }
+    },
+    {
+      "Name": "manual compaction with unknown usage",
+      "Kind": "agent.compact",
+      "Agent": "claude",
+      "Role": "primary",
+      "Data": {
+        "occurrence_id": "compact-1",
+        "trigger": "manual"
+      },
+      "At": "0001-01-01T00:00:00Z",
+      "Clock": "0001-01-01T00:00:00Z",
+      "Card": {
+        "fallback": "Context compacted",
+        "color": "#E67E22",
+        "title": "Context compacted",
+        "text": "Claude compacted its conversation's context (manual).",
+        "fields": [
+          {
+            "title": "Trigger",
+            "value": "manual",
+            "short": true
+          },
+          {
+            "title": "Model",
+            "value": "claude-opus-5-5",
+            "short": true
+          }
+        ]
+      }
+    }
+  ],
+  "presence": [
+    {
+      "Name": "idle",
+      "Primary": "ready",
+      "Peer": "ready",
+      "PrimaryTasks": null,
+      "PeerTasks": null,
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000
+      }
+    },
+    {
+      "Name": "primary turn",
+      "Primary": "working",
+      "Peer": "ready",
+      "PrimaryTasks": null,
+      "PeerTasks": null,
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000,
+        "working": true
+      }
+    },
+    {
+      "Name": "peer turn",
+      "Primary": "ready",
+      "Peer": "working",
+      "PrimaryTasks": null,
+      "PeerTasks": null,
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000,
+        "working": true
+      }
+    },
+    {
+      "Name": "primary background",
+      "Primary": "ready",
+      "Peer": "ready",
+      "PrimaryTasks": [
+        "bg-primary"
+      ],
+      "PeerTasks": null,
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000,
+        "working": true
+      }
+    },
+    {
+      "Name": "peer background",
+      "Primary": "ready",
+      "Peer": "ready",
+      "PrimaryTasks": null,
+      "PeerTasks": [
+        "bg-peer"
+      ],
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000,
+        "working": true
+      }
+    },
+    {
+      "Name": "stopped peer task ignored",
+      "Primary": "ready",
+      "Peer": "stopped",
+      "PrimaryTasks": null,
+      "PeerTasks": [
+        "bg-peer"
+      ],
+      "Indicator": {
+        "active": true,
+        "bot": "codex-v2",
+        "since": 1795516200000
+      }
+    }
+  ]
+}

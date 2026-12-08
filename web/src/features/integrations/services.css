@@ -1,0 +1,266 @@
+/* Services shares Settings alignment and the prototype's field styles. */
+.services-design, .integration-dialog.service-dialog {
+  --service-panel: var(--color-surface);
+  --service-divider: var(--color-divider);
+  --service-muted: var(--color-secondary);
+}
+.services-heading { margin-bottom: .9rem; }
+.settings-integration-section .services-design .services-heading > h2 { margin: 0; font-size: 1.25rem; }
+
+.services-list {
+  max-width: 54rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--service-divider);
+  border-radius: .8rem;
+  background: var(--service-panel);
+}
+
+.service-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr) minmax(8.75rem, auto) 8.45rem;
+  gap: .75rem;
+  align-items: center;
+  min-height: 4.2rem;
+  padding: .68rem .85rem;
+}
+.service-row + .service-row { border-top: 1px solid var(--service-divider); }
+.service-icon {
+  width: 2rem;
+  height: 2rem;
+  padding: .27rem;
+  border-radius: .5rem;
+  background: var(--color-subtle);
+  object-fit: contain;
+}
+.service-identity { min-width: 0; }
+.service-identity h3, .service-identity p { margin: 0; line-height: 1.35; overflow-wrap: anywhere; }
+.service-identity h3 { font-size: .9rem; font-weight: 650; }
+.service-identity p { margin-top: .2rem; color: var(--service-muted); font-size: .78rem; }
+.service-status {
+  max-width: 13rem;
+  color: var(--service-muted);
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+.services-design [data-tone="connected"] { color: var(--color-success); }
+.services-design [data-tone="pending"] { color: var(--color-accent); }
+.services-design [data-tone="alert"] { color: var(--color-danger); }
+.services-design .service-action-button {
+  min-width: 5.3rem;
+  min-height: 2rem;
+  padding: .35rem .65rem;
+  border: 1px solid var(--color-control);
+  border-radius: .45rem;
+  background: var(--color-subtle);
+  color: var(--color-text);
+  font: inherit;
+  font-size: .8rem;
+  line-height: 1.2;
+}
+.services-design .service-action-button:hover { background: var(--color-hover); }
+.services-design .service-action-button[data-primary="true"] {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-tint);
+  color: var(--color-accent);
+}
+.services-design .service-action-button[data-primary="true"]:hover { background: var(--color-accent-hover); }
+
+.service-dialog .connection { justify-self: start; background: var(--color-subtle); }
+.service-dialog p, .service-dialog small { margin: 0; color: var(--service-muted); overflow-wrap: anywhere; }
+.service-dialog p { font-size: .875rem; }
+.service-dialog small { font-size: .78rem; }
+.service-dialog [role="alert"] { color: var(--color-danger); }
+.service-dialog .service-content form { gap: .85rem; }
+.service-dialog form h3 { margin: 0; font-size: .96rem; }
+.service-dialog form:has(h3) { padding-top: .85rem; border-top: 1px solid var(--service-divider); }
+.service-dialog .form-field { display: grid; }
+.service-dialog .form-field-control { font-weight: 600; }
+.service-dialog .ui-select { --ui-select-trigger-weight: 600; }
+.service-dialog label.form-checkbox.service-checkbox {
+  gap: .5rem;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  color: var(--color-secondary);
+  font-size: .88rem;
+  background: transparent;
+}
+.service-dialog .service-checkbox input[type="checkbox"] {
+  appearance: auto;
+  display: inline-block;
+  flex: none;
+  width: auto;
+  height: auto;
+  margin: 0;
+  accent-color: var(--color-accent);
+}
+.service-dialog .service-checkbox input::before { display: none; }
+.service-context-mode {
+  --design-border: var(--color-control);
+  --design-surface: var(--color-input);
+  --design-accent: var(--color-accent);
+  padding: 0;
+}
+.service-context-mode legend { margin-bottom: .45rem; padding: 0; color: var(--color-text); font-size: .875rem; }
+.service-context-mode .design-permission-option { align-items: center; padding: .68rem .75rem; }
+.service-context-mode .design-permission-check { margin-top: 0; }
+.service-context-mode:disabled .design-permission-option { opacity: .55; cursor: default; }
+.service-content button { justify-self: start; }
+.service-dialog .service-credentials-note {
+  padding-top: .65rem;
+  border-top: 1px solid var(--service-divider);
+}
+
+.service-action {
+  display: grid;
+  justify-self: end;
+  min-width: 0;
+  gap: .3rem;
+}
+.service-action .service-action-button { width: 100%; }
+
+@media (max-width: 850px) {
+  .service-row { grid-template-columns: 2rem minmax(0, 1fr) minmax(6.2rem, 7.35rem); column-gap: .6rem; row-gap: .25rem; }
+  .service-row > .service-icon { grid-row: span 2; }
+  .service-status { grid-column: 2; grid-row: 2; }
+  .service-action { grid-column: 3; grid-row: 1 / 3; }
+}
+@media (max-width: 365px) {
+  .service-row { grid-template-columns: 2rem minmax(0, 1fr) 6.1rem; padding-inline: .6rem; }
+}
+
+.service-dialog .mantine-Modal-header { padding: 1.25rem 1.25rem .9rem; }
+.service-dialog .mantine-Modal-title { display: flex; align-items: center; gap: .75rem; font-size: 1.14rem; }
+.service-dialog .mantine-Modal-close { color: var(--color-secondary); }
+.service-dialog .mantine-Modal-close:hover { background: var(--color-divider); }
+.service-dialog .mantine-Modal-body { padding: 0 1.25rem 1.25rem; }
+.service-dialog .service-content { gap: .8rem; padding: 0; border: 0; background: transparent; }
+.service-dialog .connection[data-tone="connected"] { color: var(--color-success); }
+.service-dialog .connection[data-tone="alert"] { color: var(--color-danger); }
+.service-dialog .connection[data-tone="pending"] { color: var(--color-warning); }
+.service-dialog fieldset { border: 0; margin: 0; }
+.service-dialog .design-permission-options label { min-width: 0; }
+.service-dialog .design-permission-options strong { overflow-wrap: anywhere; }
+.service-dialog input[type="password"] { min-width: 0; }
+
+.service-confirmation-dialog { --confirmation-padding-inline: 1.35rem; }
+.integration-dialog.service-confirmation-dialog .mantine-Modal-header { padding: 1.2rem var(--confirmation-padding-inline) 0; }
+.integration-dialog.service-confirmation-dialog .mantine-Modal-title { font-size: 1.2rem; }
+.integration-dialog.service-confirmation-dialog .mantine-Modal-body { padding: 1.1rem var(--confirmation-padding-inline) 1.2rem; }
+.integration-disconnect-confirmation { display: grid; gap: .85rem; }
+.integration-disconnect-confirmation .auth-dialog-actions { gap: .7rem; margin-top: 0; }
+
+@media (max-width: 400px) {
+  .service-confirmation-dialog { --confirmation-padding-inline: 1rem; }
+}
+
+.integration-owner-binding {
+  display: grid;
+  gap: .5rem;
+  padding-top: .85rem;
+  border-top: 1px solid var(--service-divider);
+}
+.integration-owner-binding h3 { margin: 0; font-size: .96rem; }
+.integration-owner-binding code { overflow-wrap: anywhere; }
+.integration-binding-code {
+  display: grid;
+  min-width: 0;
+  gap: .45rem;
+  padding: .65rem .75rem;
+  border: 1px solid var(--service-divider);
+  border-radius: .55rem;
+  background: var(--color-subtle);
+}
+.integration-binding-code-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .45rem .75rem;
+}
+.integration-binding-code-actions {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) auto;
+  justify-content: start;
+  gap: .5rem;
+}
+.integration-binding-code-actions .ui-button {
+  min-height: 2.125rem;
+  padding: .45rem .6rem;
+  font-size: .8rem;
+  line-height: 1.25;
+}
+.integration-binding-code-actions a { overflow-wrap: anywhere; text-align: center; }
+.integration-binding-code-actions button { white-space: nowrap; }
+.integration-binding-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.integration-binding-code-value code {
+  color: var(--color-text);
+  font-size: 1.24rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .1em;
+  user-select: all;
+}
+.integration-binding-code-value button { min-height: 2rem; padding-block: .25rem; }
+
+@media (max-width: 365px) {
+  .service-dialog .mantine-Modal-header { padding: 1rem 1rem .9rem; }
+  .service-dialog .mantine-Modal-body { padding: 0 1rem 1rem; }
+}
+
+.service-dialog [data-integration="telegram"] {
+  gap: 1rem;
+}
+.telegram-connect,
+.telegram-section,
+.integration-agent-output {
+  display: grid;
+  min-width: 0;
+  gap: .65rem;
+}
+.service-dialog .telegram-connect .auth-dialog-actions { margin-top: .15rem; }
+[data-integration="telegram"] .saved-credential a,
+[data-integration="telegram"] .integration-owner-binding a:not(.ui-button) {
+  color: var(--color-accent);
+  overflow-wrap: anywhere;
+}
+.telegram-section,
+.integration-agent-output {
+  border-top: 1px solid var(--service-divider);
+  padding-top: .85rem;
+}
+.integration-agent-output h3 { margin: 0; }
+.telegram-section .form-field { margin: 0; }
+.telegram-section > [role="combobox"] { width: 100%; }
+.service-dialog .telegram-group-note { color: var(--service-muted); font-size: .875rem; }
+
+.mattermost-server {
+  display: grid;
+  gap: .3rem;
+  margin: 0;
+}
+.mattermost-server dd {
+  margin: 0;
+  color: var(--color-secondary);
+  overflow-wrap: anywhere;
+}
+.telegram-poll-recovery {
+  display: grid;
+  gap: .65rem;
+}
+
+.integration-message-sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 8px;
+}

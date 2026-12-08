@@ -1,0 +1,19 @@
+.icon-upload-controls {
+  display: grid;
+  gap: .8rem;
+}
+
+.icon-upload-controls img {
+  object-fit: contain;
+  border-radius: .55rem;
+  background: var(--color-subtle);
+}
+
+.icon-upload-controls p {
+  margin: 0;
+  color: var(--color-secondary);
+  font-size: .875rem;
+}
+
+.icon-upload-controls [role="alert"] { color: var(--color-danger); }
+.icon-upload-controls [aria-disabled="true"] { opacity: .55; cursor: default; }

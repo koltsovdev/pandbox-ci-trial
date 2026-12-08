@@ -1,0 +1,9 @@
+.session-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1rem;
+  padding-block-start: .65rem;
+}
+
+.session-summary-row .session-recap { margin: 0; }

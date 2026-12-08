@@ -1,0 +1,204 @@
+diff --git a/addons/addon-serialize/src/SerializeAddon.ts b/addons/addon-serialize/src/SerializeAddon.ts
+index 36a5986..6c99106 100644
+--- a/addons/addon-serialize/src/SerializeAddon.ts
++++ b/addons/addon-serialize/src/SerializeAddon.ts
+@@ -9,6 +9,7 @@
+ import type { IHTMLSerializeOptions, SerializeAddon as ISerializeApi, ISerializeOptions, ISerializeRange } from '@xterm/addon-serialize';
+ import { IAttributeData, IColor } from 'common/Types';
+ import { DEFAULT_ANSI_COLORS } from 'browser/Types';
++import { CHARSETS } from 'common/data/Charsets';
+
+ function constrain(value: number, low: number, high: number): number {
+   return Math.max(low, Math.min(value, high));
+@@ -72,17 +72,17 @@ abstract class BaseSerializeHandler {
+   protected _serializeString(excludeFinalCursorPosition?: boolean): string { return ''; }
+ }
+ 
+-function equalFg(cell1: IBufferCell | IAttributeData, cell2: IBufferCell): boolean {
++function equalFg(cell1: IBufferCell | IAttributeData, cell2: IBufferCell | IAttributeData): boolean {
+   return cell1.getFgColorMode() === cell2.getFgColorMode()
+     && cell1.getFgColor() === cell2.getFgColor();
+ }
+ 
+-function equalBg(cell1: IBufferCell | IAttributeData, cell2: IBufferCell): boolean {
++function equalBg(cell1: IBufferCell | IAttributeData, cell2: IBufferCell | IAttributeData): boolean {
+   return cell1.getBgColorMode() === cell2.getBgColorMode()
+     && cell1.getBgColor() === cell2.getBgColor();
+ }
+ 
+-function equalFlags(cell1: IBufferCell | IAttributeData, cell2: IBufferCell): boolean {
++function equalFlags(cell1: IBufferCell | IAttributeData, cell2: IBufferCell | IAttributeData): boolean {
+   return cell1.isInverse() === cell2.isInverse()
+     && cell1.isBold() === cell2.isBold()
+     && cell1.isUnderline() === cell2.isUnderline()
+@@ -241,7 +241,7 @@ class StringSerializeHandler extends BaseSerializeHandler {
+     this._nullCellCount = 0;
+   }
+ 
+-  private _diffStyle(cell: IBufferCell | IAttributeData, oldCell: IBufferCell): number[] {
++  private _diffStyle(cell: IBufferCell | IAttributeData, oldCell: IBufferCell | IAttributeData): number[] {
+     const sgrSeq: number[] = [];
+     const fgChanged = !equalFg(cell, oldCell);
+     const bgChanged = !equalBg(cell, oldCell);
+@@ -273,13 +274,21 @@ class StringSerializeHandler extends BaseSerializeHandler {
+         }
+         if (flagsChanged) {
+           if (cell.isInverse() !== oldCell.isInverse()) { sgrSeq.push(cell.isInverse() ? 7 : 27); }
+-          if (cell.isBold() !== oldCell.isBold()) { sgrSeq.push(cell.isBold() ? 1 : 22); }
++          // SGR 22 clears both bold and dim. Treat intensity as one paired
++          // state transition, then re-enable either flag that must survive.
++          const boldChanged = cell.isBold() !== oldCell.isBold();
++          const dimChanged = cell.isDim() !== oldCell.isDim();
++          if (boldChanged || dimChanged) {
++            const resetIntensity = (oldCell.isBold() && !cell.isBold()) || (oldCell.isDim() && !cell.isDim());
++            if (resetIntensity) { sgrSeq.push(22); }
++            if (cell.isBold() && (!oldCell.isBold() || resetIntensity)) { sgrSeq.push(1); }
++            if (cell.isDim() && (!oldCell.isDim() || resetIntensity)) { sgrSeq.push(2); }
++          }
+           if (cell.isUnderline() !== oldCell.isUnderline()) { sgrSeq.push(cell.isUnderline() ? 4 : 24); }
+           if (cell.isOverline() !== oldCell.isOverline()) { sgrSeq.push(cell.isOverline() ? 53 : 55); }
+           if (cell.isBlink() !== oldCell.isBlink()) { sgrSeq.push(cell.isBlink() ? 5 : 25); }
+           if (cell.isInvisible() !== oldCell.isInvisible()) { sgrSeq.push(cell.isInvisible() ? 8 : 28); }
+           if (cell.isItalic() !== oldCell.isItalic()) { sgrSeq.push(cell.isItalic() ? 3 : 23); }
+-          if (cell.isDim() !== oldCell.isDim()) { sgrSeq.push(cell.isDim() ? 2 : 22); }
+           if (cell.isStrikethrough() !== oldCell.isStrikethrough()) { sgrSeq.push(cell.isStrikethrough() ? 9 : 29); }
+         }
+       }
+@@ -420,6 +429,128 @@ class StringSerializeHandler extends BaseSerializeHandler {
+ 
+     return content;
+   }
++
++  private _captureContinuationStyle(value: IBufferCell | IAttributeData): {
++    readonly fgColorMode: number; readonly fgColor: number; readonly fgRGB: boolean; readonly fgPalette: boolean;
++    readonly bgColorMode: number; readonly bgColor: number; readonly bgRGB: boolean; readonly bgPalette: boolean;
++    readonly attributeDefault: boolean; readonly inverse: boolean; readonly bold: boolean; readonly underline: boolean;
++    readonly overline: boolean; readonly blink: boolean; readonly invisible: boolean; readonly italic: boolean;
++    readonly dim: boolean; readonly strikethrough: boolean;
++  } {
++    return {
++      fgColorMode: value.getFgColorMode(), fgColor: value.getFgColor(), fgRGB: value.isFgRGB(), fgPalette: value.isFgPalette(),
++      bgColorMode: value.getBgColorMode(), bgColor: value.getBgColor(), bgRGB: value.isBgRGB(), bgPalette: value.isBgPalette(),
++      attributeDefault: value.isAttributeDefault(), inverse: !!value.isInverse(), bold: !!value.isBold(), underline: !!value.isUnderline(),
++      overline: !!value.isOverline(), blink: !!value.isBlink(), invisible: !!value.isInvisible(), italic: !!value.isItalic(),
++      dim: !!value.isDim(), strikethrough: !!value.isStrikethrough()
++    };
++  }
++
++  private _diffContinuationStyle(cell: ReturnType<StringSerializeHandler['_captureContinuationStyle']>, oldCell: ReturnType<StringSerializeHandler['_captureContinuationStyle']>): number[] {
++    const view = (value: typeof cell): IAttributeData => ({
++      getFgColorMode: () => value.fgColorMode, getFgColor: () => value.fgColor,
++      isFgRGB: () => value.fgRGB, isFgPalette: () => value.fgPalette,
++      getBgColorMode: () => value.bgColorMode, getBgColor: () => value.bgColor,
++      isBgRGB: () => value.bgRGB, isBgPalette: () => value.bgPalette,
++      isAttributeDefault: () => value.attributeDefault,
++      isInverse: () => +value.inverse, isBold: () => +value.bold, isUnderline: () => +value.underline,
++      isOverline: () => +value.overline, isBlink: () => +value.blink, isInvisible: () => +value.invisible,
++      isItalic: () => +value.italic, isDim: () => +value.dim, isStrikethrough: () => +value.strikethrough
++    } as IAttributeData);
++    return this._diffStyle(view(cell), view(oldCell));
++  }
++
++  private _captureContinuationState(): {
++    readonly cols: number; readonly rows: number;
++    readonly currentAttributes: ReturnType<StringSerializeHandler['_captureContinuationStyle']>;
++    readonly savedAttributes: ReturnType<StringSerializeHandler['_captureContinuationStyle']>;
++    readonly originMode: boolean; readonly insertMode: boolean;
++    readonly savedViewportY: number; readonly savedX: number; readonly currentViewportY: number; readonly currentX: number;
++    readonly scrollTop: number; readonly scrollBottom: number; readonly savedCharset: string;
++    readonly charsets: readonly string[]; readonly glevel: number;
++    readonly delayedWrap: { readonly column: number; readonly chars: string; readonly style: ReturnType<StringSerializeHandler['_captureContinuationStyle']> } | undefined;
++  } {
++    const inputHandler = (this._terminal as any)._core._inputHandler;
++    const buffer = inputHandler._activeBuffer;
++    const charsetService = inputHandler._charsetService;
++    // This is the only read of xterm internals. Everything below this boundary
++    // is detached primitives; no Buffer, CellData or mutable attributes escape.
++    const cols = this._terminal.cols;
++    const rows = this._terminal.rows;
++    const charsetKey = (charset: unknown): string => Object.entries(CHARSETS).find(([, value]) => value === charset || JSON.stringify(value) === JSON.stringify(charset))?.[0] ?? 'B';
++    let delayedWrap: { readonly column: number; readonly chars: string; readonly style: ReturnType<StringSerializeHandler['_captureContinuationStyle']> } | undefined;
++    if (buffer.x >= cols) {
++      const line = this._terminal.buffer.active.getLine(buffer.ybase + buffer.y);
++      let column = cols - 1;
++      while (column > 0 && line?.getCell(column)?.getWidth() === 0) column--;
++      const cell = line?.getCell(column);
++      if (cell) delayedWrap = { column, chars: cell.getChars() || ' ', style: this._captureContinuationStyle(cell) };
++    }
++    const state = {
++      cols, rows,
++      currentAttributes: this._captureContinuationStyle(inputHandler._curAttrData),
++      savedAttributes: this._captureContinuationStyle(buffer.savedCurAttrData),
++      originMode: this._terminal.modes.originMode,
++      insertMode: this._terminal.modes.insertMode,
++      savedViewportY: Math.max(buffer.savedY - buffer.ybase, 0), savedX: Number(buffer.savedX),
++      currentViewportY: Number(buffer.y), currentX: Number(buffer.x),
++      scrollTop: Number(buffer.scrollTop), scrollBottom: Number(buffer.scrollBottom),
++      savedCharset: charsetKey(buffer.savedCharset),
++      charsets: Array.from({ length: 4 }, (_, level) => charsetKey(charsetService._charsets[level])),
++      glevel: Number(charsetService.glevel), delayedWrap
++    } as const;
++    return state;
++  }
++
++  private _encodeContinuationState(state: ReturnType<StringSerializeHandler['_captureContinuationState']>): string {
++    const viewportRow = (value: number): number => constrain(value, 0, state.rows - 1) + 1;
++    const designate = (level: number, charset: string): string => `\u001b${['(', ')', '*', '+'][level]}${charset}`;
++    const shift = (level: number): string => ['\u000f', '\u000e', '\u001bn', '\u001bo'][level];
++    // Cursor addressing must not inherit the current origin mode. In
++    // particular, savedY is absolute in the buffer (and may have scrolled out
++    // of the viewport), while CUP is viewport-relative. Save the clamped
++    // viewport position with origin disabled, then restore margins/modes and
++    // address the current cursor in their coordinate system.
++    let content = '\u001b[?6l';
++    content += designate(0, state.savedCharset) + shift(0);
++    content += `\u001b[${viewportRow(state.savedViewportY)};${state.savedX + 1}H`;
++    const savedStyle = this._diffContinuationStyle(state.savedAttributes, state.currentAttributes);
++    if (savedStyle.length) content += `\u001b[${savedStyle.join(';')}m`;
++    content += '\u001b7';
++    for (let level = 0; level < 4; level++) content += designate(level, state.charsets[level]);
++    content += shift(state.glevel);
++    content += `\u001b[${state.scrollTop + 1};${state.scrollBottom + 1}r`;
++    content += state.originMode ? '\u001b[?6h' : '\u001b[?6l';
++    const currentRow = state.originMode ? state.currentViewportY - state.scrollTop : state.currentViewportY;
++    content += `\u001b[${viewportRow(currentRow)};${Math.min(state.currentX, state.cols - 1) + 1}H`;
++    const currentStyle = this._diffContinuationStyle(state.currentAttributes, state.savedAttributes);
++    if (currentStyle.length) content += `\u001b[${currentStyle.join(';')}m`;
++    if (state.delayedWrap) {
++      // x === cols is xterm's delayed-wrap state. CUP can only address the
++      // final cell, so rewrite that cell with its existing glyph/style to
++      // recreate wrap-pending without changing the visible screen.
++      const cellStyle = this._diffContinuationStyle(state.delayedWrap.style, state.currentAttributes);
++      if (cellStyle.length) content += `\u001b[${cellStyle.join(';')}m`;
++      if (state.insertMode) content += '\u001b[4l';
++      // getChars() is already the rendered glyph. Emit it through neutral
++      // ASCII G0 so an active DEC graphics charset cannot translate it a
++      // second time, then restore every charset and the active shift level.
++      content += '\u001b(B\u000f';
++      content += `\u001b[${viewportRow(currentRow)};${state.delayedWrap.column + 1}H${state.delayedWrap.chars}`;
++      for (let level = 0; level < 4; level++) content += designate(level, state.charsets[level]);
++      content += shift(state.glevel);
++      if (state.insertMode) content += '\u001b[4h';
++      const restoreStyle = this._diffContinuationStyle(state.currentAttributes, state.delayedWrap.style);
++      if (restoreStyle.length) content += `\u001b[${restoreStyle.join(';')}m`;
++    }
++    return content;
++  }
++
++  public serializeContinuationState(): string {
++    // Serialization receives a detached value object. It cannot observe or
++    // mutate xterm's Buffer, CellData or active attribute objects.
++    return this._encodeContinuationState(this._captureContinuationState());
++  }
+ }
+ 
+ export class SerializeAddon implements ITerminalAddon , ISerializeApi {
+@@ -532,6 +663,8 @@ export class SerializeAddon implements ITerminalAddon , ISerializeApi {
+       content += this._serializeModes(this._terminal);
+     }
+ 
++    content += new StringSerializeHandler(this._terminal.buffer.active, this._terminal).serializeContinuationState();
++
+     return content;
+   }
+ 
