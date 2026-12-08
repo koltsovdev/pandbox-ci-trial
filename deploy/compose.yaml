@@ -1,0 +1,157 @@
+x-pandbox-resource-labels: &pandbox-resource-labels
+  io.pandbox.install.managed: "true"
+  io.pandbox.install.project: "${PANDBOX_DEPLOYMENT_OWNER:-pandbox-deployment}"
+  io.pandbox.install.state: "${PANDBOX_STATE_DIR:-}"
+  io.pandbox.install.attempt: "${PANDBOX_INSTALL_ATTEMPT:-}"
+  io.pandbox.resource.managed: "${PANDBOX_RESOURCE_MANAGED:-false}"
+  io.pandbox.resource.scope: "${PANDBOX_RESOURCE_SCOPE:-standalone}"
+  io.pandbox.resource.owner: "${PANDBOX_RESOURCE_OWNER:-standalone}"
+  io.pandbox.resource.fence: "${PANDBOX_RESOURCE_FENCE:-standalone}"
+
+services:
+  pandbox:
+    labels:
+      <<: *pandbox-resource-labels
+      io.pandbox.install.defaults: "v1"
+    image: ${PANDBOX_APP_IMAGE:-pandbox:local}
+    environment:
+      GRAYLOG_ADDR: ${GRAYLOG_ADDR:-}
+      GRAYLOG_ENV: ${GRAYLOG_ENV:-}
+      GRAYLOG_TRANSPORT: ${GRAYLOG_TRANSPORT:-udp}
+      GRAYLOG_ENDPOINT: ${GRAYLOG_ENDPOINT:-}
+      GRAYLOG_OUTBOX_DIR: ${GRAYLOG_OUTBOX_DIR:-}
+
+      PANDBOX_LOG_LEVEL: ${PANDBOX_LOG_LEVEL:-info}
+      PANDBOX_DEPLOYMENT_OWNER: ${PANDBOX_DEPLOYMENT_OWNER:-pandbox-deployment}
+      PANDBOX_MONGO_URI: mongodb://mongo:27017/pandbox
+      PANDBOX_ENCRYPTION_KEY_FILE: /run/secrets/pandbox_encryption_key
+      DOCKER_HOST: tcp://docker-proxy:2375
+      PANDBOX_PUBLIC_ORIGIN: ${PANDBOX_PUBLIC_ORIGIN:-}
+      PANDBOX_GITLAB_URL: ${PANDBOX_GITLAB_URL:-https://gitlab.com}
+      PANDBOX_SANDBOX_BASE_IMAGE: ${PANDBOX_SANDBOX_BASE_IMAGE:-pandbox-sandbox-base:dev}
+      PANDBOX_ENVIRONMENT_PROBE_SOCKET: /var/lib/pandbox/ipc/probe/confirmation.sock
+      PANDBOX_CODEX_CATALOG_URL: ${PANDBOX_CODEX_CATALOG_URL:-}
+      PANDBOX_GITLAB_CLI_CATALOG_URL: ${PANDBOX_GITLAB_CLI_CATALOG_URL:-}
+      PANDBOX_ENGINE_ID: ${PANDBOX_ENGINE_ID:?set selected Docker Engine identity}
+      PANDBOX_TOOL_PLATFORM: ${PANDBOX_TOOL_PLATFORM:?set PANDBOX_TOOL_PLATFORM from Docker Server metadata}
+      PANDBOX_RESOURCE_LABELS: "${PANDBOX_RESOURCE_LABELS:-}"
+    volumes:
+      - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/diagnostics:/var/lib/pandbox/diagnostics
+      - pandbox-probe-ipc:/var/lib/pandbox/ipc
+    ports:
+      - "${PANDBOX_BIND_ADDRESS:-127.0.0.1}:${PANDBOX_PORT:-8080}:8080"
+    secrets:
+      - pandbox_encryption_key
+    networks: [application]
+    healthcheck:
+      test: ["CMD", "/app/pandbox", "healthcheck"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+    init: true
+    cpu_shares: 2048
+    restart: unless-stopped
+
+  tool-worker:
+    labels:
+      <<: *pandbox-resource-labels
+      io.pandbox.install.defaults: "v1"
+    cpu_shares: 2048
+    profiles: [tools]
+    image: ${PANDBOX_WORKER_IMAGE:-pandbox-tool-worker:local}
+    environment:
+      GRAYLOG_ADDR: ${GRAYLOG_ADDR:-}
+      GRAYLOG_ENV: ${GRAYLOG_ENV:-}
+      GRAYLOG_TRANSPORT: ${GRAYLOG_TRANSPORT:-udp}
+      GRAYLOG_ENDPOINT: ${GRAYLOG_ENDPOINT:-}
+      GRAYLOG_OUTBOX_DIR: ${GRAYLOG_OUTBOX_DIR:-}
+
+      PANDBOX_LOG_LEVEL: ${PANDBOX_LOG_LEVEL:-info}
+      PANDBOX_MONGO_URI: mongodb://mongo:27017/pandbox
+      PANDBOX_SANDBOX_BASE_IMAGE: ${PANDBOX_SANDBOX_BASE_IMAGE:-pandbox-sandbox-base:dev}
+      PANDBOX_ENVIRONMENT_PROBE_SOCKET: /var/lib/pandbox/ipc/probe/confirmation.sock
+      PANDBOX_CODEX_CATALOG_URL: ${PANDBOX_CODEX_CATALOG_URL:-}
+      PANDBOX_GITLAB_CLI_CATALOG_URL: ${PANDBOX_GITLAB_CLI_CATALOG_URL:-}
+      PANDBOX_ENGINE_ID: ${PANDBOX_ENGINE_ID:?set selected Docker Engine identity}
+      PANDBOX_TOOL_PLATFORM: ${PANDBOX_TOOL_PLATFORM:?set PANDBOX_TOOL_PLATFORM from Docker Server metadata}
+      PANDBOX_DEPLOYMENT_OWNER: ${PANDBOX_DEPLOYMENT_OWNER:-pandbox-deployment}
+      PANDBOX_RESOURCE_LABELS: "${PANDBOX_RESOURCE_LABELS:-}"
+      PANDBOX_TOOL_WORKER_HEARTBEAT_FILE: /run/pandbox-worker/heartbeat
+      DOCKER_CONFIG: /run/pandbox-docker-config
+      BUILDX_CONFIG: /var/lib/pandbox/buildx
+      XDG_CACHE_HOME: /var/cache/pandbox
+      npm_config_cache: /var/cache/pandbox/npm
+      TMPDIR: /var/tmp/pandbox
+    volumes:
+      - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/diagnostics:/var/lib/pandbox/diagnostics
+      - pandbox-probe-ipc:/var/lib/pandbox/ipc
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PANDBOX_WORKER_DOCKER_CONFIG_DIR:?set PANDBOX_WORKER_DOCKER_CONFIG_DIR}:/run/pandbox-docker-config:ro
+      # Buildx state, caches and temporary contexts are installation-owned.
+      - ${PANDBOX_BUILDX_STATE_DIR:?set PANDBOX_BUILDX_STATE_DIR}:/var/lib/pandbox/buildx
+      - ${PANDBOX_TOOL_CACHE_DIR:?set PANDBOX_TOOL_CACHE_DIR}:/var/cache/pandbox
+      - ${PANDBOX_TOOL_TMP_DIR:?set PANDBOX_TOOL_TMP_DIR}:/var/tmp/pandbox
+      - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/worker:/run/pandbox-worker
+    networks: [application]
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "beat=$$(cat /run/pandbox-worker/heartbeat) || exit 1; case \"$$beat\" in ''|*[!0-9]*) exit 1;; esac; test $$(($$(date +%s)-beat)) -lt 30"]
+      start_period: 90s
+      interval: 5s
+      timeout: 2s
+      retries: 12
+
+  docker-proxy:
+    labels: *pandbox-resource-labels
+    cpu_shares: 2048
+    profiles: [managed-proxy]
+    image: ghcr.io/tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
+    environment:
+      CONTAINERS: 1
+      INFO: 1
+      EXEC: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_RESTARTS: 1
+      # Read-only image inspect is required to pin mutable catalog tags to
+      # immutable content IDs before a session is persisted.
+      IMAGES: 1
+      NETWORKS: 1
+      VOLUMES: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [application]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:2375/_ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  mongo:
+    labels: *pandbox-resource-labels
+    cpu_shares: 2048
+    profiles: [managed-mongo]
+    image: mongo:7.0.30@sha256:da7bfd48ee2e48e6d0a60757f14eb26b0cb2929691ef9eded0f8cff0c77a8f9a
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pandbox-mongo-data:/data/db
+    networks: [application]
+    restart: unless-stopped
+
+volumes:
+  pandbox-mongo-data: {labels: *pandbox-resource-labels}
+  pandbox-probe-ipc: {labels: *pandbox-resource-labels}
+
+networks:
+  application: {labels: *pandbox-resource-labels}
+
+secrets:
+  pandbox_encryption_key:
+    file: ${PANDBOX_ENCRYPTION_KEY_FILE:-../secrets/pandbox_encryption_key}

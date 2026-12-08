@@ -1,0 +1,9 @@
+# Pandbox ingress contract v1. Replace the site address and upstream only.
+pandbox.example.com {
+  reverse_proxy pandbox:8080 {
+    # Workspace and PTY WebSockets are long-lived. This bounds abandoned
+    # streams without turning normal terminal idleness into a disconnect.
+    stream_timeout 24h
+    stream_close_delay 5m
+  }
+}

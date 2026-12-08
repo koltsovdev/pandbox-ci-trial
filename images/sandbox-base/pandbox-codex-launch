@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+proxy=${PANDBOX_CODEX_OBSERVER_PROXY:-}
+upstream=${PANDBOX_CODEX_OBSERVER_UPSTREAM:-}
+pid_file=${PANDBOX_CODEX_OBSERVER_PID_FILE:-}
+error_file=${upstream}.error
+if [ -z "$proxy" ] || [ -z "$upstream" ]; then
+  exec codex "$@"
+fi
+
+rm -f -- "$upstream" "$error_file"
+codex app-server --listen "unix://$upstream" >/dev/null 2>"$error_file" &
+server_pid=$!
+[ -z "$pid_file" ] || printf '%s\n' "$server_pid" > "$pid_file"
+cleanup() {
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  rm -f -- "$upstream" "$error_file"
+  [ -z "$pid_file" ] || rm -f -- "$pid_file"
+}
+trap cleanup EXIT HUP TERM
+
+attempt=0
+while [ ! -S "$upstream" ]; do
+  if ! kill -0 "$server_pid" 2>/dev/null; then
+    [ ! -s "$error_file" ] || cat -- "$error_file" >&2
+    echo "Codex status server failed to start" >&2
+    exit 1
+  fi
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 500 ]; then
+    echo "Codex status server did not become ready" >&2
+    exit 1
+  fi
+  sleep 0.01
+done
+
+# Remote TUI startup does not infer its workspace from the app-server process.
+# Pass the launcher cwd explicitly so Codex can load project trust before it
+# starts a thread (and present the trust prompt for a new repository).
+workspace=$(pwd -P)
+codex --remote "unix://$proxy" -C "$workspace" "$@"
