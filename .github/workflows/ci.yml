@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Race tests and vet
+        run: make test-race vet
+      - name: Build Manager and Tool Worker
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build ./cmd/pandbox
+          go build ./cmd/pandbox-tool-worker
+      - name: GELF transport race tests
+        run: go -C gelftransport test -race ./...
+
+  web:
+    name: Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install web dependencies and patched xterm
+        run: make web-install
+      - name: Vitest
+        run: npm --prefix web test
+      - name: Build production web assets
+        run: npm --prefix web run build
+      - name: Lint the OpenAPI schema
+        run: web/node_modules/.bin/redocly lint api/openapi.yaml
+
+  runtime:
+    name: Runtime agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Test the runtime agent
+        # The supervisor creates cgroups and drops to the fixture payload UID.
+        shell: bash
+        run: |
+          source_dir=$(mktemp -d /tmp/pandbox-ci.XXXXXX)
+          trap 'sudo --non-interactive rm -r -- "$source_dir"' EXIT
+          # Payload UID 1000 must be able to traverse the source path.
+          chmod 0755 "$source_dir"
+          git archive HEAD | tar -x -C "$source_dir"
+          log="$RUNNER_TEMP/runtime-agent.tap"
+          sudo --non-interactive env "PATH=$PATH" make -C "$source_dir" agent-test | tee "$log"
+          if grep -Fq '# SKIP writable private cgroup v2 hierarchy required' "$log"; then
+            echo 'Runtime agent cgroup tests must run on the hosted VM.' >&2
+            exit 1
+          fi
+
+  images:
+    name: Images (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build native images with the stock Docker Engine
+        env:
+          BUILDX_BUILDER: default
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          builder=$(docker buildx inspect "$BUILDX_BUILDER")
+          printf '%s\n' "$builder"
+          grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          df -Pk "$RUNNER_TEMP" "$docker_root"
+          trap 'df -Pk "$RUNNER_TEMP" "$docker_root"' EXIT
+          time make docker-images
+
+  service-cold-pull:
+    name: Service image cold pull (linux/amd64)
+    runs-on: ubuntu-24.04
+    # Measured on these runners: the amd64 image build takes about 4 minutes
+    # and a clean signed install with Default about 4; this job adds the source
+    # build, Default and one MongoDB pull, about 10 minutes in all. The
+    # installer stops itself at 12 minutes.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install from source and open a sandbox with a service image the Worker downloaded
+        shell: bash
+        env:
+          PROJECT: pandbox-ci-cold
+          STATE: /var/lib/pandbox-ci-cold
+          ENGINE: /var/lib/pandbox-ci-engine
+          PORT: '18080'
+          MONGO: 7.0.29
+        run: |
+          test "$(uname -m)" = x86_64
+          base="http://127.0.0.1:$PORT"
+          # An empty Engine that belongs to this run, as in the release
+          # acceptance: no images, no registry credentials, MTU 1400.
+          sudo install -d -m 0700 "$ENGINE"
+          printf '{}\n' | sudo tee "$ENGINE/daemon.json" >/dev/null
+          sudo systemctl stop docker.socket docker.service
+          sudo dockerd --config-file "$ENGINE/daemon.json" --mtu 1400 --data-root "$ENGINE/data" \
+            --exec-root "$ENGINE/exec" --pidfile "$ENGINE/dockerd.pid" >"$RUNNER_TEMP/dockerd.log" 2>&1 </dev/null &
+          finish() {
+            status=$?
+            if [ "$status" != 0 ]; then
+              sudo docker ps --all --format '{{.Names}} {{.Status}}' || true
+              tail -n 40 "$RUNNER_TEMP/dockerd.log" || true
+            fi
+            sudo kill "$(sudo cat "$ENGINE/dockerd.pid")" || true
+            exit "$status"
+          }
+          trap finish EXIT
+          for attempt in $(seq 60); do sudo docker info >/dev/null 2>&1 && break; sleep 1; done
+          sudo docker info --format 'engine={{.ServerVersion}} cgroup={{.CgroupVersion}} images={{.Images}} containers={{.Containers}}'
+          test "$(sudo docker info --format '{{.Images}}/{{.Containers}}')" = 0/0
+          # The public source instruction: a protected copy of the example
+          # configuration and the installer under sudo.
+          config="$RUNNER_TEMP/pandbox.json"
+          jq --arg project "$PROJECT" --arg state "$STATE" --arg url "$base" --argjson port "$PORT" \
+            '.project_name = $project | .state_dir = $state | .public_url = $url | .bind_address = "127.0.0.1"
+             | .port = $port | .bootstrap_owner = "ci-owner" | .tls_mode = "edge" | .docker_config_dir = ""' \
+            deploy/config.example.json >"$config"
+          chmod 0600 "$config"
+          started=$SECONDS
+          sudo --preserve-env=DOCKER_CONTEXT ./deploy/install.sh --config-file "$config" >"$RUNNER_TEMP/install.out"
+          echo "install_seconds=$((SECONDS - started))"
+          password=$(sed -n 's/^Temporary password: //p' "$RUNNER_TEMP/install.out")
+          test -n "$password"
+          echo "::add-mask::$password"
+          grep -v '^Temporary password:' "$RUNNER_TEMP/install.out"
+          # The owner's first sign-in, as the browser does it.
+          jar="$RUNNER_TEMP/cookies"
+          install -m 0600 /dev/null "$jar"
+          jq -cn --arg password "$password" '{username: "ci-owner", password: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/login" | jq -e '.next_action == "set_password"' >/dev/null
+          chosen="ci cold pull $(openssl rand -hex 16)"
+          echo "::add-mask::$chosen"
+          jq -cn --arg password "$chosen" '{password: $password, confirmation: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -b "$jar" -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/password" | jq -e '.next_action == "authenticated"' >/dev/null
+          # Before the profile: the Worker has no registry credentials and the
+          # digest Docker Hub lists is absent; before the sandbox: the Worker
+          # downloaded it into this Engine. Tool-less, so Default is not reused.
+          started=$SECONDS
+          sudo python3 -B deploy/service_profile_smoke.py --base-url "$base" --cookie-jar "$jar" --service mongo \
+            --version "$MONGO" --expect-hub-image --await-worker-image --cold-worker-project "$PROJECT"
+          echo "service_seconds=$((SECONDS - started))"

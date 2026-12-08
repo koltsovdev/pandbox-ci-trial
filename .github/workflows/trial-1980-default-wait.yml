@@ -1,0 +1,187 @@
+name: Trial 1980 Default wait capture
+
+# The public cold-install job, unchanged, plus bounded read-only captures:
+# the anonymous core rate limit before the install and in the exit handler,
+# and in the handler (before dockerd stops) a reduced `tools status` and the
+# tool worker's catalog and unit events, printed by field allowlist only.
+on:
+  push:
+    branches: [diag/1980-default-wait]
+
+permissions:
+  contents: read
+
+jobs:
+  service-cold-pull:
+    name: Service image cold pull (linux/amd64) slot ${{ matrix.slot }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install from source and open a sandbox with a service image the Worker downloaded
+        shell: bash
+        env:
+          PROJECT: pandbox-ci-cold
+          STATE: /var/lib/pandbox-ci-cold
+          ENGINE: /var/lib/pandbox-ci-engine
+          PORT: '18080'
+          MONGO: 7.0.29
+        run: |
+          test "$(uname -m)" = x86_64
+          base="http://127.0.0.1:$PORT"
+          # Anonymous: no authorization header. Only the core bucket is printed.
+          core_rate_limit() {
+            timeout 15 curl -q --connect-timeout 5 --max-time 10 -fsS https://api.github.com/rate_limit |
+              jq -c '.resources.core | {limit, remaining, used, reset, reset_utc: (.reset | todate)}' || echo '{"error":"rate_limit unavailable"}'
+          }
+          capture() {
+            echo "::group::trial-1980 capture ($1)"
+            echo "runner=$RUNNER_NAME utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "core_rate_limit_host=$(core_rate_limit)"
+            manager=$(timeout 10 sudo docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=pandbox || true)
+            worker=$(timeout 10 sudo docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=tool-worker || true)
+            if [ -n "$worker" ]; then
+              # The Worker's own network namespace; node is in the Worker image.
+              printf 'core_rate_limit_worker='
+              timeout 20 sudo docker exec "$worker" node -e '
+                fetch("https://api.github.com/rate_limit", {signal: AbortSignal.timeout(10000)})
+                  .then(r => r.json()).then(j => { const c = j.resources.core;
+                    console.log(JSON.stringify({limit: c.limit, remaining: c.remaining, used: c.used, reset: c.reset, reset_utc: new Date(c.reset * 1000).toISOString()})) })
+                  .catch(() => console.log("{\"error\":\"rate_limit unavailable\"}"))' || echo '{"error":"worker exec failed"}'
+            else
+              echo 'core_rate_limit_worker={"error":"no worker container"}'
+            fi
+            if [ -n "$worker" ]; then
+              # Name resolution and one bounded request per provider, from the
+              # Worker's network namespace: status and timing only, no payload.
+              echo "worker_resolv_nameservers=$(timeout 10 sudo docker exec "$worker" cat /etc/resolv.conf 2>/dev/null | sed -n 's/^nameserver //p' | tr '\n' ' ')"
+              echo "worker_network_probe:"
+              timeout 45 sudo docker exec "$worker" node -e '
+                const dns = require("dns").promises;
+                const targets = [["api.github.com", "https://api.github.com/rate_limit"],
+                  ["gitlab.com", "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli"], ["registry.npmjs.org", "https://registry.npmjs.org/-/ping"]];
+                (async () => { for (const [host, url] of targets) {
+                  const r = {host}; let t = Date.now();
+                  try { const a = await Promise.race([dns.lookup(host, {all: true}),
+                    new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("timeout"), {code: "ETIMEOUT"})), 10000))]);
+                    r.resolved = true; r.addresses = a.length } catch (e) { r.resolved = false; r.dns_error = e.code || "error" }
+                  r.dns_ms = Date.now() - t; t = Date.now();
+                  try { const res = await fetch(url, {signal: AbortSignal.timeout(10000)}); r.status = res.status; await res.arrayBuffer() }
+                  catch (e) { r.http_error = (e.cause && e.cause.code) || e.name }
+                  r.http_ms = Date.now() - t; console.log(JSON.stringify(r)) } })()' || echo '{"error":"worker probe failed"}'
+            fi
+            # The tool unit builder runs on the default bridge network.
+            unit_base=$(timeout 10 sudo docker images -q --filter label=io.pandbox.tool-unit.abi 2>/dev/null | head -n 1 || true)
+            if [ -n "$unit_base" ]; then
+              echo "bridge_network_probe:"
+              timeout 60 sudo docker run --rm --pull never --network bridge --entrypoint sh "$unit_base" -c '
+                echo "bridge_resolv_nameservers=$(sed -n "s/^nameserver //p" /etc/resolv.conf | tr "\n" " ")"
+                for target in api.github.com=https://api.github.com/rate_limit gitlab.com=https://gitlab.com/api/v4/projects/gitlab-org%2Fcli registry.npmjs.org=https://registry.npmjs.org/-/ping; do
+                  host=${target%%=*}; url=${target#*=}; start=$(date +%s%N)
+                  if timeout 10 getent ahostsv4 "$host" >/dev/null; then resolved=true; else resolved=false; fi
+                  dns_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+                  timing=$(curl -q -o /dev/null -s --connect-timeout 5 --max-time 10 -w "%{http_code} %{time_namelookup} %{time_connect} %{time_total}" "$url"); code=$?
+                  echo "{\"host\":\"$host\",\"resolved\":$resolved,\"dns_ms\":$dns_ms,\"curl_exit\":$code,\"status_namelookup_connect_total\":\"$timing\"}"
+                done' || echo '{"error":"bridge probe failed"}'
+            else
+              echo 'bridge_network_probe={"error":"no tool unit base image"}'
+            fi
+            if [ -n "$manager" ]; then
+              echo "tools_status:"
+              timeout 30 sudo docker exec "$manager" /app/pandbox tools status --output json 2>/dev/null | jq -c '
+                def safe: if type == "string" then (if test("://") then "[url]" else .[0:200] end) else . end;
+                {status, requested_revision, completed_revision, queued_count, failed_count,
+                 default_preparation: (.default_preparation // {} | {state, stage, reason_code, reason: (.reason | safe), attempt, next_attempt_at, source}),
+                 targets: [(.targets // [])[] | {tool, version, status, stage,
+                   last_failure: (if .last_failure then (.last_failure | {class, code, stage, source}) else null end)}]}' || echo '{"error":"tools status unavailable"}'
+            else
+              echo 'tools_status={"error":"no manager container"}'
+            fi
+            if [ -n "$worker" ]; then
+              echo "worker_events (allowlisted fields, last 60):"
+              timeout 30 sudo docker logs "$worker" 2>&1 | python3 -I -c '
+          import json, sys
+          events = {"catalog_attempt_started", "catalog_attempt_result", "catalog_failure_published", "catalog_refresh_completed",
+                    "catalog_publication_unresolved", "tool_unit_failed", "tool_unit_input_frozen", "tool_unit_installed",
+                    "tool_unit_verified", "environment_profile_preparation_failed", "tool_worker_operation"}
+          fields = ("time", "event", "outcome", "provider", "component_id", "tool", "version", "backend", "stage", "mise_stage",
+                    "attempt", "http_status", "error_code", "code", "failure_class", "source", "retryable", "retry",
+                    "next_retry_at", "exit_code", "timed_out", "mise_failure_kind", "mise_lock_issue", "operation", "duration_ms")
+          def safe(value):
+              if isinstance(value, str):
+                  return "[url]" if "://" in value else value[:80]
+              return value if isinstance(value, (int, float, bool)) or value is None else "[omitted]"
+          out = []
+          for line in sys.stdin:
+              try:
+                  record = json.loads(line)
+              except ValueError:
+                  continue
+              if isinstance(record, dict) and record.get("event") in events:
+                  out.append(json.dumps({k: safe(record[k]) for k in fields if k in record}, separators=(",", ":")))
+          print("\n".join(out[-60:]))
+          ' || echo '{"error":"worker log unavailable"}'
+            fi
+            echo "::endgroup::"
+          }
+          echo "core_rate_limit_before_install=$(core_rate_limit) utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) runner=$RUNNER_NAME"
+          # An empty Engine that belongs to this run, as in the release
+          # acceptance: no images, no registry credentials, MTU 1400.
+          sudo install -d -m 0700 "$ENGINE"
+          printf '{}\n' | sudo tee "$ENGINE/daemon.json" >/dev/null
+          sudo systemctl stop docker.socket docker.service
+          sudo dockerd --config-file "$ENGINE/daemon.json" --mtu 1400 --data-root "$ENGINE/data" \
+            --exec-root "$ENGINE/exec" --pidfile "$ENGINE/dockerd.pid" >"$RUNNER_TEMP/dockerd.log" 2>&1 </dev/null &
+          finish() {
+            status=$?
+            capture "exit status $status" || true
+            timeout 10 sudo docker ps --all --format '{{.Names}} {{.Status}}' || true
+            echo "dockerd_tail:"
+            tail -n 40 "$RUNNER_TEMP/dockerd.log" || true
+            sudo kill "$(sudo cat "$ENGINE/dockerd.pid")" || true
+            exit "$status"
+          }
+          trap finish EXIT
+          for attempt in $(seq 60); do sudo docker info >/dev/null 2>&1 && break; sleep 1; done
+          sudo docker info --format 'engine={{.ServerVersion}} cgroup={{.CgroupVersion}} images={{.Images}} containers={{.Containers}}'
+          test "$(sudo docker info --format '{{.Images}}/{{.Containers}}')" = 0/0
+          # The public source instruction: a protected copy of the example
+          # configuration and the installer under sudo.
+          config="$RUNNER_TEMP/pandbox.json"
+          jq --arg project "$PROJECT" --arg state "$STATE" --arg url "$base" --argjson port "$PORT" \
+            '.project_name = $project | .state_dir = $state | .public_url = $url | .bind_address = "127.0.0.1"
+             | .port = $port | .bootstrap_owner = "ci-owner" | .tls_mode = "edge" | .docker_config_dir = ""' \
+            deploy/config.example.json >"$config"
+          chmod 0600 "$config"
+          started=$SECONDS
+          echo "install_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sudo --preserve-env=DOCKER_CONTEXT ./deploy/install.sh --config-file "$config" >"$RUNNER_TEMP/install.out"
+          echo "install_seconds=$((SECONDS - started)) install_finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          password=$(sed -n 's/^Temporary password: //p' "$RUNNER_TEMP/install.out")
+          test -n "$password"
+          echo "::add-mask::$password"
+          grep -v '^Temporary password:' "$RUNNER_TEMP/install.out"
+          # The owner's first sign-in, as the browser does it.
+          jar="$RUNNER_TEMP/cookies"
+          install -m 0600 /dev/null "$jar"
+          jq -cn --arg password "$password" '{username: "ci-owner", password: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/login" | jq -e '.next_action == "set_password"' >/dev/null
+          chosen="ci cold pull $(openssl rand -hex 16)"
+          echo "::add-mask::$chosen"
+          jq -cn --arg password "$chosen" '{password: $password, confirmation: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -b "$jar" -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/password" | jq -e '.next_action == "authenticated"' >/dev/null
+          # Before the profile: the Worker has no registry credentials and the
+          # digest Docker Hub lists is absent; before the sandbox: the Worker
+          # downloaded it into this Engine. Tool-less, so Default is not reused.
+          started=$SECONDS
+          sudo python3 -B deploy/service_profile_smoke.py --base-url "$base" --cookie-jar "$jar" --service mongo \
+            --version "$MONGO" --expect-hub-image --await-worker-image --cold-worker-project "$PROJECT"
+          echo "service_seconds=$((SECONDS - started))"

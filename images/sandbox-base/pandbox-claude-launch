@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+# Hold the publisher's shared lock only while taking the credential snapshot.
+# The projection stays read-only; flock operates on an existing read-only fd.
+if [ ! -r /var/lib/pandbox-claude-auth/.lock ]; then
+  echo 'Claude subscription is not connected. Add a setup-token in Settings.' >&2
+  exit 78
+fi
+exec 9</var/lib/pandbox-claude-auth/.lock
+flock -s 9
+generation=$(readlink -f /var/lib/pandbox-claude-auth/current)
+if [ ! -r "$generation/token" ]; then
+  echo 'Claude subscription is not connected. Add a setup-token in Settings.' >&2
+  exit 78
+fi
+CLAUDE_CODE_OAUTH_TOKEN=$(cat "$generation/token")
+PANDBOX_CLAUDE_AUTH_REVISION=$(cat "$generation/revision")
+# Pre-settings credential generations use the same launch defaults.
+PANDBOX_CLAUDE_CONTEXT_SETTINGS=
+if [ -e "$generation/context.json" ]; then
+  PANDBOX_CLAUDE_CONTEXT_SETTINGS=$(cat "$generation/context.json")
+fi
+flock -u 9
+exec 9<&-
+if [ -n "${CLAUDE_CONNECTION_CHECK_REVISION:-}" ] && [ "$CLAUDE_CONNECTION_CHECK_REVISION" != "$PANDBOX_CLAUDE_AUTH_REVISION" ]; then
+  exit 79
+fi
+export CLAUDE_CODE_OAUTH_TOKEN PANDBOX_CLAUDE_AUTH_REVISION PANDBOX_CLAUDE_CONTEXT_SETTINGS
+# This environment override also defeats /autocompact in the terminal.
+unset CLAUDE_CODE_AUTO_COMPACT_WINDOW
+export DISABLE_UPDATES=1
+for argument in "$@"; do
+  case "$argument" in
+    -p|--print) exec /usr/local/bin/node /opt/pandbox/runtime/claude-headless.mjs "$@" ;;
+    --) break ;;
+  esac
+done
+/usr/local/bin/node /opt/pandbox/runtime/claude-context-terminal.mjs
+PANDBOX_CLAUDE_PROCESS=$(/usr/local/bin/node /opt/pandbox/runtime/claude-liveness.mjs --identity "$$")
+export PANDBOX_CLAUDE_PROCESS
+exec claude "$@"

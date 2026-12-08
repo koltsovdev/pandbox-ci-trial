@@ -1,0 +1,22 @@
+.terminal { position: relative; }
+.terminal-text-surface {
+  position: absolute;
+  z-index: 4;
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  touch-action: pan-x pinch-zoom;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+  white-space: pre;
+  color: transparent;
+  caret-color: transparent;
+  cursor: text;
+  outline: none;
+  font-variant-ligatures: none;
+}
+.terminal-text-surface::-webkit-scrollbar { display: none; }
+.terminal-text-surface > div > span { display: block; height: var(--terminal-line-height); min-width: 100%; }
+.terminal-text-surface.has-selection { color: var(--color-text); background: var(--color-terminal); }
+.terminal-text-surface ::selection { color: var(--color-text); background: var(--color-selection); }

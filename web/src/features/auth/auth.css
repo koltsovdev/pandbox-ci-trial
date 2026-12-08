@@ -1,0 +1,6 @@
+.auth-shell .ui-button:not(.auth-factor-toggle) { font-weight: 720; }
+.auth-shell .ui-button[data-variant="secondary"] { color: var(--color-secondary); background: var(--color-subtle); }
+.auth-shell button.auth-verify:not(:disabled):hover { background: var(--color-success); }
+
+.auth-shell input[aria-invalid="true"] { border-color: var(--color-danger); }
+.auth-shell h1[tabindex="-1"]:focus { outline: none; }
