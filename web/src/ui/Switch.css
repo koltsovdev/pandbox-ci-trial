@@ -1,0 +1,33 @@
+input.account-switch {
+  position: relative;
+  flex: 0 0 2.4rem;
+  width: 2.4rem;
+  height: 1.4rem;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  border: 1px solid var(--color-control);
+  border-radius: 1rem;
+  background: var(--color-control);
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.account-switch::before {
+  position: absolute;
+  top: .15rem;
+  left: .16rem;
+  width: .98rem;
+  height: .98rem;
+  border-radius: 50%;
+  background: var(--color-switch-thumb);
+  transition: transform 150ms ease;
+  content: "";
+}
+input.account-switch:checked { border-color: var(--color-accent); background: var(--color-accent); }
+.account-switch:checked::before { transform: translateX(.97rem); background: var(--color-on-accent); }
+input.account-switch:focus-visible { outline: 2px solid var(--color-accent); }
+input.account-switch:focus:not(:focus-visible) { outline: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .account-switch, .account-switch::before { transition: none; }
+}

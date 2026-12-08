@@ -1,0 +1,280 @@
+import { defaultRangeExtractor, observeElementRect, useVirtualizer, type Range } from "@tanstack/react-virtual";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { AGENTS, isAgentKind } from "../../agents";
+import { Button } from "../../ui/Button";
+import { DateTime, useDateTime } from "../../ui/DateTime";
+import { JumpToLatest } from "../../ui/JumpToLatest";
+import { useOwnerAvatar } from "../account/OwnerAvatarProvider";
+import { HistoryRowContent } from "./HistoryRow";
+import type { ConversationOutbox } from "./outbox";
+import { filterFeed, projectFeed, withPendingRows, type FeedPost } from "./projectFeed";
+import type { HistorySource } from "./messageFilterCategories";
+import type { ConversationParticipant } from "./types";
+import type { useConversationHistory } from "./useConversationHistory";
+
+const autoLoadPages = 3;
+const nearTopPixels = 180;
+const nearBottomPixels = 100;
+
+export function ConversationFeed({ sandbox, active, conversationID, emptyMessage, problem, state, participants, hidden, outbox, composerOverlay }: {
+  sandbox: string; active: boolean; conversationID?: string; emptyMessage?: string; problem?: boolean;
+  state: ReturnType<typeof useConversationHistory>; participants?: ConversationParticipant[]; hidden: ReadonlySet<HistorySource>;
+  outbox?: ConversationOutbox;
+  composerOverlay: HTMLDivElement | null;
+}) {
+  const ownerAvatar = useOwnerAvatar(Boolean(conversationID));
+  return <section className="conversation-feed" aria-label="Conversation history">
+    {problem && <div className="history-notice" role="alert">Conversations could not be loaded. Retrying…</div>}
+    {conversationID
+      ? <ConversationTimeline key={conversationID} conversationID={conversationID} state={state} sandbox={sandbox} active={active}
+          participants={participants} hidden={hidden} ownerAvatar={ownerAvatar} outbox={outbox} composerOverlay={composerOverlay} />
+      : emptyMessage
+        ? <p className="history-muted">{emptyMessage}</p>
+        : !problem && <p className="history-muted" role="status">Loading conversation…</p>}
+  </section>;
+}
+
+const noOutbox = { subscribe: () => () => {}, getSnapshot: () => emptyOutbox };
+const emptyOutbox = { draft: "", draftAttachments: [], sends: [], aliases: new Map<string, string>() };
+
+function ConversationTimeline({ conversationID, state, sandbox, active, participants, ownerAvatar, hidden, outbox, composerOverlay }: {
+  conversationID: string; state: ReturnType<typeof useConversationHistory>; sandbox: string; active: boolean;
+  participants?: ConversationParticipant[]; ownerAvatar?: string; hidden: ReadonlySet<HistorySource>; outbox?: ConversationOutbox;
+  composerOverlay: HTMLDivElement | null;
+}) {
+  const [expandedSections, setExpandedSections] = useState<Set<string>>(() => new Set());
+  const [expandedCard, setExpandedCard] = useState<string>();
+  const [focused, setFocused] = useState<string>();
+  const [showJump, setShowJump] = useState(false);
+  const [seenThrough, setSeenThrough] = useState(0);
+  const [autoRemaining, setAutoRemaining] = useState(autoLoadPages);
+  const viewport = useRef<HTMLDivElement>(null);
+  const initialScroll = useRef(false);
+  const [inset, setInset] = useState({ height: 0, follow: false });
+  useLayoutEffect(() => {
+    const measure = () => {
+      const height = composerOverlay?.getBoundingClientRect().height ?? 0;
+      const element = viewport.current;
+      // Read the old end position before paddingEnd changes the scroll height.
+      const follow = Boolean(element && element.scrollHeight - element.clientHeight - element.scrollTop <= nearBottomPixels);
+      setInset(previous => previous.height === height ? previous : { height, follow });
+    };
+    measure();
+    if (!composerOverlay || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(composerOverlay, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [composerOverlay]);
+  const autoRequestBefore = useRef<number | undefined>(undefined);
+  const touchStart = useRef<number | undefined>(undefined);
+  const olderAnchor = useRef<{ before: number; key: string; offset: number } | undefined>(undefined);
+
+  const agents = new Map((participants ?? []).flatMap(({ role, agent }) =>
+    isAgentKind(agent.kind) ? [[role, AGENTS[agent.kind].label] as const] : []));
+  const pair = Boolean(participants?.some(participant => participant.role === "peer"));
+  const posts = useMemo(() => projectFeed(state.history?.events ?? [], state.history?.anchors, state.history?.edges), [state.history]);
+  const { sends, aliases } = useSyncExternalStore((outbox ?? noOutbox).subscribe, (outbox ?? noOutbox).getSnapshot);
+  const events = state.history?.events;
+  const rows = useMemo(() => withPendingRows(filterFeed(posts, hidden), events ?? [], conversationID,
+    { sends, aliases, retry: key => outbox?.retry(key), restore: key => outbox?.restore(key) }, !hidden.has("input")),
+  [posts, hidden, events, conversationID, sends, aliases, outbox]);
+  // The history took these sends over: the outbox forgets them before paint.
+  useLayoutEffect(() => { if (events) outbox?.reconcile(events); }, [outbox, events]);
+  const { formatDateTime } = useDateTime();
+  const entries = useMemo(() => {
+    const items: ({ key: string; date: string } | { key: string; row: FeedPost; position: number })[] = [];
+    let day = "";
+    for (const [index, row] of rows.entries()) {
+      const label = formatDateTime(row.event.at, { style: "calendar-day" });
+      if (label !== day && label !== "—") items.push({ key: `day:${row.key}`, date: row.event.at });
+      day = label;
+      items.push({ key: row.key, row, position: index + 1 });
+    }
+    return items;
+  }, [rows, formatDateTime]);
+  const itemKey = useCallback((index: number) => entries[index].key, [entries]);
+  const rangeExtractor = useCallback((range: Range) => {
+    const indexes = defaultRangeExtractor(range);
+    if (!focused) return indexes;
+    const index = entries.findIndex(entry => entry.key === focused);
+    return index < 0 || indexes.includes(index) ? indexes : [...indexes, index].sort((a, b) => a - b);
+  }, [focused, entries]);
+
+  const virtual = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => viewport.current,
+    getItemKey: itemKey,
+    rangeExtractor,
+    estimateSize: index => "date" in entries[index] ? 32 : 72,
+    overscan: 6,
+    paddingEnd: inset.height,
+    scrollPaddingEnd: inset.height,
+    anchorTo: "end",
+    followOnAppend: "instant",
+    scrollEndThreshold: nearBottomPixels,
+    observeElementRect: (instance, update) => {
+      let previousHeight: number | undefined;
+      return observeElementRect(instance, rect => {
+        // Measure the old viewport before the composer or a notice resizes it.
+        const follow = previousHeight !== undefined && rect.height !== previousHeight &&
+          instance.getTotalSize() - (instance.scrollOffset ?? 0) - previousHeight <= nearBottomPixels;
+        previousHeight = rect.height;
+        update(rect);
+        if (follow) instance.scrollToEnd({ behavior: "instant" });
+      });
+    },
+    onChange: instance => {
+      setShowJump(initialScroll.current && !instance.isAtEnd());
+    },
+  });
+
+  useLayoutEffect(() => {
+    if (inset.follow && initialScroll.current) virtual.scrollToEnd({ behavior: "instant" });
+  }, [inset, virtual]);
+
+  // A new send shows its row: the feed follows it to the end.
+  const sent = useRef(sends.length);
+  useLayoutEffect(() => {
+    const grew = sends.length > sent.current;
+    sent.current = sends.length;
+    if (grew && initialScroll.current) virtual.scrollToEnd({ behavior: "instant" });
+  }, [sends.length, virtual]);
+
+  useLayoutEffect(() => {
+    if (initialScroll.current || !rows.length) return;
+    initialScroll.current = true;
+    virtual.scrollToEnd({ behavior: "instant" });
+  }, [rows.length, virtual]);
+
+  const latest = state.latestMessage ?? 0;
+  useLayoutEffect(() => {
+    if (!showJump) setSeenThrough(previous => Math.max(previous, latest));
+  }, [latest, showJump]);
+
+  const nearTop = (virtual.scrollOffset ?? 0) <= nearTopPixels;
+  const before = state.history?.before;
+  const failures = state.olderFailures ?? 0;
+  const hiddenSourcesKey = [...hidden].sort().join(",");
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current;
+    if (!anchor || before === undefined || before >= anchor.before) return;
+    olderAnchor.current = undefined;
+    const index = entries.findIndex(entry => entry.key === anchor.key);
+    if (index < 0) return;
+    const offset = virtual.getOffsetForIndex(index, "start")?.[0];
+    if (offset !== undefined) virtual.scrollToOffset(offset + anchor.offset, { behavior: "instant" });
+  }, [before, entries, virtual]);
+  const requestOlder = useEffectEvent((cursor: number) => {
+    if (cursor !== before || (viewport.current?.scrollTop ?? 0) > nearTopPixels) return;
+    autoRequestBefore.current = cursor;
+    const offset = virtual.scrollOffset ?? 0;
+    const first = virtual.getVirtualItemForOffset(offset);
+    // A same-day prepend can replace the opening divider. Anchor to its
+    // first post in that case, keeping the same position in the viewport.
+    const post = first?.index === 0 && entries[0] && "date" in entries[0]
+      ? virtual.getVirtualItems().find(item => item.index === 1)
+      : undefined;
+    olderAnchor.current = post ? { before: cursor, key: entries[post.index].key, offset: offset - post.start } : undefined;
+    void state.loadOlder();
+  });
+
+  // A new trip to the top or a filter change starts a fresh batch. A save
+  // acknowledgement can recreate the set while keeping the same filters.
+  useEffect(() => { setAutoRemaining(autoLoadPages); }, [hiddenSourcesKey, nearTop]);
+
+  useEffect(() => {
+    const atTop = nearTop && (viewport.current?.scrollTop ?? 0) <= nearTopPixels;
+    const requestedBefore = autoRequestBefore.current;
+    if (before !== undefined && requestedBefore !== undefined && before < requestedBefore) {
+      autoRequestBefore.current = undefined;
+      if (atTop) {
+        // Count fetched pages, including pages that only add to a loaded post.
+        setAutoRemaining(remaining => remaining - 1);
+        return;
+      }
+    }
+    if (!atTop || before === undefined || !state.history?.older || state.loadingOlder || autoRemaining === 0) return;
+    if (failures === 0) { requestOlder(before); return; }
+    const retry = window.setTimeout(() => requestOlder(before), 1000 * 2 ** Math.min(failures - 1, 3));
+    return () => window.clearTimeout(retry);
+  }, [nearTop, before, state.history?.older, state.loadingOlder, failures, autoRemaining, hiddenSourcesKey]);
+
+  const olderPaused = nearTop && state.history?.older && !state.loadingOlder && autoRemaining === 0;
+  function continueOlder() {
+    if (olderPaused && (viewport.current?.scrollTop ?? 0) <= nearTopPixels) setAutoRemaining(autoLoadPages);
+  }
+
+  const setOpen = useCallback((key: string, open: boolean) => {
+    setExpandedSections(current => {
+      if (current.has(key) === open) return current;
+      const next = new Set(current);
+      if (open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const expansion = useMemo(() => ({ expandedSections, setOpen, expandedCard, setExpandedCard }), [expandedSections, setOpen, expandedCard]);
+
+  if (!state.history) return state.initialError
+    ? <div className="history-notice" role="alert">History could not be loaded. <Button appearance="compact" variant="link" onClick={state.retryInitial}>Retry</Button></div>
+    : <p className="history-muted" role="status">Loading conversation…</p>;
+
+  const empty = !rows.length && <p className="history-muted">{hidden.size
+    ? "No messages in the loaded history match your filters."
+    : "No messages are available yet."}</p>;
+  return <div className="conversation-timeline" style={{ "--conversation-composer-height": `${inset.height}px` } as CSSProperties}>
+    {state.reconnecting && <p className="history-notice" role="status">Live updates disconnected. Reconnecting…</p>}
+    {(state.forwardError || state.streamClosed) && <div className="history-notice" role="alert">
+      {state.forwardError ? "New events could not be loaded." : "Live updates disconnected."} <Button appearance="compact" variant="link" onClick={() => void state.retryForward()}>Retry</Button>
+    </div>}
+    {state.history.floor > 0 && <p className="history-notice">Earlier events expired from history.</p>}
+    <div className="history-scroll-area">
+      {olderPaused && <div className="history-older-action">
+        {empty}
+        <Button appearance="compact" variant="secondary" onClick={() => {
+          viewport.current?.focus({ preventScroll: true });
+          continueOlder();
+        }}>Show earlier messages</Button>
+      </div>}
+      <div className="history-viewport" tabIndex={0} role="region" aria-label="Conversation events" ref={viewport}
+        onWheel={event => { if (event.deltaY < 0) continueOlder(); }}
+        onKeyDown={event => {
+          if (event.target === event.currentTarget && ["ArrowUp", "PageUp", "Home"].includes(event.key)) continueOlder();
+        }}
+        onTouchStart={event => { touchStart.current = event.touches[0]?.clientY; }}
+        onTouchMove={event => {
+          if (touchStart.current !== undefined && (event.touches[0]?.clientY ?? 0) > touchStart.current + 16) continueOlder();
+        }}>
+        {!olderPaused && empty}
+        <ol className="history-virtual-list" style={{ height: virtual.getTotalSize() }}>
+          {virtual.getVirtualItems().map(item => {
+            const entry = entries[item.index];
+            const position = { transform: `translateY(${item.start}px)` };
+            if ("date" in entry) return <li key={item.key} role="presentation" data-history-day="" data-index={item.index}
+              ref={virtual.measureElement} className="history-virtual-row" style={position}>
+              <div className="history-date-divider"><DateTime value={entry.date} style="calendar-day" /></div>
+            </li>;
+            const { row } = entry;
+            return <li key={item.key} data-index={item.index} data-seq={row.seq} ref={virtual.measureElement}
+              aria-posinset={entry.position} aria-setsize={rows.length}
+              className="history-virtual-row" style={position}
+              onFocusCapture={() => setFocused(row.key)}
+              onBlurCapture={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setFocused(undefined);
+              }}>
+              <HistoryRowContent row={row} sandbox={sandbox} active={active} expansion={expansion} pair={pair}
+                ownerAvatar={ownerAvatar} agents={agents} viewport={viewport} />
+            </li>;
+          })}
+        </ol>
+      </div>
+      {nearTop && (failures > 0 || state.loadingOlder) && <p className="history-older-notice" role="status">
+          {failures ? "Older events could not be loaded. Retrying…" : "Loading older events…"}
+        </p>}
+      {showJump && rows.length > 0 && <JumpToLatest hasNewMessages={latest > seenThrough} onJump={() => {
+        viewport.current?.focus({ preventScroll: true });
+        virtual.scrollToEnd({ behavior: "instant" });
+      }} />}
+    </div>
+  </div>;
+}

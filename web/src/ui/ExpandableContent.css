@@ -1,0 +1,10 @@
+.ui-expandable-content { min-width: 0; }
+.ui-expandable-preview[data-expanded="false"] {
+  max-block-size: var(--expandable-preview-height, 8lh);
+  overflow: clip;
+}
+.ui-expandable-body { display: flow-root; }
+.ui-expandable-content > .ui-button[data-appearance="editor"] { margin-top: .25rem; }
+.ui-expandable-preview[data-expanded="false"][data-overflowing="true"] {
+  mask-image: linear-gradient(to bottom, currentColor calc(100% - .65em), transparent);
+}
