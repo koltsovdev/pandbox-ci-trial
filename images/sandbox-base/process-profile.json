@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "sandbox-user-v1",
+  "user": "sandbox",
+  "uid": 1000,
+  "gid": 1000,
+  "groups": [],
+  "home": "/home/sandbox",
+  "shell": "/bin/bash",
+  "login_shell": "/opt/pandbox/runtime/bin/bash",
+  "path": "/opt/pandbox/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  "locale": "C.UTF-8",
+  "environment": {
+    "CODEX_HOME": "/home/sandbox/.codex",
+    "TMPDIR": "/workspace/.pandbox-tmp"
+  }
+}

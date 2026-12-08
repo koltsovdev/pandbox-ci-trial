@@ -1,0 +1,13 @@
+.sandbox-limits { padding: .9rem 1rem; }
+.sandbox-limits form { display: grid; gap: .7rem; }
+.sandbox-limits p { margin: 0; }
+.sandbox-limits-state, .sandbox-limits-result { font-size: .84rem; }
+.sandbox-limits-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
+.sandbox-limit-hint, .sandbox-limits-warnings { color: var(--color-secondary); font-size: .8rem; line-height: 1.45; }
+.sandbox-limits-warnings { display: grid; gap: .25rem; border-inline-start: 2px solid var(--color-warning); padding-inline-start: .6rem; }
+.sandbox-limits-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.sandbox-limits-result ul { margin: .35rem 0 0; padding-inline-start: 1.3rem; }
+.sandbox-limits-error { color: var(--color-danger); font-size: .84rem; }
+@media (max-width: 450px) {
+  .sandbox-limits-fields { grid-template-columns: minmax(0, 1fr); }
+}

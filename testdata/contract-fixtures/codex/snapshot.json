@@ -1,0 +1,89 @@
+{
+  "conversation": {
+    "id": "000000000000000000000000c0de0001",
+    "session_id": "sandbox-1",
+    "status": "active",
+    "state_seq": 15,
+    "event_seq": 15,
+    "created_at": "2026-11-06T10:00:00Z",
+    "updated_at": "2026-11-06T10:00:01.5Z",
+    "idle_seconds": 900,
+    "participants": [
+      {
+        "role": "primary",
+        "agent": {
+          "kind": "codex",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "service_tier": "fast"
+        },
+        "native_conversation_id": "thread-1",
+        "state": "ready",
+        "generation": 1,
+        "execution_id": "exec-1",
+        "stream": {
+          "runtime_incarnation": "runtime-1",
+          "state": "attached",
+          "since": "2026-11-06T10:00:01.5Z"
+        },
+        "active_tools": [],
+        "background_tasks": [],
+        "busy": [],
+        "inbox": [],
+        "operations": [],
+        "context": {
+          "model": "gpt-6.1-sol",
+          "used": 47,
+          "window": 258400,
+          "threshold": null,
+          "percentage_base": "window",
+          "limit": 258400,
+          "percentage": 0
+        },
+        "selection": {
+          "generation": 1,
+          "execution_id": "exec-1",
+          "model": "gpt-6.1-sol",
+          "effort": "high",
+          "service_tier": "fast",
+          "confirmed": [
+            "model",
+            "effort"
+          ]
+        },
+        "process": {
+          "generation": 1,
+          "execution_id": "exec-1",
+          "cli_version": "0.167.0",
+          "started_at": "2026-11-06T10:00:01Z"
+        },
+        "last_turn": {
+          "turn_id": "turn-1",
+          "generation": 1,
+          "kind": "user",
+          "status": "completed",
+          "selection": {
+            "model": "gpt-6.1-sol",
+            "effort": "high",
+            "service_tier": "fast"
+          },
+          "usage": {
+            "input_tokens": 40,
+            "cached_input_tokens": 8,
+            "output_tokens": 7,
+            "reasoning_output_tokens": 2
+          }
+        },
+        "usage_totals": {
+          "usage": {
+            "input_tokens": 40,
+            "cached_input_tokens": 8,
+            "output_tokens": 7,
+            "reasoning_output_tokens": 2
+          },
+          "incomplete": []
+        }
+      }
+    ]
+  }
+}
