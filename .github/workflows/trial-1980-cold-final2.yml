@@ -1,0 +1,204 @@
+name: Trial 1980 cold install with the shipped Default pins
+
+# The public cold-install job of GitLab 44d94003, unchanged, on that
+# commit's pandbox/ tree: two native legs, api.github.com denied to the job's
+# own Docker Engine, a sandbox on Default with the shipped versions.
+on:
+  push:
+    branches: [diag/1980-cold-final2]
+
+permissions:
+  contents: read
+
+jobs:
+  service-cold-pull:
+    name: Service image cold pull (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    # Measured on these runners: the amd64 image build takes about 4 minutes
+    # and a clean signed install with Default about 4; this job adds the source
+    # build, Default, a sandbox on Default and one MongoDB pull, about 10
+    # minutes in all. The installer stops itself at 12 minutes.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install from source without api.github.com, open a sandbox on Default and one with a service image the Worker downloaded
+        shell: bash
+        env:
+          PROJECT: pandbox-ci-cold
+          STATE: /var/lib/pandbox-ci-cold
+          ENGINE: /var/lib/pandbox-ci-engine
+          PORT: '18080'
+          MONGO: 7.0.29
+          PLATFORM: ${{ matrix.platform }}
+          MACHINE: ${{ matrix.machine }}
+          # The Engine's resolver: a /32 on a dummy interface, which containers
+          # reach through their gateway. Docker drops loopback resolvers.
+          SINKHOLE: 198.18.53.53
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          base="http://127.0.0.1:$PORT"
+          # The release asset a locked GitHub CLI install downloads on this
+          # platform, from the shipped lock.
+          asset=$(sed -n 's/^url = "\(https:\/\/github\.com\/[^"]*\)"$/\1/p' "internal/tools/defaultpins/${PLATFORM/\//-}/github-cli/mise.lock")
+          test -n "$asset"
+          # api.github.com is denied to this run's Engine for the whole run:
+          # every container resolves through a forwarder that answers NXDOMAIN
+          # for that name and passes other queries to the runner's resolver.
+          sudo ip link add pandbox-dns type dummy
+          sudo ip address add "$SINKHOLE/32" dev pandbox-dns
+          sudo ip link set pandbox-dns up
+          sudo python3 -I deploy/ci_dns_sinkhole.py serve --listen "$SINKHOLE" --deny api.github.com \
+            --log "$RUNNER_TEMP/dns-denied.jsonl" >"$RUNNER_TEMP/dns-sinkhole.log" 2>&1 </dev/null &
+          for attempt in $(seq 30); do python3 -I deploy/ci_dns_sinkhole.py query --server "$SINKHOLE" github.com >/dev/null && break; sleep 1; done
+          python3 -I deploy/ci_dns_sinkhole.py query --server "$SINKHOLE" api.github.com | jq -e '.rcode == "NXDOMAIN"'
+          python3 -I deploy/ci_dns_sinkhole.py query --server "$SINKHOLE" github.com | jq -e '.rcode == "NOERROR" and .answers > 0'
+          # An empty Engine that belongs to this run, as in the release
+          # acceptance: no images, no registry credentials, MTU 1400; and the
+          # resolver above.
+          sudo install -d -m 0700 "$ENGINE"
+          jq -n --arg dns "$SINKHOLE" '{dns: [$dns]}' | sudo tee "$ENGINE/daemon.json" >/dev/null
+          sudo systemctl stop docker.socket docker.service
+          sudo dockerd --config-file "$ENGINE/daemon.json" --mtu 1400 --data-root "$ENGINE/data" \
+            --exec-root "$ENGINE/exec" --pidfile "$ENGINE/dockerd.pid" >"$RUNNER_TEMP/dockerd.log" 2>&1 </dev/null &
+          # Bounded read-only captures, on success and on failure: the
+          # runner's own anonymous core rate limit (no authorization header;
+          # the Engine cannot reach api.github.com), and before dockerd stops,
+          # the reduced Default state and the Worker's catalog and unit events,
+          # printed by field allowlist.
+          core_rate_limit() {
+            timeout 15 curl -q --connect-timeout 5 --max-time 10 -fsS https://api.github.com/rate_limit |
+              jq -c '.resources.core | {limit, remaining, reset_utc: (.reset | todate)}' || echo '{"error":"unavailable"}'
+          }
+          capture() {
+            echo "::group::Default capture (exit status $1)"
+            echo "utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) runner=$RUNNER_NAME core_rate_limit_host=$(core_rate_limit)"
+            manager=$(timeout 10 sudo docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=pandbox || true)
+            worker=$(timeout 10 sudo docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=tool-worker || true)
+            if [ -n "$manager" ]; then
+              printf 'tools_status='
+              timeout 30 sudo docker exec "$manager" /app/pandbox tools status --output json 2>/dev/null | jq -c '
+                def safe: if type == "string" then (if test("://") then "[url]" else .[0:200] end) else . end;
+                {status, requested_revision, completed_revision,
+                 default_preparation: (.default_preparation // {} | {state, stage, reason_code, reason: (.reason | safe), attempt, next_attempt_at, source}),
+                 targets: [(.targets // [])[] | {tool, version, status, stage,
+                   last_failure: (if .last_failure then (.last_failure | {class, code, stage, source}) else null end)}]}' || echo '{"error":"unavailable"}'
+            fi
+            if [ -n "$worker" ]; then
+              echo "worker_events:"
+              timeout 30 sudo docker logs "$worker" 2>&1 | jq -Rc '
+                fromjson? | objects
+                | select(.event | IN("catalog_attempt_started", "catalog_attempt_result", "catalog_failure_published", "catalog_refresh_completed",
+                    "catalog_publication_unresolved", "tool_unit_failed", "tool_unit_input_frozen", "tool_unit_installed", "tool_unit_verified",
+                    "environment_profile_preparation_failed", "tool_worker_operation"))
+                | with_entries(select(.key | IN("time", "event", "outcome", "component_id", "tool", "version", "backend", "stage", "mise_stage",
+                    "attempt", "http_status", "error_code", "code", "failure_class", "source", "retryable", "retry", "next_retry_at",
+                    "exit_code", "timed_out", "mise_failure_kind", "mise_lock_issue", "operation", "duration_ms")))
+                | map_values(if type == "string" then (if test("://") then "[url]" else .[0:80] end)
+                    elif type == "object" or type == "array" then "[omitted]" else . end)' | tail -n 60 || true
+            fi
+            echo "denial=$(denial)"
+            echo "::endgroup::"
+          }
+          # The denial as this Engine's containers see it, from the Worker's
+          # network and from the default bridge where tool units install:
+          # api.github.com must not resolve, and the release asset must still
+          # download. Printed by field only.
+          denial() {
+            worker=$(timeout 10 sudo docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=tool-worker || true)
+            if [ -z "$worker" ]; then echo '{"error":"no worker container"}'; return; fi
+            image=$(timeout 10 sudo docker inspect --format '{{.Image}}' "$worker" || true)
+            probe='const dns = require("dns").promises; (async () => { const out = {};
+              try { await dns.lookup("api.github.com"); out.api_github_com = "resolved" } catch (e) { out.api_github_com = e.code || "error" }
+              try { const r = await fetch(process.argv[1], {headers: {Range: "bytes=0-1023"}, signal: AbortSignal.timeout(20000)});
+                out.asset_status = r.status; out.asset_bytes = (await r.arrayBuffer()).byteLength }
+              catch (e) { out.asset_error = (e.cause && e.cause.code) || e.name }
+              console.log(JSON.stringify(out)) })()'
+            on_worker=$(timeout 45 sudo docker exec "$worker" node -e "$probe" "$asset" 2>/dev/null | tail -n 1)
+            on_bridge=$(timeout 60 sudo docker run --rm --pull never --network bridge --entrypoint node "$image" -e "$probe" "$asset" 2>/dev/null | tail -n 1)
+            queries=$(jq -sc --arg host "$SINKHOLE" '{total: length, from_containers: (map(select(.client != $host)) | length)}' \
+              "$RUNNER_TEMP/dns-denied.jsonl" 2>/dev/null || echo '{"error":"unavailable"}')
+            jq -nc --arg worker "$on_worker" --arg bridge "$on_bridge" --argjson queries "$queries" '
+              def probe: (fromjson? // {}) | objects | with_entries(select(.key | IN("api_github_com", "asset_status", "asset_bytes", "asset_error")));
+              ($worker | probe) as $w | ($bridge | probe) as $b
+              | {api_github_com_denied_worker_network: ($w.api_github_com == "ENOTFOUND"),
+                 api_github_com_denied_default_bridge: ($b.api_github_com == "ENOTFOUND"),
+                 release_asset_download_worker_network: ($w.asset_status == 206 and $w.asset_bytes == 1024),
+                 release_asset_download_default_bridge: ($b.asset_status == 206 and $b.asset_bytes == 1024),
+                 worker_network: $w, default_bridge: $b, sinkhole_denied_queries: $queries}'
+          }
+          echo "utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) core_rate_limit_before_install=$(core_rate_limit)"
+          finish() {
+            status=$?
+            capture "$status" || true
+            if [ "$status" != 0 ]; then
+              sudo docker ps --all --format '{{.Names}} {{.Status}}' || true
+              tail -n 40 "$RUNNER_TEMP/dockerd.log" || true
+            fi
+            sudo kill "$(sudo cat "$ENGINE/dockerd.pid")" || true
+            exit "$status"
+          }
+          trap finish EXIT
+          for attempt in $(seq 60); do sudo docker info >/dev/null 2>&1 && break; sleep 1; done
+          sudo docker info --format 'engine={{.ServerVersion}} cgroup={{.CgroupVersion}} images={{.Images}} containers={{.Containers}}'
+          test "$(sudo docker info --format '{{.Images}}/{{.Containers}}')" = 0/0
+          # The public source instruction: a protected copy of the example
+          # configuration and the installer under sudo.
+          config="$RUNNER_TEMP/pandbox.json"
+          jq --arg project "$PROJECT" --arg state "$STATE" --arg url "$base" --argjson port "$PORT" \
+            '.project_name = $project | .state_dir = $state | .public_url = $url | .bind_address = "127.0.0.1"
+             | .port = $port | .bootstrap_owner = "ci-owner" | .tls_mode = "edge" | .docker_config_dir = ""' \
+            deploy/config.example.json >"$config"
+          chmod 0600 "$config"
+          started=$SECONDS
+          sudo --preserve-env=DOCKER_CONTEXT ./deploy/install.sh --config-file "$config" >"$RUNNER_TEMP/install.out"
+          echo "install_seconds=$((SECONDS - started))"
+          password=$(sed -n 's/^Temporary password: //p' "$RUNNER_TEMP/install.out")
+          test -n "$password"
+          echo "::add-mask::$password"
+          grep -v '^Temporary password:' "$RUNNER_TEMP/install.out"
+          # The owner's first sign-in, as the browser does it.
+          jar="$RUNNER_TEMP/cookies"
+          install -m 0600 /dev/null "$jar"
+          jq -cn --arg password "$password" '{username: "ci-owner", password: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/login" | jq -e '.next_action == "set_password"' >/dev/null
+          chosen="ci cold pull $(openssl rand -hex 16)"
+          echo "::add-mask::$chosen"
+          jq -cn --arg password "$chosen" '{password: $password, confirmation: $password}' |
+            curl --connect-timeout 2 --max-time 10 -fsS -b "$jar" -c "$jar" -H 'Content-Type: application/json' -H "Origin: $base" \
+              --data @- "$base/api/v1/auth/password" | jq -e '.next_action == "authenticated"' >/dev/null
+          denied=$(denial)
+          echo "denial=$denied"
+          jq -e 'all(.api_github_com_denied_worker_network, .api_github_com_denied_default_bridge,
+            .release_asset_download_worker_network, .release_asset_download_default_bridge; .)' <<<"$denied" >/dev/null
+          # The real public POST of a sandbox on Default: a usable workspace,
+          # the four tool versions and the stored frozen digests, compared with
+          # the selections and bundled frozen inputs this tree ships.
+          go run ./cmd/pandbox-default-pins digests >"$RUNNER_TEMP/default-pins.jsonl"
+          started=$SECONDS
+          sudo python3 -B deploy/default_sandbox_smoke.py --base-url "$base" --cookie-jar "$jar" --platform "$PLATFORM" \
+            --selections "$RUNNER_TEMP/default-pins.jsonl" --project "$PROJECT"
+          echo "default_sandbox_seconds=$((SECONDS - started))"
+          # Before the profile: the Worker has no registry credentials and the
+          # digest Docker Hub lists is absent; before the sandbox: the Worker
+          # downloaded it into this Engine. Tool-less, so Default is not reused.
+          started=$SECONDS
+          sudo python3 -B deploy/service_profile_smoke.py --base-url "$base" --cookie-jar "$jar" --service mongo \
+            --version "$MONGO" --expect-hub-image --await-worker-image --cold-worker-project "$PROJECT"
+          echo "service_seconds=$((SECONDS - started))"

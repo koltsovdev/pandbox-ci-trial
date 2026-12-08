@@ -1,0 +1,79 @@
+{
+  "conversation": {
+    "id": "000000000000000000000000c0de0001",
+    "session_id": "sandbox-1",
+    "status": "active",
+    "state_seq": 14,
+    "event_seq": 14,
+    "created_at": "2026-11-06T10:00:00Z",
+    "updated_at": "2026-11-06T10:00:01.5Z",
+    "idle_seconds": 900,
+    "participants": [
+      {
+        "role": "primary",
+        "agent": {
+          "kind": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        },
+        "native_conversation_id": "00000002-0000-4000-8000-000000000002",
+        "state": "ready",
+        "generation": 1,
+        "execution_id": "exec-1",
+        "stream": {
+          "runtime_incarnation": "runtime-1",
+          "state": "attached",
+          "since": "2026-11-06T10:00:01.5Z"
+        },
+        "active_tools": [],
+        "background_tasks": [],
+        "busy": [],
+        "inbox": [],
+        "operations": [],
+        "selection": {
+          "generation": 1,
+          "execution_id": "exec-1",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "confirmed": [
+            "model"
+          ]
+        },
+        "process": {
+          "generation": 1,
+          "execution_id": "exec-1",
+          "cli_version": "2.1.319",
+          "started_at": "2026-11-06T10:00:01Z"
+        },
+        "last_turn": {
+          "turn_id": "init-1",
+          "generation": 1,
+          "kind": "user",
+          "status": "completed",
+          "selection": {
+            "model": "claude-opus-5-5",
+            "effort": "high"
+          },
+          "duration_ms": 1200,
+          "usage": {
+            "input_tokens": 24,
+            "cached_input_tokens": 300,
+            "cache_creation_input_tokens": 12,
+            "output_tokens": 10,
+            "cost_usd": 0.01
+          }
+        },
+        "usage_totals": {
+          "usage": {
+            "input_tokens": 24,
+            "cached_input_tokens": 300,
+            "cache_creation_input_tokens": 12,
+            "output_tokens": 10,
+            "cost_usd": 0.01
+          },
+          "incomplete": []
+        }
+      }
+    ]
+  }
+}
