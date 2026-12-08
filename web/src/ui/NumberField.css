@@ -1,0 +1,10 @@
+.ui-number-field {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  color: var(--color-secondary);
+  font-size: .8rem;
+}
+
+.account-number-input::-webkit-inner-spin-button,
+.account-number-input::-webkit-outer-spin-button { appearance: none; margin: 0; }
