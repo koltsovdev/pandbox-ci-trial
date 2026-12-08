@@ -1,0 +1,136 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/openai"
+)
+
+const (
+	openAICredentialKind  = "openai"
+	openAICredentialName  = "default"
+	voiceTranscriptPath   = "/api/v1/voice/transcriptions"
+	openAICheckTimeout    = 15 * time.Second
+	openAIResponseTimeout = 60 * time.Second
+	maxGlobalVoiceJobs    = 4
+)
+
+type openAITranscriber interface {
+	CheckKey(context.Context, string) (openai.KeyCheck, error)
+	Transcribe(context.Context, string, openai.Audio) (openai.Transcript, error)
+}
+
+type openAICredentials interface {
+	Put(context.Context, string, string, string, []byte) (credentials.Record, error)
+	Get(context.Context, string, string, string) ([]byte, error)
+}
+
+// voiceAPI owns the per-user OpenAI key and the browser-only transcription
+// endpoint. The key never reaches a Sandbox; audio and text are never stored
+// or logged.
+type voiceAPI struct {
+	auth        authAPI
+	credentials openAICredentials
+	openai      openAITranscriber
+	slots       *voiceSlots
+}
+
+func (api voiceAPI) register(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /api/v1/integrations/openai", api.auth.mutation(api.auth.requireOwner(api.connect)))
+	mux.HandleFunc("POST "+voiceTranscriptPath, api.auth.ownerBrowserMutation(api.transcribe))
+}
+
+func (api voiceAPI) connect(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	var input struct {
+		Key string `json:"key"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	check, failure := api.checkAndSave(r, owner.ID, input.Key)
+	if failure != nil {
+		failure.write(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"connected": true, "check": check})
+}
+
+// checkAndSave saves a key only after OpenAI recognized it (200 or 403).
+func (api voiceAPI) checkAndSave(r *http.Request, ownerID, key string) (openai.KeyCheck, *apiFailure) {
+	if !openai.ValidKey(key) {
+		return "", errInvalidOpenAIKey
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), openAICheckTimeout)
+	defer cancel()
+	check, err := api.openai.CheckKey(ctx, key)
+	if err != nil {
+		return "", keyCheckFailure(r, err)
+	}
+	if _, err := api.credentials.Put(r.Context(), ownerID, openAICredentialKind, openAICredentialName, []byte(key)); err != nil {
+		logRequestError(r, "save OpenAI key", err)
+		return "", errOpenAIKeyNotSaved
+	}
+	return check, nil
+}
+
+func (api voiceAPI) transcribe(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	text, failure := api.transcription(w, r, principal.Owner.ID)
+	if failure != nil {
+		failure.write(w)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+}
+
+// transcription admits the owner without queueing, then reads the upload and
+// forwards it once.
+func (api voiceAPI) transcription(w http.ResponseWriter, r *http.Request, ownerID string) (string, *apiFailure) {
+	if !api.slots.acquire(ownerID) {
+		return "", errTranscriptionBusy
+	}
+	defer api.slots.release(ownerID)
+	key, failure := api.ownerKey(r, ownerID)
+	if failure != nil {
+		return "", failure
+	}
+	audio, failure := readVoiceUpload(w, r)
+	if failure != nil {
+		return "", failure
+	}
+	return api.recognize(r, key, audio)
+}
+
+func (api voiceAPI) ownerKey(r *http.Request, ownerID string) ([]byte, *apiFailure) {
+	key, err := api.credentials.Get(r.Context(), ownerID, openAICredentialKind, openAICredentialName)
+	if errors.Is(err, credentials.ErrNotFound) {
+		return nil, errOpenAINotConnected
+	}
+	if err != nil {
+		logRequestError(r, "load OpenAI key", err)
+		return nil, errVoiceUnavailable
+	}
+	return key, nil
+}
+
+// recognize has its own OpenAI deadline; the request context also ends on a
+// client disconnect or Manager shutdown. There is no retry.
+func (api voiceAPI) recognize(r *http.Request, key []byte, audio openai.Audio) (string, *apiFailure) {
+	ctx, cancel := context.WithTimeout(r.Context(), openAIResponseTimeout)
+	defer cancel()
+	observation := startTranscriptionObservation(audio)
+	transcript, err := api.openai.Transcribe(ctx, string(key), audio)
+	observation.finish(transcript, err).log(r)
+	if err != nil {
+		return "", transcriptionFailure(err)
+	}
+	if !hasVisibleText(transcript.Text) {
+		return "", errTranscriptionEmpty
+	}
+	return transcript.Text, nil
+}
