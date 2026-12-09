@@ -1,0 +1,97 @@
+name: Notice evidence
+
+# Builds the four public release images natively from the product commit (this commit's parent) with the
+# production release builder and reports each image's third-party notice and the installer's notice against
+# the notice file of the product commit.
+# No images, installer, raw file contents or release assets are published. The job's own log and one small
+# JSON report artifact are uploaded to this run. No tag, release, signing, key, registry push or token.
+
+on:
+  push:
+    branches: [diag/notice-evidence]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notice-evidence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  evidence:
+    name: Notice evidence (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PRODUCT_TREE: 8a03ab686ca1baa5b3c25c9c9998bd5a5ab66b84
+      RELEASE_VERSION: v0.1.2
+      SCRIPT_PATH: .github/evidence/notice_evidence.py
+      WORKFLOW_PATH: .github/workflows/notice-evidence.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the wrapper and check out the product commit
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          test "$GITHUB_REPOSITORY" = koltsovdev/pandbox-ci-trial
+          test "$GITHUB_REF" = refs/heads/diag/notice-evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git diff --no-renames --name-status HEAD^ HEAD)" = "$(printf 'A\t%s\nA\t%s' "$SCRIPT_PATH" "$WORKFLOW_PATH")"
+          test "$(git rev-parse 'HEAD^^{tree}')" = "$PRODUCT_TREE"
+          script_blob=$(git rev-parse "HEAD:$SCRIPT_PATH")
+          mkdir -m 700 "$RUNNER_TEMP/evidence"
+          git cat-file blob "$script_blob" > "$RUNNER_TEMP/evidence/notice_evidence.py"
+          git -c advice.detachedHead=false checkout --detach HEAD^
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE"
+          test "$(git hash-object "$RUNNER_TEMP/evidence/notice_evidence.py")" = "$script_blob"
+          printf 'evidence step=guard count=2 product=%s tree=%s script_blob=%s\n' "$(git rev-parse HEAD)" "$PRODUCT_TREE" "$script_blob"
+      - id: buildkit
+        run: printf 'image=%s\n' "$(python3 -B deploy/release.py buildkit-image)" >> "$GITHUB_OUTPUT"
+      - id: builder
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+          driver-opts: image=${{ steps.buildkit.outputs.image }}
+      - name: Build from the product commit and report
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILDER: ${{ steps.builder.outputs.name }}
+        run: |
+          python3 -B "$RUNNER_TEMP/evidence/notice_evidence.py" --repo "$GITHUB_WORKSPACE" \
+            --platform "$PLATFORM" --builder "$BUILDER" --product-tree "$PRODUCT_TREE" \
+            --version "$RELEASE_VERSION" \
+            --work "$RUNNER_TEMP/work" --report "$RUNNER_TEMP/report/report.json"
+      - name: Check the report
+        run: |
+          python3 -I - "$RUNNER_TEMP/report/report.json" <<'EOF'
+          import json, sys
+          expected = ["environment", "candidate", "build", "leaves", "notices", "installer", "report"]
+          report = json.load(open(sys.argv[1]))
+          ok = (report["complete"] is True and not report["failures"]
+                and report["steps_expected"] == expected and report["steps_ran"] == expected)
+          print(f"evidence report-check steps={len(report['steps_ran'])} failures={len(report['failures'])} ok={ok}")
+          sys.exit(0 if ok else 1)
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notice-evidence-${{ matrix.machine }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report/report.json
+          if-no-files-found: error
+          retention-days: 14
