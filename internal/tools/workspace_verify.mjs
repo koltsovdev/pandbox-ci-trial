@@ -33,18 +33,19 @@ export const goFixture = {
  'native.go': 'package main\n/*\n#include <stdlib.h>\n*/\nimport "C"\nfunc nativeAbs(n int) int { return int(C.abs(C.int(n))) }\n',
  'main_test.go': 'package main\nimport "testing"\nfunc TestNative(t *testing.T) { if nativeAbs(-7) != 7 { t.Fatal("native libc call failed") } }\n',
 };
-export function installedRecord(check,records) {
+export function installedRecord(check,records,root='/opt/pandbox/environment') {
  if (!check.backend || !check.version) throw new Error('installation check requires frozen backend and version');
  const record=records.find(record=>record.id===check.id && record.backend===check.backend && record.version===check.version);
- if (!record || !record.path.startsWith('/opt/pandbox/environment/data/installs/') || resolve(record.path)!==record.path) throw new Error('frozen installation metadata does not match');
+ if (!record || !record.path.startsWith(root+'/data/installs/') || resolve(record.path)!==record.path) throw new Error('frozen installation metadata does not match');
  return record;
 }
-function installation(check,profile) {
- const record=installedRecord(check,JSON.parse(readFileSync('/opt/pandbox/environment/installed.json','utf8')));
+function installation(check,profile,unit) {
+ const root=unit || '/opt/pandbox/environment';
+ const record=installedRecord(check,JSON.parse(readFileSync(join(root,'installed.json'),'utf8')),root);
  const metadata=statSync(record.path);
  if (!metadata.isDirectory() || metadata.uid!==0 || metadata.mode&0o022) throw new Error('installation is not immutable');
  accessSync(record.path,constants.R_OK|constants.X_OK);
- const activated=profile.path.split(':').filter(path=>path===record.path || path.startsWith(record.path+'/'));
+ const activated=profile.path.split(':').filter(path=>unit ? path===join(unit,'bin') : path===record.path || path.startsWith(record.path+'/'));
  if (!activated.length) throw new Error('installation is not activated');
  for (const path of activated) accessSync(path,constants.R_OK|constants.X_OK);
  return record;
@@ -59,7 +60,7 @@ export function validateGoConfiguration(config,{platform,root,tmpdir}) {
  }
  if(tmpdir!=='/workspace/.pandbox-tmp' || (config.GOTMPDIR && config.GOTMPDIR!==tmpdir))throw goFailure('Go temporary directory is not executable private scratch','workspace_go_scratch_invalid');
 }
-function verifyGo(check, profile, deadline) {
+function verifyGo(check, profile, deadline, unit) {
  const started=Date.now(), steps=[];
  const offline={...process.env,GOPROXY:'off',GOSUMDB:'off',GOTOOLCHAIN:'local',GOFLAGS:''};
  let stage='identity';
@@ -74,8 +75,8 @@ function verifyGo(check, profile, deadline) {
  let directory;
  try {
   if(process.getuid()!==1000)throw new Error('Go workflow must run as UID 1000');
-  const record=installation(check,profile);
-  if(command('go')!==join(record.path,'bin/go'))throw new Error('Go command is not the selected installation');
+  const record=installation(check,profile,unit);
+  if(command('go')!==join(unit || record.path,'bin/go'))throw new Error('Go command is not the selected installation');
   const platform=`${process.platform}/${process.arch==='x64'?'amd64':process.arch}`;
   if(run(['go','version'])!==`go version go${check.version} ${platform}`)throw goFailure('Go version or native platform differs from frozen selection','workspace_go_version_mismatch');
   steps.push(stage);stage='configuration';
@@ -109,13 +110,13 @@ function pythonStageRunner(deadline) {
   catch(error){throw pythonFailure(`Python ${stage} check failed`,error.infrastructure?'workspace_python_timeout':reasonCode,error.infrastructure===true);}
  };
 }
-function verifyPythonInterpreter(check, profile, run) {
+function verifyPythonInterpreter(check, profile, run, unit) {
  if(process.getuid()!==1000)throw pythonFailure('Python verification requires UID 1000','workspace_python_identity_invalid');
  if(!process.env.TMPDIR || !existsSync(process.env.TMPDIR) || process.env.TMPDIR!=='/workspace/.pandbox-tmp')throw pythonFailure('Python verification requires the configured writable temporary directory','workspace_python_scratch_invalid');
- const record=installation(check,profile);
+ const record=installation(check,profile,unit);
  for(const name of ['python','python3']){
   const path=command(name);
-  if(!path || !resolve(path).startsWith(record.path+'/'))throw pythonFailure(`${name} is not from the selected Python installation`,'workspace_python_interpreter_missing');
+  if(!path || !(unit ? path===join(unit,'bin',name) : resolve(path).startsWith(record.path+'/')))throw pythonFailure(`${name} is not from the selected Python installation`,'workspace_python_interpreter_missing');
   if(run([name,'--version'],process.cwd(),'interpreter','workspace_python_interpreter_failed')!==`Python ${check.version}`)throw pythonFailure(`${name} version differs from the frozen selection`,'workspace_python_version_mismatch');
  }
 }
@@ -138,9 +139,9 @@ function verifyPythonVirtualEnvironment(directory, run, steps) {
  if(run([venvPython,fixture],directory,'venv-fixture','workspace_python_venv_unavailable')!=='pandbox-python-venv-ok True')throw pythonFailure('Python virtual-environment fixture failed','workspace_python_venv_unavailable');
  steps.push('venv-fixture');
 }
-function verifyPython(check, profile, deadline) {
+function verifyPython(check, profile, deadline, unit) {
  const started=Date.now(),steps=[],run=pythonStageRunner(deadline);
- verifyPythonInterpreter(check,profile,run);
+ verifyPythonInterpreter(check,profile,run,unit);
  steps.push('identity','interpreter');
  verifyPythonPackages(run,steps);
  const directory=mkdtempSync(join(process.env.TMPDIR,'pandbox-python-'));
@@ -151,7 +152,7 @@ function verifyPython(check, profile, deadline) {
 }
 // A marker before each check names the last one started when a deadline
 // ends the verifier without its result (see process-profile-exec.mjs).
-export function verifyWorkspace(profile, checks, report = line => console.error(line)) {
+export function verifyWorkspace(profile, checks, report = line => console.error(line), unit = '') {
   if (!Array.isArray(checks) || !checks.length || checks.some(check=>!check || typeof check.id!=='string') || new Set(checks.map(check=>check.id)).size!==checks.length) {
     return {profile_digest:profile.digest,checks:[{id:'invalid-check-contract',component:'Workspace',status:'failed',reason:'workspace checks are missing, malformed or duplicated'}]};
   }
@@ -166,14 +167,14 @@ export function verifyWorkspace(profile, checks, report = line => console.error(
         if (process.getuid() !== 1000 || process.cwd() !== '/workspace/repo' || process.env.PATH !== profile.path || process.env.NODE_PATH) throw new Error('user process does not match process profile');
         for (const directory of profile.path.split(':')) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error('activation bin directory is missing');
       } else if (check.id === 'go-native-workflow') {
-        evidence=verifyGo(check,profile,deadline);
+        evidence=verifyGo(check,profile,deadline,unit);
       } else if (check.id === 'python-public-workflow') {
-        evidence=verifyPython(check,profile,deadline);
+        evidence=verifyPython(check,profile,deadline,unit);
       } else if (check.id === 'node-public-commands') {
-        installation(check,profile);
+        installation(check,profile,unit);
         for (const name of ['node', 'npm', 'npx']) {
           const path = command(name);
-          if (!path?.startsWith('/opt/pandbox/environment/data/installs/') || !path.includes(`/${check.version}/`)) throw new Error(`${name} is not from selected Node installation`);
+          if (unit ? path!==join(unit,'bin',name) : !path?.startsWith('/opt/pandbox/environment/data/installs/') || !path.includes(`/${check.version}/`)) throw new Error(`${name} is not from selected Node installation`);
         }
         if (run(['node', '--version']) !== `v${check.version}`) throw new Error('Node version differs from frozen selection');
         run(['npm', '--version']); run(['npx', '--version']);
@@ -188,7 +189,7 @@ export function verifyWorkspace(profile, checks, report = line => console.error(
           for (const argv of [['npm', 'exec', '--offline', '--', 'pandbox-local-fixture'], ['npx', '--no-install', 'pandbox-local-fixture']]) if (run(argv, directory) !== 'npm-local-ok') throw new Error('local npm executable failed');
         } finally { rmSync(directory, { recursive: true, force: true }); }
       } else if (check.id === 'playwright-public-browser') {
-        if (command('playwright') !== '/opt/pandbox/environment/browser/node_modules/.bin/playwright') throw new Error('public playwright command is unavailable');
+        if (command('playwright') !== (unit ? join(unit,'bin/playwright') : '/opt/pandbox/environment/browser/node_modules/.bin/playwright')) throw new Error('public playwright command is unavailable');
         if (run(['playwright', '--version']) !== `Version ${check.version}`) throw new Error('Playwright version differs from frozen selection');
         const directory = mkdtempSync(join(process.env.TMPDIR, 'pandbox-browser-'));
         try {
@@ -197,9 +198,10 @@ export function verifyWorkspace(profile, checks, report = line => console.error(
           if (statSync(join(directory, 'page.png')).size < 100) throw new Error('Chromium did not produce screenshot');
         } finally { rmSync(directory, { recursive: true, force: true }); }
       } else if (['installed:codex','installed:claude','installed:gitlab-cli','installed:github-cli'].includes(check.id) && check.command) {
-        installation(check,profile);
-        if (!command(check.command)?.startsWith('/opt/pandbox/environment/data/installs/')) throw new Error(`${check.command} is unavailable in installation`);
-        run([check.command, '--version']);
+        installation(check,profile,unit);
+        if (unit ? command(check.command)!==join(unit,'bin',check.command) : !command(check.command)?.startsWith('/opt/pandbox/environment/data/installs/')) throw new Error(`${check.command} is unavailable in installation`);
+        const version=run([check.command, '--version']);
+        if(unit && check.id==='installed:codex' && version!==`codex-cli ${check.version}`)throw new Error('Codex version differs from frozen selection');
         if(check.id==='installed:claude') {
           const began=Date.now();
           let output;
@@ -212,7 +214,7 @@ export function verifyWorkspace(profile, checks, report = line => console.error(
         }
       }
       else if (check.id?.startsWith('installed:') && !['installed:go','installed:node','installed:codex','installed:claude','installed:gitlab-cli','installed:github-cli','installed:python'].includes(check.id)) {
-        installation(check,profile);
+        installation(check,profile,unit);
       } else { throw goFailure('workspace check has no implemented handler','workspace_check_unimplemented'); }
       results.push({ ...check, ...evidence, status: 'verified' });
     } catch (error) {

@@ -5,13 +5,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
-// ProjectProfilePreparation consumes already-batched facts. Shared workspace
-// artifacts exclude service bindings: validate the workspace key and immutable
-// input identity, keeping the requesting profile's own fingerprint as its fence.
+// ProjectProfilePreparation reports progress resolving a profile’s tool and service versions.
 func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, catalogs map[string]ComponentCatalog, state WorkerState, now time.Time) (result environment.Profile) {
 	defer func() { result = result.PublicAt(now) }()
 	p := &environment.Preparation{ProfileRevision: profile.Revision, State: "queued", Stage: "resolving_versions", MaxAttempts: ArtifactMaxAttempts, ObservedAt: now, CatalogGenerations: map[string]int64{}}
@@ -34,12 +31,9 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 	if artifact != nil {
 		identity = append(identity, artifact.BuildKey, artifact.Generation, artifact.CycleStartedAt)
 	}
-	if profile.Work != nil {
-		identity = append(identity, profile.Work.Fence)
-	}
 	encoded, _ := json.Marshal(identity)
 	p.Identity = sha256Hex(encoded)
-	if profile.CandidateReady(now) && (artifact == nil || artifact.Status == ArtifactReady) {
+	if profile.CandidateReady(now) && (artifact == nil || artifact.Status == ArtifactReady && profile.ReadyMatches(fingerprint, artifact.LocalImage, artifact.Generation)) {
 		p.State = "ready"
 		p.Stage = "ready"
 		return profile
@@ -51,7 +45,7 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 	// imply current preparation, even when the workspace bytes happen to match.
 	// Preparation describes the target: a pending candidate, else the live definition.
 	definition := profile.TargetDefinition()
-	unresolved := profile.Desired == nil || definition.HasLatest() && !now.Before(profile.Desired.ValidUntil)
+	unresolved := profile.UnitDesired == nil || definition.HasLatest() && !now.Before(profile.UnitDesired.ValidUntil)
 	selectors := map[string]environment.Selector{}
 	for _, item := range definition.Tools {
 		selectors["tools:"+item.ID] = item.Selector
@@ -66,6 +60,8 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 	// deterministically, with failures first and the latest cooldown among
 	// failures, so an accepted Retry can schedule every failed dependency.
 	var pending *CatalogRefresh
+	var pendingSource string
+	var pendingKey ComponentCatalogKey
 	priority := func(phase string) int {
 		switch phase {
 		case CatalogFailed:
@@ -85,19 +81,29 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 				continue
 			}
 			refresh := c.ForSelector(selectors[key]).Refresh
+			if refresh.Phase == CatalogFailed && refresh.Failure != nil && refresh.Failure.Retryable {
+				refresh.Phase = CatalogRetryWait
+				if refresh.ScheduledRefreshAt != nil {
+					refresh.NextAttemptAt = refresh.ScheduledRefreshAt
+				}
+			}
 			if refresh.Phase == CatalogFailed {
 				p.CatalogGenerations[key] = refresh.Generation
 			}
 			laterCooldown := pending != nil && refresh.Phase == CatalogFailed && pending.Phase == CatalogFailed && refresh.RetryAt() != nil && (pending.RetryAt() == nil || refresh.RetryAt().After(*pending.RetryAt()))
 			if pending == nil || priority(refresh.Phase) > priority(pending.Phase) || laterCooldown {
 				pending = &refresh
+				pendingSource = catalogSourceName(c.Key)
+				pendingKey = c.Key
 			}
 		}
 	}
+	// Everything this projection waits on is a version lookup.
+	p.Lookup = true
 	if pending != nil {
-		p.MaxAttempts = DefaultCatalogRetryPolicy().MaxFailures
-		// Claims count page chunks, whereas the retry budget counts failed
-		// discovery attempts. A resumed multi-page scan is still one attempt.
+		p.Component = componentMetadata(pendingKey.ID, pendingKey.Kind).Name
+		// Claims count page chunks. A resumed multi-page scan is still one
+		// source attempt.
 		p.Attempt = pending.Failures
 		if pending.Phase == CatalogRunning || pending.Phase == CatalogQueued && pending.Attempts > 0 {
 			p.Attempt++
@@ -130,6 +136,7 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 			return profile
 		case CatalogRetryWait:
 			p.State = "retry_wait"
+			p.Source = pendingSource
 		case CatalogRunning:
 			p.State = "running"
 			if pending.LeaseUntil == nil || !now.Before(*pending.LeaseUntil) {
@@ -139,35 +146,8 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 			}
 		}
 	}
-	if work := profile.Work; work != nil && work.Phase != "idle" && matchesProfileWork(*work, unresolved, fingerprint, artifact) {
-		p.State = work.Phase
-		p.WorkFence = work.Fence
-		p.Stage = work.Stage
-		if work.IsSandboxConfirmation() {
-			p.Stage = environment.StageSandboxConfirmation
-			p.ArtifactGeneration = artifact.Generation
-		}
-		p.StageStartedAt = &work.StageStartedAt
-		p.LastProgressAt = &work.UpdatedAt
-		p.ProgressRevision = work.Fence
-		p.Attempt = work.Attempts
-		p.Reason = work.Reason
-		p.ReasonCode = work.ReasonCode
-		p.NextAttemptAt = work.NextAttemptAt
-		if work.Phase == "failed" {
-			profile.Status = "failed"
-			available := work.UpdatedAt.Add(ArtifactRetryCooldown)
-			p.RetryAvailableAt = &available
-			p.CanRetry = !profile.RetryRequested && !now.Before(available)
-		}
-		if work.Phase == "running" && (state.HeartbeatAt.IsZero() || now.Sub(state.HeartbeatAt) > 30*time.Second || !now.Before(work.LeaseUntil)) {
-			p.State = "unknown"
-			p.ReasonCode = "worker_unavailable"
-			p.Reason = "The builder is not responding; checking preparation state."
-		}
-		return profile
-	}
-	if profile.Status == "failed" && profile.Failure != "" && (unresolved || artifact != nil && artifact.Status == ArtifactReady) {
+	if profile.UnitDesired == nil && !profile.ReleaseEligible() && profile.Status == "failed" && profile.Failure != "" &&
+		(unresolved || artifact != nil && artifact.Status == ArtifactReady) {
 		p.State = "failed"
 		p.Stage = "resolving_versions"
 		if !unresolved {
@@ -184,84 +164,7 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 		p.CanRetry = !profile.RetryRequested && !now.Before(available)
 		return profile
 	}
-	if unresolved {
-		if p.State == "queued" {
-			p.Stage = "resolving_versions"
-		}
-		if state.HeartbeatAt.IsZero() || now.Sub(state.HeartbeatAt) > 30*time.Second {
-			p.State = "unknown"
-			p.ReasonCode = "worker_unavailable"
-			p.Reason = "The builder is not responding; checking preparation state."
-		}
-		return profile
-	}
-	if artifact == nil {
-		p.Stage = "queued"
-		return profile
-	}
-	desired := profile.Desired
-	workspace := ""
-	var err error
-	if artifact.Environment != nil {
-		workspace, _, err = artifact.Environment.Identity()
-	}
-	if artifact.Kind != ArtifactWorkspaceEnvironment || artifact.Environment == nil || err != nil || workspace != desired.WorkspaceBuildKey || artifact.BuildKey != desired.WorkspaceBuildKey || artifact.Platform != desired.Platform || artifact.BuildInputDigest != desired.BuildInputDigest {
-		p.State = "unknown"
-		p.Stage = "queued"
-		p.ReasonCode = "artifact_identity_mismatch"
-		p.Reason = "Current environment preparation could not be confirmed."
-		return profile
-	}
-	p.ArtifactGeneration = artifact.Generation
-	p.Attempt = artifact.ExecutionAttempts
-	p.InfrastructureRetries = artifact.InfrastructureRetries
-	p.NextAttemptAt = artifact.NextAttemptAt
-	p.Stage = artifact.Stage
-	if artifact.Progress != nil {
-		p.Stage = artifact.Progress.Stage
-		p.StageStartedAt = &artifact.Progress.StageStartedAt
-		p.LastProgressAt = &artifact.Progress.LastProgressAt
-		p.ProgressRevision = artifact.Progress.Revision
-	}
-	if artifact.LastFailure != nil {
-		p.ReasonCode = artifact.LastFailure.Code
-		p.Reason = artifact.LastFailure.Message
-	}
-	if artifact.Status != ArtifactReady && artifact.Status != ArtifactFailed && profile.Status == "failed" {
-		// An automatic or manual retry requeued the failed candidate.
-		profile.Status, profile.Failure = "preparing", ""
-	}
-	switch artifact.Status {
-	case ArtifactReady:
-		p.State = "queued"
-		p.Stage = "service_images"
-	case ArtifactFailed:
-		p.State = "failed"
-		p.Stage = "failed"
-		profile.Status = "failed"
-		cooldown := artifact.UpdatedAt.Add(ArtifactRetryCooldown)
-		p.RetryAvailableAt = &cooldown
-		p.CanRetry = !profile.RetryRequested && !artifact.CleanupPending && !now.Before(cooldown)
-		if next, scheduled := ArtifactAutoRetryAt(*artifact); scheduled && !profile.RetryRequested {
-			p.NextAttemptAt = &next
-		}
-	case ArtifactBuilding:
-		p.State = "running"
-		if artifact.LeaseExpiresAt == nil || !now.Before(*artifact.LeaseExpiresAt) {
-			p.State = "unknown"
-			p.ReasonCode = "artifact_lease_expired"
-			p.Reason = "The builder is resuming preparation after an expired claim."
-		}
-	case ArtifactQueued, ArtifactReserved:
-		p.State = "queued"
-		if artifact.NextAttemptAt != nil {
-			p.State = "retry_wait"
-		}
-		if artifact.Stage == "dependency_check" {
-			p.State = "blocked"
-		}
-	}
-	if p.State != "failed" && (state.HeartbeatAt.IsZero() || now.Sub(state.HeartbeatAt) > 30*time.Second) {
+	if p.State == "queued" && (state.HeartbeatAt.IsZero() || now.Sub(state.HeartbeatAt) > WorkerLiveWindow) {
 		p.State = "unknown"
 		p.ReasonCode = "worker_unavailable"
 		p.Reason = "The builder is not responding; checking preparation state."
@@ -269,19 +172,21 @@ func ProjectProfilePreparation(profile environment.Profile, artifact *Artifact, 
 	return profile
 }
 
-func matchesProfileWork(work environment.PreparationWork, unresolved bool, fingerprint string, a *Artifact) bool {
-	if work.Stage == "freezing_inputs" {
-		return unresolved
+// UpstreamWait is the persisted due time shared by work that needs a source.
+type UpstreamWait struct {
+	Source, Code, Reason string
+	Due                  time.Time
+}
+
+func catalogSourceName(key ComponentCatalogKey) string {
+	switch {
+	case key.Kind == "services":
+		return serviceImageSource
+	case key.Kind == "browser" || key.ID == "codex" || key.ID == "claude":
+		return browserLockSource
+	case key.ID == "gitlab-cli":
+		return "GitLab releases"
+	default:
+		return "mise versions"
 	}
-	if fingerprint == "" || a == nil || a.Status != ArtifactReady {
-		return false
-	}
-	if work.IsSandboxConfirmation() {
-		request := environment.ProbeRequest{
-			Fingerprint: fingerprint,
-			Artifact:    artifact.Ref{BuildKey: a.BuildKey, LocalImage: a.LocalImage, Generation: a.Generation},
-		}
-		return work.Target == request.Target()
-	}
-	return work.Stage == "service_images" && work.Target == fingerprint
 }

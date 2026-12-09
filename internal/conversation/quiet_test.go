@@ -41,7 +41,7 @@ func claudeBackgroundRows(t *testing.T) (running, notified, owed []protocolRow) 
 	return rows[:turnEnd+1], rows[turnEnd+1 : end+1], rows[end+1:]
 }
 
-// Background work is not idle, also with idle_seconds 0. A
+// Background work keeps the process from idling. A
 // Claude task moved to the background holds the idle stop; once it ends,
 // the turn the CLI owes for it does too, until that turn starts or
 // claudeWakeupWait passes.
@@ -60,7 +60,6 @@ func TestClaudeBackgroundTaskAndItsOwedTurnHoldTheIdleStop(t *testing.T) {
 			h.eventually("turn ended, task running", func() bool {
 				return len(h.eventsOf(EventAgentBackground)) == 1 && h.snapshot().View(Primary).State == AgentReady
 			})
-			h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 			h.tick(time.Hour)
 			if h.idleEnding(Primary) {
 				t.Fatal("stopped with a background task running")
@@ -69,6 +68,9 @@ func TestClaudeBackgroundTaskAndItsOwedTurnHoldTheIdleStop(t *testing.T) {
 			h.eventually("task ended", func() bool {
 				return len(h.eventsOf(EventAgentBackground)) == 2 && h.snapshot().View(Primary).State == AgentReady
 			})
+			// Make the idle timeout elapse while the owed turn is still in
+			// its own shorter wake-up window.
+			h.onRunner(func(r *runner) { r.conv.ActivityAt = h.clock.Now().Add(-idleTimeout) })
 			h.tick(time.Second)
 			if h.idleEnding(Primary) {
 				t.Fatal("stopped before the turn its finished task owes")
@@ -79,7 +81,7 @@ func TestClaudeBackgroundTaskAndItsOwedTurnHoldTheIdleStop(t *testing.T) {
 					turns := h.eventsOf(EventAgentTurn)
 					return len(turns) > 0 && turns[len(turns)-1].Data["phase"] == "completed" && turns[len(turns)-1].Data["kind"] == turnBackground
 				})
-				h.tick(time.Second)
+				h.tick(idleTimeout)
 			} else {
 				h.tick(claudeWakeupWait - 2*time.Second)
 				if h.idleEnding(Primary) {
@@ -98,7 +100,7 @@ func TestClaudeBackgroundTaskAndItsOwedTurnHoldTheIdleStop(t *testing.T) {
 // lost may have held the start of a background task, and nothing the
 // process prints later proves what the gap hid (a task list names no turn
 // the gap started, nor a task that ended inside it and owes a turn). The
-// gapped process is not quiet until it ends, also with idle_seconds 0,
+// gapped process is not quiet until it ends, after the idle timeout,
 // after a Manager restart, and once a task list shows none.
 func TestClaudeOutputLostBesideABackgroundTaskHoldsTheIdleStop(t *testing.T) {
 	for _, restart := range []bool{false, true} {
@@ -121,7 +123,6 @@ func TestClaudeOutputLostBesideABackgroundTaskHoldsTheIdleStop(t *testing.T) {
 			if len(view.BackgroundTasks) != 0 || !view.BackgroundTasksIncomplete || !slices.Contains(view.Busy, BusyBackground) {
 				t.Fatalf("lost task start not shown as unknown background work: %+v", view)
 			}
-			h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 			if restart {
 				h.restart()
 				h.eventually("reattached", func() bool { return h.snapshot().View(Primary).Stream != nil })
@@ -137,7 +138,7 @@ func TestClaudeOutputLostBesideABackgroundTaskHoldsTheIdleStop(t *testing.T) {
 				turns := h.eventsOf(EventAgentTurn)
 				return len(turns) > 0 && turns[len(turns)-1].Data["phase"] == "completed" && turns[len(turns)-1].Data["kind"] == turnBackground
 			})
-			h.tick(2 * claudeWakeupWait)
+			h.tick(idleTimeout + claudeWakeupWait)
 			if h.idleEnding(Primary) {
 				t.Fatal("stopped a gapped process on its later output")
 			}
@@ -150,7 +151,7 @@ func TestClaudeOutputLostBesideABackgroundTaskHoldsTheIdleStop(t *testing.T) {
 				stored := h.storedParticipant(Primary)
 				return !stored.Gapped && (stored.State == AgentReady || stored.State == AgentIdle) && stored.ExecutionID != execution
 			})
-			h.tick(time.Second)
+			h.tick(idleTimeout)
 			h.eventually("stopped once quiet", func() bool { return h.idleEnding(Primary) })
 		})
 	}
@@ -207,7 +208,6 @@ func TestCodexCommandThatOutlivesItsTurnHoldsTheIdleStop(t *testing.T) {
 	execution := h.executionOf(Primary)
 	h.listTerminals(execution, runningTerminal("npm run dev"))
 	h.codexCommandOutlivesTurn(execution, false)
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	h.tick(time.Hour)
 	h.tick(time.Second)
 	if h.idleEnding(Primary) || h.idleEnding(Peer) {
@@ -216,7 +216,7 @@ func TestCodexCommandThatOutlivesItsTurnHoldsTheIdleStop(t *testing.T) {
 	h.listTerminals(execution, nil)
 	h.executions.push(execution, "stdout", `{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-B","item":{"id":"c9","type":"commandExecution","status":"completed","exitCode":0}}}`+"\n")
 	h.eventually("command ended", func() bool { return len(h.snapshot().Snapshot().Participants[0].ActiveTools) == 0 })
-	h.tick(time.Second)
+	h.tick(idleTimeout)
 	h.eventually("both stopped once quiet", func() bool { return h.idleEnding(Primary) && h.idleEnding(Peer) })
 }
 
@@ -282,7 +282,6 @@ func TestCodexTerminalListIsFencedByLaterWork(t *testing.T) {
 		peerRow := func(fields string) string { return `{"session_id":"` + session + `",` + fields + "}\n" }
 		h.executions.push(peer, "stdout", peerRow(`"type":"system","subtype":"init","uuid":"peer-turn"`))
 		h.eventually("peer working", func() bool { return h.snapshot().View(Peer).State == AgentWorking })
-		h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 		h.tick(time.Hour) // the primary's list is empty; the peer's turn holds both
 		h.listTerminals(id, runningTerminal("sleep 600"))
 		h.fault(func(_ *memoryRepository, f *fakeExecutions) {
@@ -625,11 +624,11 @@ func TestOwedWakeupSurvivesAManagerRestart(t *testing.T) {
 	h.eventually("turn ended, task running", func() bool {
 		return len(h.eventsOf(EventAgentBackground)) == 1 && h.snapshot().View(Primary).State == AgentReady
 	})
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	push(notified)
 	h.eventually("task end saved", func() bool { return h.storedParticipant(Primary).WakeupAt != nil })
 	h.restart()
 	h.attached(Primary)
+	h.onRunner(func(r *runner) { r.conv.ActivityAt = h.clock.Now().Add(-idleTimeout) })
 	h.tick(time.Second)
 	if h.idleEnding(Primary) {
 		t.Fatal("the restarted Manager stopped it before the owed turn")
@@ -708,11 +707,10 @@ func TestRefusedNoticeHoldsTheIdleStopUntilHandedOver(t *testing.T) {
 	}
 }
 
-// With idle_seconds 0 a participant stops at the first safe
-// moment: the committed transition that ended its last work (the end of
-// its turn, the cancel of its last message), without waiting for the
-// sweep, and never between the rows of one output chunk.
-func TestZeroIdleStopsAtTheTransitionThatEndsTheWork(t *testing.T) {
+// Completing the last turn or canceling the last queued message leaves
+// the agent running until the idle timeout. An output chunk can end one
+// turn and begin another without any stop between the two.
+func TestIdleTimeoutAfterTheLastWork(t *testing.T) {
 	t.Run("turn ends", func(t *testing.T) {
 		h := newSoloHarness(t, "claude")
 		id := h.executionOf(Primary)
@@ -720,7 +718,6 @@ func TestZeroIdleStopsAtTheTransitionThatEndsTheWork(t *testing.T) {
 		row := func(fields string) string { return `{"session_id":"` + session + `",` + fields + "}\n" }
 		h.executions.push(id, "stdout", row(`"type":"system","subtype":"init","uuid":"turn-a"`))
 		h.eventually("working", func() bool { return h.snapshot().View(Primary).State == AgentWorking })
-		h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 		// One chunk: the turn's end and the start of the next one.
 		h.executions.push(id, "stdout", row(`"type":"result","subtype":"success","is_error":false,"uuid":"result-a"`)+row(`"type":"system","subtype":"init","uuid":"turn-b"`))
 		h.eventually("next turn", func() bool { return h.snapshot().View(Primary).TurnID == "turn-b" })
@@ -728,7 +725,8 @@ func TestZeroIdleStopsAtTheTransitionThatEndsTheWork(t *testing.T) {
 			t.Fatal("stopped between the rows of one chunk")
 		}
 		h.executions.push(id, "stdout", row(`"type":"result","subtype":"success","is_error":false,"uuid":"result-b"`))
-		h.within(time.Second, "stopped at the turn's end", func() bool { return h.idleEnding(Primary) })
+		h.eventually("turn ended", func() bool { return h.snapshot().View(Primary).State == AgentReady })
+		assertIdleThreshold(t, h)
 	})
 	t.Run("last message canceled", func(t *testing.T) {
 		h := newSoloHarness(t, "claude")
@@ -738,14 +736,33 @@ func TestZeroIdleStopsAtTheTransitionThatEndsTheWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.eventually("waiting", func() bool { return h.message(m.ID).State == MessageAccepted && h.storedEntryOf(m.ID) != nil })
-		h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 		if h.idleEnding(Primary) {
 			t.Fatal("stopped with a message waiting")
 		}
 		if _, err := h.service.CancelMessage(context.Background(), "owner", h.pair.ID, m.ID); err != nil {
 			t.Fatal(err)
 		}
-		h.within(time.Second, "stopped once its last message was canceled", func() bool { return h.idleEnding(Primary) })
+		assertIdleThreshold(t, h)
+	})
+}
+
+func assertIdleThreshold(t *testing.T, h *harness) {
+	t.Helper()
+	h.tick(899 * time.Second)
+	if h.idleEnding(Primary) {
+		t.Fatal("the agent stopped before the 900-second idle timeout")
+	}
+	h.tick(time.Second)
+	h.eventually("stopped at the idle timeout", func() bool {
+		for _, event := range h.eventsOf(EventConversationStatus) {
+			if event.Data["reason"] == "idle_stopped" {
+				if event.Data["idle_seconds"] != 900 {
+					t.Fatalf("idle-stop event reports %v, want 900", event.Data["idle_seconds"])
+				}
+				return true
+			}
+		}
+		return false
 	})
 }
 
@@ -852,18 +869,15 @@ func TestSplitInspectionAnswerIsNotActivity(t *testing.T) {
 	}
 }
 
-// The hold of output that waited for the outbox
-// ends in the runner command that applies the next read to the journal's
-// end, so the idle check after that command stops a process whose held
-// output ended its turn, at once: no housekeeping, input or read follows.
-func TestZeroIdleStopsOnceHeldOutputIsRead(t *testing.T) {
+// Once the journal's held result is read, the normal idle timeout
+// applies to the newly completed turn.
+func TestIdleTimeoutAfterHeldResultIsRead(t *testing.T) {
 	h := newSoloHarness(t, "claude")
 	id := h.executionOf(Primary)
 	session := h.snapshot().View(Primary).ConversationID
 	row := func(fields string) string { return `{"session_id":"` + session + `",` + fields + "}\n" }
 	h.executions.push(id, "stdout", row(`"type":"system","subtype":"init","uuid":"turn-a"`))
 	h.eventually("working", func() bool { return h.snapshot().View(Primary).State == AgentWorking })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	h.onRunner(func(r *runner) { r.service.outboxLimit = 256 << 10 })
 	h.fault(func(m *memoryRepository, _ *fakeExecutions) { m.failEvent = func(Event) bool { return true } })
 	backlogged := func() bool {
@@ -886,7 +900,8 @@ func TestZeroIdleStopsOnceHeldOutputIsRead(t *testing.T) {
 	})
 	h.fault(func(m *memoryRepository, _ *fakeExecutions) { m.failEvent = nil })
 	h.tick(0) // stores the events: the bound reopens
-	h.within(time.Second, "stopped once the held result was read", func() bool { return h.idleEnding(Primary) })
+	h.eventually("held result applied", func() bool { return h.snapshot().View(Primary).State == AgentReady })
+	assertIdleThreshold(t, h)
 }
 
 // requestOf is the JSON-RPC ID of the last method request written to
@@ -906,7 +921,7 @@ func (h *harness) requestOf(id, method string) int64 {
 // A Codex turn the provider confirmed (its turn/start answer
 // says inProgress, before turn/started, as the probe shows) is work even
 // when its start is lost in a gap: an empty list of background terminals
-// does not stop it, at zero idle or after the idle time, also after a
+// does not stop it after the idle time, including after a
 // Manager restart. Its end, matched by its ID, lets it stop. A steer the
 // provider refuses naming another active turn makes that turn the work.
 func TestCodexTurnConfirmedButNotSeenStartedIsWork(t *testing.T) {
@@ -938,14 +953,11 @@ func TestCodexTurnConfirmedButNotSeenStartedIsWork(t *testing.T) {
 			return h.idleEnding(Primary)
 		})
 	}
-	t.Run("zero idle", func(t *testing.T) {
+	t.Run("idle time", func(t *testing.T) {
 		h, id := answered(t)
-		h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-		for range 3 {
-			h.tick(time.Second)
-		}
+		h.tick(idleTimeout)
 		if h.idleEnding(Primary) {
-			t.Fatal("a confirmed turn was stopped at zero idle")
+			t.Fatal("a confirmed turn was stopped after the idle time")
 		}
 		ends(t, h, id, "turn-L")
 	})
@@ -1102,7 +1114,7 @@ func TestCodexTurnConfirmedButNotSeenStartedIsWork(t *testing.T) {
 // Output of a Codex process lost while V1 knew no
 // turn to run may have hidden one (a notice's turn/start answer and its
 // turn/started; a turn the CLI started for an active goal). The process
-// is not quiet until it ends, also at zero idle, once the notice's handoff
+// is not quiet until it ends, once the notice's handoff
 // aged out, with an empty list of background terminals and after a Manager
 // restart: no idle stop, no cancellation, no new process. A "no active
 // turn" refusal read after the gap shows that nothing it hid runs.
@@ -1127,7 +1139,6 @@ func TestCodexOutputLostWhileReadyMayHideATurn(t *testing.T) {
 			if busy := h.snapshot().Snapshot().Participants[0].Busy; !slices.Contains(busy, BusyTurn) {
 				t.Fatalf("busy %v: the turn the gap may hide is not shown", busy)
 			}
-			h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 			if restart {
 				h.restart()
 				h.attached(Primary)
@@ -1257,7 +1268,6 @@ func TestEndOfTheNamedTurnAfterAGapSettlesTheHiddenTurn(t *testing.T) {
 				p := h.storedParticipant(Primary)
 				return p.PendingTurn == "" && p.State == AgentReady && p.TurnID == "" && !p.TurnHidden
 			})
-			h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 			h.settleInspections()
 			h.eventually("stopped once quiet", func() bool {
 				h.tick(time.Hour)

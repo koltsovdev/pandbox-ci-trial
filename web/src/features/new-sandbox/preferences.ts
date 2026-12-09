@@ -1,9 +1,10 @@
 import { AGENT_KINDS, isAgentKind, type AgentKind, type LaunchKind } from "../../agents";
+import type { AgentSelection } from "../../api";
 export type LaunchMode = LaunchKind
 export type SandboxDraft = { repository: string; launch: LaunchMode; profile: { id: string; revision: number }; agentFullAccess: boolean }
 // repositorySource is the selected repository's source, fixed at submission so
 // every idempotent retry sends the same capability.
-export type PendingCreation = { owner: string; key: string; initialOperation: string; initialTitle?: string; draft: SandboxDraft; repositorySource?: 'gitlab'|'github'; state: 'submitting'|'checking'|'accepted'|'ready'|'failed'; sessionId?: string; displayedTerminalId?: string; error?: string; requestDispatched?: boolean; cancelRequested?: boolean }
+export type PendingCreation = { owner: string; key: string; initialOperation: string; initialTitle?: string; draft: SandboxDraft; headless?: AgentSelection; classic?: AgentSelection; repositorySource?: 'gitlab'|'github'; state: 'submitting'|'checking'|'accepted'|'ready'|'failed'; sessionId?: string; displayedTerminalId?: string; error?: string; requestDispatched?: boolean; cancelRequested?: boolean }
 
 const revision = 3
 const prefix = () => `pandbox.new-sandbox.${location.origin}`
@@ -16,7 +17,15 @@ export function saveAccepted(owner: string, value: SandboxDraft) {
 
 }
 
-export function loadPending(owner: string): PendingCreation | null { const value = parse(key(owner, 'pending'), validPending); return value && {...value, draft: normalizeDraft(value.draft)} }
+export function loadPending(owner: string): PendingCreation | null {
+  const value = parse(key(owner, 'pending'), validPending);
+  if (!value) return null;
+  if (value.headless !== undefined && value.classic !== undefined) return null;
+  const agent = value.headless !== undefined ? value.headless : value.classic;
+  if (agent !== undefined && (!agent || !isAgentKind(agent.kind) || agent.kind !== value.draft.launch ||
+      !agent.model || typeof agent.model !== 'string' || !agent.effort || typeof agent.effort !== 'string')) return null;
+  return {...value, draft: normalizeDraft(value.draft)};
+}
 export function savePending(owner: string, value: PendingCreation | null) { if (value) safeSet(key(owner, 'pending'), { revision, value }); else safeRemove(key(owner, 'pending')) }
 export function warningAcknowledged(owner: string, warningRevision: number, provider: AgentKind = AGENT_KINDS[0]) { return safeGet(key(owner, `full-access-${provider}-${warningRevision}`)) === 'true' }
 export function acknowledgeWarning(owner: string, warningRevision: number, provider: AgentKind = AGENT_KINDS[0]) { try { localStorage.setItem(key(owner, `full-access-${provider}-${warningRevision}`), 'true') } catch { /* optional browser preference */ } }

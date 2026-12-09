@@ -51,6 +51,7 @@ type Workspace struct {
 	GitLab      ProjectResolver
 	GitHub      GitHubResolver
 	Credentials CredentialSource
+	GitIdentity GitIdentitySource
 	Runtime     appRuntime.SandboxRuntime
 }
 
@@ -136,18 +137,18 @@ func (w Workspace) repositoryAuthority(source string) string {
 	return ""
 }
 
-func (w Workspace) MaterializeWorkspace(ctx context.Context, record session.Record, plan session.PreparationPlan) ([]session.GitAccess, error) {
+func (w Workspace) MaterializeWorkspace(ctx context.Context, record session.Record, plan session.PreparationPlan) (session.MaterializedWorkspace, error) {
 	if w.Runtime == nil {
-		return nil, errors.New("workspace provisioner is not initialized")
+		return session.MaterializedWorkspace{}, errors.New("workspace provisioner is not initialized")
 	}
 	if record.RuntimeProfile == nil {
-		return nil, fmt.Errorf("%w: sandbox process profile binding is missing or inconsistent", session.ErrPermanentProvisioning)
+		return session.MaterializedWorkspace{}, fmt.Errorf("%w: sandbox process profile binding is missing or inconsistent", session.ErrPermanentProvisioning)
 	}
 	home := strings.TrimSpace(record.RuntimeProfile.Home)
 	if home == "" || record.RuntimeProfile.ID != plan.TargetProfileID || record.RuntimeProfile.Digest != plan.TargetProfileDigest {
-		return nil, fmt.Errorf("%w: sandbox process profile binding is missing or inconsistent", session.ErrPermanentProvisioning)
+		return session.MaterializedWorkspace{}, fmt.Errorf("%w: sandbox process profile binding is missing or inconsistent", session.ErrPermanentProvisioning)
 	}
-	return w.materializeCredentialFiles(ctx, record, plan, home)
+	return w.materializeSandboxUser(ctx, record, plan, home)
 }
 
 // gitCredential is one source whose credential the sandbox receives.
@@ -216,9 +217,9 @@ func (w Workspace) gitCredentials(ctx context.Context, record session.Record, pl
 }
 
 // materializeCredentialFiles is the only implementation of the sandbox-user
-// credential layout. Both the durable controller and direct materialization
-// entry point select a HOME, then delegate here.
-func (w Workspace) materializeCredentialFiles(ctx context.Context, record session.Record, plan session.PreparationPlan, home string) ([]session.GitAccess, error) {
+// credential layout. It returns the granted Git access and the GitLab trust
+// section for ~/.gitconfig, which materializeSandboxUser writes once.
+func (w Workspace) materializeCredentialFiles(ctx context.Context, record session.Record, plan session.PreparationPlan, home string) ([]session.GitAccess, string, error) {
 	usesCodex := hasTool(record.Tools, agents.Codex)
 	workspace := durableWorkspaceIdentity(record)
 	configHome := home + "/.config"
@@ -233,28 +234,29 @@ func (w Workspace) materializeCredentialFiles(ctx context.Context, record sessio
 	}
 	granted, err := w.gitCredentials(ctx, record, plan)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	access := make([]session.GitAccess, 0, len(granted))
-	netrc := ""
+	netrc, gitLabTrust := "", ""
 	for _, credential := range granted {
 		entry := session.GitAccess{Source: credential.source, Host: credential.host}
 		switch credential.source {
 		case repositories.SourceGitLab:
-			if err := w.materializeGitLabTrust(ctx, record, home); err != nil {
-				return nil, err
+			if gitLabTrust, err = w.materializeGitLabTrust(ctx, record, home); err != nil {
+				return nil, "", err
 			}
 			if hasTool(record.Tools, "gitlab-cli") {
 				if err := w.Runtime.PutFile(ctx, workspace, configHome+"/glab-cli/config.yml", []byte(glabConfig(credential.host, string(credential.token))), 0o600); err != nil {
-					return nil, fmt.Errorf("materialize GitLab CLI credential: %w", err)
+					return nil, "", fmt.Errorf("materialize GitLab CLI credential: %w", err)
 				}
 				entry.CLI = "glab"
 			}
 		case repositories.SourceGitHub:
 			// gh reads hosts.yml; no GH_TOKEN enters the environment.
 			if hasTool(record.Tools, "github-cli") {
-				if err := w.Runtime.PutFile(ctx, workspace, configHome+"/gh/hosts.yml", []byte(ghHosts(credential.host, string(credential.token))), 0o600); err != nil {
-					return nil, fmt.Errorf("materialize GitHub CLI credential: %w", err)
+				hosts := ghHosts(credential.host, string(credential.token), w.gitHubLogin(ctx, string(credential.token)))
+				if err := w.Runtime.PutFile(ctx, workspace, configHome+"/gh/hosts.yml", []byte(hosts), 0o600); err != nil {
+					return nil, "", fmt.Errorf("materialize GitHub CLI credential: %w", err)
 				}
 				entry.CLI = "gh"
 			}
@@ -266,62 +268,59 @@ func (w Workspace) materializeCredentialFiles(ctx context.Context, record sessio
 	}
 	if usesCodex {
 		if err := w.Runtime.PutFile(ctx, workspace, codexHome+"/config.toml", []byte(codexConfig(record.Tools)), 0o600); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	if hasTool(record.Tools, agents.Claude) {
 		for path, config := range claudeConfig(record.Tools) {
 			if err := w.Runtime.PutFile(ctx, workspace, home+path, config, 0o600); err != nil {
-				return nil, fmt.Errorf("materialize Claude configuration: %w", err)
+				return nil, "", fmt.Errorf("materialize Claude configuration: %w", err)
 			}
 		}
 	}
 	if netrc != "" {
 		if err := w.Runtime.PutFile(ctx, workspace, home+"/.netrc", []byte(netrc), 0o600); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return access, nil
+	return access, gitLabTrust, nil
 }
 
-// materializeGitLabTrust writes the optional GitLab CA and scopes it to the
-// configured GitLab HTTPS authority (port included). A global sslCAInfo would
-// replace the system roots for every host, including github.com.
-func (w Workspace) materializeGitLabTrust(ctx context.Context, record session.Record, home string) error {
+// materializeGitLabTrust writes the optional GitLab CA and returns the Git
+// configuration section that scopes it to the configured GitLab HTTPS
+// authority (port included). A global sslCAInfo would replace the system
+// roots for every host, including github.com.
+func (w Workspace) materializeGitLabTrust(ctx context.Context, record session.Record, home string) (string, error) {
 	provider, ok := w.GitLab.(TrustedCAProvider)
 	if !ok {
-		return nil
+		return "", nil
 	}
 	certificate, err := provider.TrustedCACertificate(ctx, record.OwnerID)
 	if err != nil {
-		return fmt.Errorf("load Git provider CA: %w", err)
+		return "", fmt.Errorf("load Git provider CA: %w", err)
 	}
 	if len(certificate) == 0 {
-		return nil
+		return "", nil
 	}
 	if len(certificate) > 64<<10 {
-		return fmt.Errorf("%w: Git provider CA is too large", session.ErrPermanentProvisioning)
+		return "", fmt.Errorf("%w: Git provider CA is too large", session.ErrPermanentProvisioning)
 	}
 	block, remainder := pem.Decode(certificate)
 	if block == nil || block.Type != "CERTIFICATE" || len(strings.TrimSpace(string(remainder))) != 0 {
-		return fmt.Errorf("%w: Git provider CA is invalid", session.ErrPermanentProvisioning)
+		return "", fmt.Errorf("%w: Git provider CA is invalid", session.ErrPermanentProvisioning)
 	}
 	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return fmt.Errorf("%w: Git provider CA is invalid", session.ErrPermanentProvisioning)
+		return "", fmt.Errorf("%w: Git provider CA is invalid", session.ErrPermanentProvisioning)
 	}
 	authority := w.repositoryAuthority(repositories.SourceGitLab)
 	if authority == "" || strings.ContainsAny(authority, "\"\\\r\n/ ") {
-		return fmt.Errorf("%w: GitLab address is invalid", session.ErrPermanentProvisioning)
+		return "", fmt.Errorf("%w: GitLab address is invalid", session.ErrPermanentProvisioning)
 	}
 	caPath := home + "/.pandbox-git-provider-ca.pem"
 	if err := w.Runtime.PutFile(ctx, durableWorkspaceIdentity(record), caPath, certificate, 0o600); err != nil {
-		return fmt.Errorf("materialize Git provider CA: %w", err)
+		return "", fmt.Errorf("materialize Git provider CA: %w", err)
 	}
-	gitConfig := "[http \"https://" + authority + "/\"]\n\tsslCAInfo = " + strconv.Quote(caPath) + "\n"
-	if err := w.Runtime.PutFile(ctx, durableWorkspaceIdentity(record), home+"/.gitconfig", []byte(gitConfig), 0o600); err != nil {
-		return fmt.Errorf("materialize Git provider trust: %w", err)
-	}
-	return nil
+	return "[http \"https://" + authority + "/\"]\n\tsslCAInfo = " + strconv.Quote(caPath) + "\n", nil
 }
 
 func (w Workspace) Prepare(ctx context.Context, record session.Record) error {
@@ -339,7 +338,7 @@ func (w Workspace) Prepare(ctx context.Context, record session.Record) error {
 	if home == "" {
 		home = "/home/sandbox"
 	}
-	if _, err := w.materializeCredentialFiles(ctx, record, plan, home); err != nil {
+	if _, err := w.materializeSandboxUser(ctx, record, plan, home); err != nil {
 		return err
 	}
 	if plan.CloneURL == "" {
@@ -349,7 +348,7 @@ func (w Workspace) Prepare(ctx context.Context, record session.Record) error {
 	if check.ExitCode == 0 && strings.TrimSpace(string(check.Stdout)) == "true" {
 		return nil
 	}
-	result, err := w.run(ctx, record, appRuntime.RunRequest{ContainerID: record.ContainerID, Argv: []string{"git", "clone", "--branch", plan.DefaultBranch, "--single-branch", "--", plan.CloneURL, "/workspace/repo"}, WorkingDir: "/workspace", Timeout: 2 * time.Minute})
+	result, err := w.run(ctx, record, appRuntime.RunRequest{ContainerID: record.ContainerID, Argv: []string{"git", "clone", "--branch", plan.DefaultBranch, "--", plan.CloneURL, "/workspace/repo"}, WorkingDir: "/workspace", Timeout: 2 * time.Minute})
 	if err != nil {
 		return fmt.Errorf("clone repository: %w", err)
 	}
@@ -438,9 +437,14 @@ func glabConfig(host, token string) string {
 }
 
 // ghHosts is gh's hosts.yml for one host. Without a config.yml, gh uses its
-// current config schema version, so no migration rewrites this file.
-func ghHosts(host, token string) string {
-	return strconv.Quote(host) + ":\n" +
+// current config schema version, so no migration rewrites this file. The
+// login, when known, is the account gh auth status names.
+func ghHosts(host, token, login string) string {
+	hosts := strconv.Quote(host) + ":\n"
+	if login != "" {
+		hosts += "    user: " + strconv.Quote(login) + "\n"
+	}
+	return hosts +
 		"    oauth_token: " + strconv.Quote(token) + "\n" +
 		"    git_protocol: https\n"
 }

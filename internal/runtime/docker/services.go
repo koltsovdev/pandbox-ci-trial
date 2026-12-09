@@ -381,9 +381,10 @@ func (r *Runtime) DeleteServiceContainer(ctx context.Context, spec appRuntime.Se
 	if err := r.checkMutation(ctx); err != nil {
 		return err
 	}
-	name := serviceContainerName(spec.SessionID, spec.Manifest.ID)
+	// With a recorded ID only that exact container is removed: a different
+	// container under the service's name is left alone.
 	mark("service_container_inspect", "service_container_inspect_failed")
-	inspected, err := r.engine.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	inspected, err := r.engine.ContainerInspect(ctx, serviceContainerRef(spec), client.ContainerInspectOptions{})
 	if errdefs.IsNotFound(err) {
 		return nil
 	}
@@ -391,6 +392,9 @@ func (r *Runtime) DeleteServiceContainer(ctx context.Context, spec appRuntime.Se
 		return err
 	}
 	mark("service_container_identity", "service_container_identity_mismatch")
+	if spec.ContainerID != "" && inspected.Container.ID != spec.ContainerID {
+		return appRuntime.ErrSandboxIdentityMismatch
+	}
 	if err := r.verifyServiceContainerImage(ctx, inspected, spec); err != nil {
 		return err
 	}
@@ -502,7 +506,12 @@ func (r *Runtime) DeleteServiceNetwork(ctx context.Context, sessionID, operation
 	return nil
 }
 
-var _ appRuntime.ServiceResourceRuntime = (*Runtime)(nil)
+var (
+	_ appRuntime.ServiceResourceRuntime = (*Runtime)(nil)
+	_ appRuntime.ServiceStartObserver   = (*Runtime)(nil)
+	_ appRuntime.ServiceDiagnoser       = (*Runtime)(nil)
+	_ appRuntime.ServiceInstanceProbe   = (*Runtime)(nil)
+)
 
 func serviceResult(err error, sandbox appRuntime.Sandbox) (appRuntime.ProvisioningResult, error) {
 	outcome := appRuntime.OutcomeConfirmed
@@ -549,6 +558,161 @@ func (r *Runtime) ObserveServiceReady(ctx context.Context, spec appRuntime.Servi
 		observed.Outcome = appRuntime.OutcomePending
 	}
 	return observed, err
+}
+
+// ObserveServiceStart starts a service container that awaits its first
+// start, checks the readiness of a running one, and reports one that exited
+// after starting without starting it again.
+func (r *Runtime) ObserveServiceStart(ctx context.Context, spec appRuntime.ServiceResourceSpec) (value appRuntime.ServiceStart, err error) {
+	ctx, wrap := providerAttempt(ctx)
+	defer func() { err = wrap(err) }()
+	if err := r.checkMutation(ctx); err != nil {
+		return value, err
+	}
+	if err := validateServiceSpec(spec); err != nil {
+		return value, err
+	}
+	// With a recorded ID the observation is tied to that instance: another
+	// container under the service's name is neither started nor read.
+	inspected, err := r.engine.ContainerInspect(ctx, serviceContainerRef(spec), client.ContainerInspectOptions{})
+	if err != nil {
+		return value, err
+	}
+	if spec.ContainerID != "" && inspected.Container.ID != spec.ContainerID {
+		return value, appRuntime.ErrSandboxIdentityMismatch
+	}
+	if err := r.verifyServiceContainerImage(ctx, inspected, spec); err != nil {
+		return value, err
+	}
+	state := inspected.Container.State
+	if state == nil {
+		return value, errors.New("service container state is unavailable")
+	}
+	value.ObservedAt = time.Now().UTC()
+	switch {
+	case state.Running:
+		check, err := r.runServiceCheck(ctx, inspected.Container.ID, spec)
+		if err != nil {
+			return r.startAfterFailedCheck(ctx, inspected.Container.ID, spec, value, err)
+		}
+		value.Ready = !check.running && check.exitCode == 0
+	case state.Status == containertypes.StateCreated:
+		_, err = r.engine.ContainerStart(ctx, inspected.Container.ID, client.ContainerStartOptions{})
+	case terminalServiceState(state.Status):
+		value.Exited, value.ExitCode = true, state.ExitCode
+	}
+	// Paused, restarting or being removed: not ready, and not an exit.
+	return value, err
+}
+
+// startAfterFailedCheck looks at the same container again after its readiness
+// check failed. The process can exit between the inspection and the check,
+// and the Engine then refuses the exec with a conflict: the container in a
+// terminal state is that exit, with its real code. Another container, or one
+// that is no longer ours, stays an identity mismatch.
+func (r *Runtime) startAfterFailedCheck(ctx context.Context, id string, spec appRuntime.ServiceResourceSpec, value appRuntime.ServiceStart, checkErr error) (appRuntime.ServiceStart, error) {
+	again, err := r.engine.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		if errdefs.IsConflict(checkErr) {
+			// The read that was to resolve the conflict decides alone: a
+			// conflict is no evidence of a resource that is not ours.
+			return value, err
+		}
+		// Otherwise both stay: a refused re-read is not hidden behind a
+		// transient check error.
+		return value, errors.Join(checkErr, err)
+	}
+	if again.Container.ID != id {
+		return value, appRuntime.ErrSandboxIdentityMismatch
+	}
+	if err := r.verifyServiceContainerImage(ctx, again, spec); err != nil {
+		return value, err
+	}
+	state := again.Container.State
+	switch {
+	case state != nil && terminalServiceState(state.Status):
+		value.Exited, value.ExitCode = true, state.ExitCode
+		return value, nil
+	case errdefs.IsConflict(checkErr):
+		// The Engine refused to check our own container in its current
+		// state: not ready yet, and not a resource of someone else.
+		return value, nil
+	}
+	return value, checkErr
+}
+
+// terminalServiceState is a Docker state whose exit code is final.
+func terminalServiceState(status containertypes.ContainerState) bool {
+	return status == containertypes.StateExited || status == containertypes.StateDead
+}
+
+// serviceContainerRef names the recorded container when the spec carries its
+// ID, else the service's container name.
+func serviceContainerRef(spec appRuntime.ServiceResourceSpec) string {
+	if spec.ContainerID != "" {
+		return spec.ContainerID
+	}
+	return serviceContainerName(spec.SessionID, spec.Manifest.ID)
+}
+
+// serviceCheckTimedOutExit and serviceCheckKilledExit are the exits of
+// timeout(1) around the readiness command, when its limit, or the kill after
+// it, ended the command.
+const (
+	serviceCheckTimedOutExit = 124
+	serviceCheckKilledExit   = 137
+)
+
+// ServiceInstanceReady reports whether the recorded container runs and passes
+// its readiness check. It neither starts nor removes the container. A missing
+// or stopped one, or a check that finished on its own with a non-zero code,
+// is a completed "not ready". A check its time limit ended is
+// ErrServiceCheckTimedOut. Any other failure or an unknown state is an error,
+// not an answer. The check is fenced as a mutation: the replica set's check
+// initiates the set.
+func (r *Runtime) ServiceInstanceReady(ctx context.Context, spec appRuntime.ServiceResourceSpec) (ready bool, err error) {
+	ctx, wrap := providerAttempt(ctx)
+	defer func() { err = wrap(err) }()
+	if err := r.checkMutation(ctx); err != nil {
+		return false, err
+	}
+	if spec.ContainerID == "" {
+		return false, fmt.Errorf("service container ID is required: %w", errdefs.ErrInvalidArgument)
+	}
+	if err := validateServiceSpec(spec); err != nil {
+		return false, err
+	}
+	inspected, err := r.engine.ContainerInspect(ctx, spec.ContainerID, client.ContainerInspectOptions{})
+	if errdefs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if inspected.Container.ID != spec.ContainerID {
+		return false, appRuntime.ErrSandboxIdentityMismatch
+	}
+	if err := r.verifyServiceContainerImage(ctx, inspected, spec); err != nil {
+		return false, err
+	}
+	if inspected.Container.State == nil {
+		return false, errors.New("service container state is unavailable")
+	}
+	if !inspected.Container.State.Running {
+		return false, nil
+	}
+	check, err := r.runServiceCheck(ctx, spec.ContainerID, spec)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case check.running:
+		return false, errors.New("the readiness check did not finish")
+	case check.exitCode == serviceCheckTimedOutExit || check.exitCode == serviceCheckKilledExit:
+		// The check's own time limit ended it: the service did not answer in time.
+		return false, appRuntime.ErrServiceCheckTimedOut
+	}
+	return check.exitCode == 0, nil
 }
 
 func (r *Runtime) ObserveServiceResource(ctx context.Context, spec appRuntime.ServiceResourceSpec, kind string) (value appRuntime.ProvisioningResult, err error) {

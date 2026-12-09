@@ -618,7 +618,7 @@ func (r *runner) finishEnding(role Role, generation int, state execution.StreamS
 		if ending.Reason == "inactivity" && !r.othersBusy(role) {
 			// The conversation's idle stop; a retired process (input_unconfirmed)
 			// is the participant's own, its agent.status says so.
-			r.record(EventConversationStatus, "", map[string]any{"status": string(StatusActive), "reason": "idle_stopped", "idle_seconds": r.currentSettings().IdleSeconds})
+			r.record(EventConversationStatus, "", map[string]any{"status": string(StatusActive), "reason": "idle_stopped", "idle_seconds": idleSeconds})
 		}
 		if live != nil && r.hasAccepted(role) && live.startOwed == nil {
 			// Input arrived while the idle process ended.

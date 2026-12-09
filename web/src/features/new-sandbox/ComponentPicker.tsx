@@ -11,7 +11,7 @@ import {
   type EnvironmentSelector,
 } from "../../api";
 import {observeComponentCatalog,catalogNotice} from "./componentCatalog";
-import { components, metadata, type Choice } from "./components";
+import { components, metadata, unavailableText, type Choice } from "./components";
 import type { EnvironmentDefinition } from "../../api";
 import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
@@ -318,11 +318,11 @@ const notice=catalogState?catalogNotice(catalogState,query):"";
           !error &&
           visible.map((item, i) => {
             const version = "version" in item;
+            const unavailable =
+              !version && item.unavailable_reason ? unavailableText(item, added) : "";
             const label = version
               ? item.name
-              : item.name +
-                " — " +
-                (item.unavailable_reason || item.description);
+              : item.name + " — " + (unavailable || item.description);
             const current =
               version &&
               isVersions &&
@@ -338,13 +338,13 @@ const notice=catalogState?catalogNotice(catalogState,query):"";
                 active={version && i === active}
                 tabIndex={version ? -1 : undefined}
                 aria-label={label}
-                disabled={!version && Boolean(item.unavailable_reason)}
+                disabled={Boolean(unavailable)}
                 onClick={() => choose(item)}
                 symbol={version ? "#" : item.symbol}
                 title={item.name}
                 description={version && item.version === "latest"
                   ? item.current || "Use the latest available version"
-                  : (!version && item.unavailable_reason) || item.description}
+                  : unavailable || item.description}
                 meta={version ? undefined : ""}
               />
             );

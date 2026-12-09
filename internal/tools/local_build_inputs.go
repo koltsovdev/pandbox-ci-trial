@@ -18,7 +18,6 @@ const localBuildInputsFile = "pandbox-build-inputs.json"
 var localInputRepository = regexp.MustCompile(`^127\.0\.0\.1:([0-9]{1,5})/[a-z0-9][a-z0-9._/-]*$`)
 var localInputIdentity = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var localBuilderName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
-var pushedInputDigest = regexp.MustCompile(`(?m)(?:^|\s)digest: (sha256:[a-f0-9]{64})(?:\s|$)`)
 
 type localBuildInputs struct {
 	Schema                int               `json:"schema"`

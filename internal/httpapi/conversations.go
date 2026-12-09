@@ -39,9 +39,7 @@ func (api conversationAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/conversations/{id}/participants/{role}/cancel", api.sessions.authorize("sessions:write", api.cancelTurn))
 	mux.HandleFunc("PATCH /v1/conversations/{id}/participants/{role}/selection", api.sessions.authorize("sessions:write", api.changeParticipantSelection))
 	mux.HandleFunc("PATCH /v1/conversations/{id}/messenger", api.sessions.authorize("sessions:write", api.changeMessenger))
-	settings := outputStorageAPI{auth: api.sessions.auth}
-	mux.HandleFunc("GET /v1/settings/pair", settings.authorize(api.getSettings))
-	mux.HandleFunc("PUT /v1/settings/pair", api.sessions.auth.mutation(settings.authorize(api.saveSettings)))
+
 }
 
 func (api conversationAPI) changeParticipantSelection(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -185,11 +183,16 @@ func decodeMessageJSON(w http.ResponseWriter, r *http.Request, destination any) 
 }
 
 func (api conversationAPI) sendMessage(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.sessions.writeOriginAllowed(w, r) {
+		return
+	}
 	var input struct {
 		To          conversation.Role `json:"to"`
 		Text        string            `json:"text"`
 		Delivery    string            `json:"delivery"`
 		Attachments []attachmentInput `json:"attachments"`
+		// ClientRef is read the same way for every credential kind.
+		ClientRef string `json:"client_ref"`
 	}
 	if !decodeMessageJSON(w, r, &input) {
 		return
@@ -200,7 +203,8 @@ func (api conversationAPI) sendMessage(w http.ResponseWriter, r *http.Request, o
 		return
 	}
 	m, err := api.service.SendMessage(r.Context(), conversation.SendRequest{OwnerID: ownerID, ConversationID: r.PathValue("id"),
-		IdempotencyKey: key, To: input.To, Text: input.Text, Delivery: input.Delivery, Attachments: attachmentNames(input.Attachments)})
+		IdempotencyKey: key, To: input.To, Text: input.Text, Delivery: input.Delivery, Attachments: attachmentNames(input.Attachments),
+		ClientRef: input.ClientRef, FromWeb: requestAuthKind(r.Context()) == authBrowser})
 	if errors.Is(err, conversation.ErrUnconfirmed) {
 		w.Header().Set("Retry-After", "2")
 		writeAPIError(w, http.StatusServiceUnavailable, "conversation_unconfirmed", "The outcome is not known yet; repeat the request with the same Idempotency-Key")
@@ -315,6 +319,9 @@ func writeMessageError(w http.ResponseWriter, r *http.Request, operation string,
 }
 
 func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.sessions.writeOriginAllowed(w, r) {
+		return
+	}
 	var input struct {
 		ProfileID       string `json:"profile_id"`
 		ProfileRevision int64  `json:"profile_revision"`
@@ -406,7 +413,20 @@ func (api conversationAPI) recentConfigurations(w http.ResponseWriter, r *http.R
 	if entries == nil {
 		entries = []conversation.RecentConfiguration{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"configurations": entries})
+	result := map[string]any{"configurations": entries}
+	if reader, ok := api.service.(interface {
+		RecentAgentModels(context.Context, string) ([]session.RecentAgentModel, error)
+	}); ok {
+		models, err := reader.RecentAgentModels(r.Context(), ownerID)
+		if err != nil {
+			writeConversationError(w, r, "list recent agent models", err)
+			return
+		}
+		if models != nil {
+			result["models"] = models
+		}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (api conversationAPI) get(w http.ResponseWriter, r *http.Request, ownerID string) {

@@ -9,9 +9,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
-//go:embed workspace_activation.mjs
-var workspaceActivation []byte
-
 //go:embed workspace_verify.mjs
 var workspaceVerify []byte
 

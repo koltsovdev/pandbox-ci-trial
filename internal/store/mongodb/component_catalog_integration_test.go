@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
@@ -107,6 +108,25 @@ func TestComponentCatalogRefreshOwnershipAndRecovery(t *testing.T) {
 	}
 	t.Log("component-catalog-ownership: PASS; 16 ensures joined generation 1; one source owner; lease recovered; stale publication rejected")
 }
+func TestCatalogForegroundDemandPrecedesOlderBackground(t *testing.T) {
+	s, ctx, _ := catalogIntegrationStore(t)
+	now := time.Now().UTC()
+	cfg := tools.ServiceConfig{}
+	background, foreground := cfg.ComponentKey("tools", "go"), cfg.ComponentKey("tools", "node")
+	requestCatalog(t, s, ctx, background, tools.CatalogRequest{Action: "ensure"}, now.Add(-time.Second))
+	requestCatalog(t, s, ctx, foreground, tools.CatalogRequest{Action: "ensure", Exact: "22.0.0"}, now)
+	p := environment.Profile{ID: "user-catalog-pick", OwnerID: "owner", Name: "User catalog pick", Active: true,
+		Revision: 1, Status: "preparing", PreparationRequestedAt: now, Definition: environment.Definition{Tools: []environment.ToolChoice{
+			{ID: "node", Selector: environment.Selector{Kind: environment.SelectExact, Version: "22.0.0"}},
+		}}}
+	if _, err := s.profileCollection().InsertOne(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := claimCatalog(t, s, ctx, foreground, "worker", now); got.ID != foreground.StorageID() {
+		t.Fatalf("old background catalog overtook committed user demand: %q", got.Key.ID)
+	}
+}
+
 func TestComponentCatalogPreservesDataAndRetryDeadline(t *testing.T) {
 	s, ctx, uri := catalogIntegrationStore(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -169,8 +189,8 @@ func TestComponentCatalogPreservesDataAndRetryDeadline(t *testing.T) {
 		if state.Refresh.Failures != attempt || len(state.Releases) != 1 {
 			t.Fatalf("budget/snapshot=%+v", state)
 		}
-		if attempt < 3 && state.Refresh.Phase != tools.CatalogRetryWait || attempt == 3 && state.Refresh.Phase != tools.CatalogFailed {
-			t.Fatalf("unbounded phase=%s", state.Refresh.Phase)
+		if state.Refresh.Phase != tools.CatalogRetryWait {
+			t.Fatalf("transient provider outage became terminal: %s", state.Refresh.Phase)
 		}
 		if _, ok, err := restarted.ClaimComponentCatalog(ctx, "early", key.Source, retryNow, time.Minute); err != nil || ok {
 			t.Fatalf("early retry=%v,%v", ok, err)
