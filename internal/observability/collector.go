@@ -1,0 +1,365 @@
+package observability
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/koltsovdev/pandbox/internal/agents"
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
+	"github.com/koltsovdev/pandbox/internal/session"
+	"golang.org/x/sync/errgroup"
+)
+
+// DiagnosticCollectionInterval is the Manager's periodic runtime diagnostics cadence.
+const DiagnosticCollectionInterval = 30 * time.Second
+
+const (
+	defaultInventoryTimeout = 5 * time.Second
+	defaultRuntimeTimeout   = 5 * time.Second
+	defaultCollectorWorkers = 4
+)
+
+type Runtime interface {
+	appRuntime.SandboxRuntime
+	appRuntime.AgentRuntime
+}
+
+type Collector struct {
+	inventoryWindow diagnostics.Window
+	failureMu       sync.Mutex
+	failures        map[string]collectorFailure
+	sessions        interface {
+		SessionByID(context.Context, string) (session.Record, error)
+	}
+	runtime          Runtime
+	recorder         *Recorder
+	logger           *slog.Logger
+	inventoryTimeout time.Duration
+	runtimeTimeout   time.Duration
+	workers          int
+	collectMu        sync.Mutex
+	knownRuntimes    map[string]knownRuntime
+	pidHistory       *PIDHistory
+	now              func() time.Time
+}
+
+type collectorFailure struct {
+	reason     string
+	at         time.Time
+	suppressed uint64
+}
+type knownRuntime struct {
+	sessionID   string
+	incarnation string
+}
+
+type collectionResult struct {
+	sandbox     appRuntime.Sandbox
+	incarnation string
+	err         error
+}
+
+type diagnosticsResponse struct {
+	appRuntime.AgentMessage
+	Audit struct {
+		EarliestSequence uint64  `json:"earliest_sequence"`
+		LatestSequence   uint64  `json:"latest_sequence"`
+		ThroughSequence  uint64  `json:"through_sequence"`
+		NextSequence     uint64  `json:"next_sequence"`
+		HasMore          bool    `json:"has_more"`
+		Events           []Event `json:"events"`
+	} `json:"audit"`
+	Metrics RuntimeMetrics `json:"metrics"`
+}
+
+func (r *diagnosticsResponse) AgentEnvelope() appRuntime.AgentMessage { return r.AgentMessage }
+
+func NewCollector(runtime Runtime, recorder *Recorder, logger *slog.Logger) (*Collector, error) {
+	if runtime == nil || recorder == nil || logger == nil {
+		return nil, errors.New("diagnostic collector dependencies are required")
+	}
+	return &Collector{
+		runtime: runtime, recorder: recorder, logger: logger,
+		inventoryTimeout: defaultInventoryTimeout,
+		runtimeTimeout:   defaultRuntimeTimeout,
+		workers:          defaultCollectorWorkers,
+		knownRuntimes:    make(map[string]knownRuntime),
+		failures:         make(map[string]collectorFailure),
+		now:              time.Now,
+	}, nil
+}
+
+func (c *Collector) SetSessions(repository interface {
+	SessionByID(context.Context, string) (session.Record, error)
+}) {
+	c.sessions = repository
+}
+
+func (c *Collector) SetPIDHistory(history *PIDHistory) { c.pidHistory = history }
+
+func (c *Collector) Collect(ctx context.Context) error {
+	// Collection passes share the confirmed container-to-incarnation mapping.
+	// Serialize them so a slow manual collection cannot race the periodic loop
+	// and incorrectly retire a runtime observed by the other pass.
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+
+	inventoryStarted := time.Now()
+	inventoryCtx, cancelInventory := context.WithTimeout(ctx, c.inventoryTimeout)
+	sandboxes, err := c.runtime.ListManaged(inventoryCtx)
+	cancelInventory()
+	c.observeInventory(ctx, inventoryStarted, err)
+	if err != nil {
+		c.recorder.ObserveCollectionFailure()
+		return diagnostics.At("runtime_inventory", "inventory_failed", inventoryStarted, err, slog.String("collection_type", "inventory"))
+	}
+	seen := map[string]struct{}{}
+	candidates := make([]appRuntime.Sandbox, 0, len(sandboxes))
+	inventory := make(map[string]appRuntime.Sandbox, len(sandboxes))
+	for _, sandbox := range sandboxes {
+		if sandbox.ContainerID != "" {
+			inventory[sandbox.ContainerID] = sandbox
+		}
+		if !supportsDiagnostics(sandbox) {
+			if known, wasKnown := c.knownRuntimes[sandbox.ContainerID]; wasKnown {
+				c.removeKnownRuntime(sandbox, known, "runtime_unsupported")
+			}
+			continue
+		}
+		known, wasKnown := c.knownRuntimes[sandbox.ContainerID]
+		if !sandbox.Running {
+			if wasKnown {
+				c.removeKnownRuntime(sandbox, known, "container_stopped")
+			}
+			continue
+		}
+		if wasKnown && known.sessionID != sandbox.SessionID {
+			c.removeKnownRuntime(sandbox, known, "container_identity_changed")
+			wasKnown = false
+		}
+		if wasKnown && known.sessionID == sandbox.SessionID {
+			// A transient handshake failure must not turn a running container into
+			// a false container_missing event or erase its last good metrics.
+			seen[known.incarnation] = struct{}{}
+		}
+		candidates = append(candidates, sandbox)
+	}
+	for containerID, known := range c.knownRuntimes {
+		if _, present := inventory[containerID]; present {
+			continue
+		}
+		delete(c.knownRuntimes, containerID)
+		if c.recorder.RemoveRuntime(known.incarnation) {
+			c.recorder.Record(Event{Action: "runtime_unavailable", SandboxID: known.sessionID, ResourceType: "runtime", ResourceID: known.incarnation, RuntimeIncarnation: known.incarnation, Reason: "container_missing", Outcome: "lost"})
+		}
+	}
+
+	results := make(chan collectionResult, len(candidates))
+	var group errgroup.Group
+	group.SetLimit(c.workers)
+	for _, sandbox := range candidates {
+		sandbox := sandbox
+		group.Go(func() error {
+			incarnation, collectErr := c.collectRuntime(ctx, sandbox)
+			results <- collectionResult{sandbox: sandbox, incarnation: incarnation, err: collectErr}
+			return collectErr
+		})
+	}
+	result := group.Wait()
+	close(results)
+	for collected := range results {
+		// A successful authenticated handshake confirms the incarnation even
+		// when the following diagnostics request fails. Retaining that mapping
+		// prevents a transport error from masquerading as container loss.
+		if collected.incarnation == "" {
+			continue
+		}
+		previous, hadPrevious := c.knownRuntimes[collected.sandbox.ContainerID]
+		if hadPrevious && previous.incarnation != collected.incarnation {
+			delete(seen, previous.incarnation)
+			if c.recorder.RemoveRuntime(previous.incarnation) {
+				c.recorder.Record(Event{Action: "runtime_unavailable", SandboxID: previous.sessionID, ResourceType: "runtime", ResourceID: previous.incarnation, RuntimeIncarnation: previous.incarnation, Reason: "runtime_replaced", Outcome: "lost"})
+			}
+		}
+		c.knownRuntimes[collected.sandbox.ContainerID] = knownRuntime{sessionID: collected.sandbox.SessionID, incarnation: collected.incarnation}
+		seen[collected.incarnation] = struct{}{}
+	}
+	for _, incarnation := range c.recorder.RetainRuntimes(seen) {
+		c.recorder.Record(Event{Action: "runtime_unavailable", ResourceType: "runtime", ResourceID: incarnation, RuntimeIncarnation: incarnation, Reason: "container_missing", Outcome: "lost"})
+	}
+	return result
+}
+
+func supportsDiagnostics(sandbox appRuntime.Sandbox) bool {
+	return sandbox.ContainerID != "" && sandbox.SessionID != "" &&
+		(sandbox.Role == appRuntime.RoleWorkspace || sandbox.Role == appRuntime.RoleLogin) &&
+		appRuntime.ObserveRuntimeCompatibility(sandbox.Role, sandbox.RuntimeProtocol, sandbox.RuntimeContract, nil).State == appRuntime.CompatibilityCompatible
+}
+
+func (c *Collector) removeKnownRuntime(sandbox appRuntime.Sandbox, known knownRuntime, reason string) {
+	delete(c.knownRuntimes, sandbox.ContainerID)
+	if c.recorder.RemoveRuntime(known.incarnation) {
+		c.recorder.Record(Event{Action: "runtime_unavailable", SandboxID: known.sessionID, ResourceType: "runtime", ResourceID: known.incarnation, RuntimeIncarnation: known.incarnation, Reason: reason, Outcome: "lost"})
+	}
+}
+
+func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sandbox) (incarnationResult string, resultErr error) {
+	started := time.Now()
+	stage := "agent_connect"
+	defer func() {
+		if resultErr != nil {
+			resultErr = diagnostics.At(stage, stage+"_failed", started, resultErr, slog.String("sandbox_id", sandbox.SessionID), slog.String("container_id", sandbox.ContainerID), slog.String("collection_type", "runtime_diagnostics"), slog.Int64("budget_ms", c.runtimeTimeout.Milliseconds()))
+		}
+		if incarnationResult != "" {
+			sandbox.RuntimeIncarnation = incarnationResult
+		}
+		c.observeCollection(parent, sandbox, started, resultErr)
+	}()
+	ctx, cancel := context.WithTimeout(appRuntime.ControlContext(parent), c.runtimeTimeout)
+	defer cancel()
+	bridge, err := c.runtime.OpenAgent(ctx, sandbox)
+	if err != nil {
+		c.recorder.ObserveCollectionFailure()
+		return "", err
+	}
+	defer bridge.Close()
+	stage = "agent_identity"
+	identity := bridge.Identity()
+	if appRuntime.ObserveRuntimeCompatibility(identity.Role, identity.Protocol, identity.Contract, nil).State != appRuntime.CompatibilityCompatible ||
+		identity.SessionID != sandbox.SessionID || identity.Role != sandbox.Role || identity.Incarnation == "" {
+		c.recorder.ObserveCollectionFailure()
+		return "", fmt.Errorf("runtime agent identity mismatch: %+v", identity)
+	}
+	var frozen session.Record
+	if c.sessions != nil && sandbox.Role == appRuntime.RoleWorkspace {
+		frozen, _ = c.sessions.SessionByID(ctx, sandbox.SessionID)
+	}
+	stage = "diagnostics_request"
+	incarnation := identity.Incarnation
+	cursor := c.recorder.LastSequence(incarnation)
+	var through uint64
+	var latestMetrics RuntimeMetrics
+	for {
+		requestID := appRuntime.NewRequestID("runtime-diagnostics")
+		request := map[string]any{
+			"type": "runtime.diagnostics", "request_id": requestID,
+			"runtime_incarnation": incarnation, "after_sequence": cursor,
+		}
+		if through > 0 {
+			request["through_sequence"] = through
+		}
+		var response diagnosticsResponse
+		if collectErr := callDiagnostics(ctx, bridge, request, requestID, &response); collectErr != nil {
+			c.recorder.ObserveCollectionFailure()
+			return incarnation, collectErr
+		}
+		if through == 0 {
+			through = response.Audit.ThroughSequence
+			if through == 0 {
+				through = response.Audit.LatestSequence
+			}
+		}
+		if response.Audit.EarliestSequence > cursor+1 {
+			c.recorder.ObserveReplayGap()
+			c.recorder.Record(Event{Action: "audit_replay_gap", SandboxID: sandbox.SessionID, ResourceType: "runtime", ResourceID: incarnation, RuntimeIncarnation: incarnation, Reason: "retention_exhausted", Outcome: "detected"})
+		}
+		for _, event := range response.Audit.Events {
+			event.InstallationID = ""
+			event.SandboxID = sandbox.SessionID
+			if event.RuntimeIncarnation == "" {
+				event.RuntimeIncarnation = incarnation
+			}
+			event.ImageID = sandbox.ImageID
+			event.RuntimeContract = sandbox.RuntimeContract
+			event.ArtifactKey, event.Platform, event.CodexVersion = "", "", ""
+			event.AdapterContract, event.MetadataProvider, event.CapabilityEvidence = "", "", ""
+			event.ProfileID = frozen.ProfileID
+			if frozen.Environment != nil {
+				event.ArtifactKey = frozen.Environment.WorkspaceBuildKey
+				event.Platform = frozen.Environment.Platform
+			}
+			for _, tool := range frozen.Tools {
+				if tool.Name == agents.Codex {
+					event.CodexVersion = tool.Version
+					event.AdapterContract = tool.AdapterContract
+					event.MetadataProvider = tool.MetadataProvider
+					event.CapabilityEvidence = tool.CapabilityEvidence
+				}
+			}
+			if _, err := c.recorder.RecordAgentDurable(event); err != nil {
+				return incarnation, fmt.Errorf("durable diagnostic acceptance: %w", err)
+			}
+		}
+		c.recorder.ReplaceRuntime(incarnation, response.Metrics)
+		latestMetrics = response.Metrics
+		next := response.Audit.NextSequence
+		if next == 0 {
+			next = response.Audit.LatestSequence
+			if count := len(response.Audit.Events); count > 0 {
+				next = response.Audit.Events[count-1].Sequence
+			}
+		}
+		if next < cursor {
+			c.recorder.ObserveCollectionFailure()
+			return incarnation, errors.New("runtime diagnostics cursor moved backwards")
+		}
+		c.recorder.AdvanceSequence(incarnation, next)
+		if !response.Audit.HasMore {
+			if c.pidHistory != nil {
+				c.pidHistory.Observe(sandbox, incarnation, latestMetrics, c.now().UTC())
+			}
+			return incarnation, nil
+		}
+		if next == cursor {
+			c.recorder.ObserveCollectionFailure()
+			return incarnation, errors.New("runtime diagnostics page made no progress")
+		}
+		cursor = next
+	}
+}
+
+func callDiagnostics(ctx context.Context, bridge appRuntime.AgentBridge, request map[string]any, requestID string, response *diagnosticsResponse) error {
+	if err := bridge.Send(ctx, request); err != nil {
+		return err
+	}
+	for {
+		var raw json.RawMessage
+		if err := bridge.Receive(ctx, &raw); err != nil {
+			return err
+		}
+		var envelope appRuntime.AgentMessage
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			return fmt.Errorf("decode runtime diagnostics envelope: %w", err)
+		}
+		if !appRuntime.IsAgentReply(requestID, envelope) {
+			continue
+		}
+		if envelope.Type == "error" {
+			return &appRuntime.AgentError{Code: envelope.Code, Message: envelope.Message, Retryable: envelope.Retryable, Acceptance: envelope.Acceptance}
+		}
+		if err := json.Unmarshal(raw, response); err != nil {
+			return fmt.Errorf("decode runtime diagnostics response: %w", err)
+		}
+		return nil
+	}
+}
+
+func (c *Collector) Run(ctx context.Context, interval time.Duration) {
+	_ = c.Collect(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = c.Collect(ctx)
+		}
+	}
+}

@@ -1,0 +1,204 @@
+package httpapi
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/github"
+	"github.com/koltsovdev/pandbox/internal/integrations"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
+)
+
+type integrationAPI struct {
+	service *integrations.Service
+	auth    authAPI
+}
+
+func (api integrationAPI) register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/integrations", api.auth.requireOwner(api.status))
+	mux.HandleFunc("POST /api/v1/integrations/codex/check", api.auth.requireOwner(api.retryCodexConnection))
+	mux.HandleFunc("POST /api/v1/integrations/claude/check", api.auth.requireOwner(api.checkClaudeConnection))
+	mux.HandleFunc("PUT /api/v1/integrations/claude/context", api.auth.requireOwner(api.setClaudeContext))
+	mux.HandleFunc("PUT /api/v1/integrations/claude", api.auth.requireOwner(api.connectClaude))
+	mux.HandleFunc("PUT /api/v1/integrations/gitlab", api.auth.requireOwner(api.connectGitLab))
+	mux.HandleFunc("PUT /api/v1/integrations/github", api.auth.requireOwner(api.connectGitHub))
+	mux.HandleFunc("DELETE /api/v1/integrations/{kind}", api.auth.requireOwner(api.disconnect))
+	mux.HandleFunc("POST /api/v1/integrations/codex/login", api.auth.requireOwner(api.startCodexLogin))
+	mux.HandleFunc("GET /api/v1/integrations/codex/login/current", api.auth.requireOwner(api.currentCodexLogin))
+	mux.HandleFunc("GET /api/v1/integrations/codex/login/{id}", api.auth.requireOwner(api.codexLogin))
+	mux.HandleFunc("DELETE /api/v1/integrations/codex/login/{id}", api.auth.requireOwner(api.cancelCodexLogin))
+}
+
+func (api integrationAPI) currentCodexLogin(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	flow, err := api.service.CurrentLoginFlow(owner.ID)
+	if err != nil {
+		if errors.Is(err, integrations.ErrLoginFlowNotFound) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		logRequestError(r, "read current Codex login", err)
+		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Codex login status is unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"login": flow})
+}
+
+func (api integrationAPI) status(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	status, err := api.service.Status(r.Context(), owner.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Integration status is unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"integrations": status})
+}
+
+func (api integrationAPI) connectGitLab(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	var input struct {
+		Token string `json:"token"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if err := api.service.ConnectGitLab(r.Context(), owner.ID, input.Token); err != nil {
+		logRequestError(r, "connect GitLab", err)
+		writeAPIError(w, http.StatusBadRequest, "invalid_gitlab_token", "GitLab could not verify this token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"connected": true})
+}
+
+func (api integrationAPI) connectGitHub(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	var input struct {
+		Token string `json:"token"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	kind, err := api.service.ConnectGitHub(r.Context(), owner.ID, input.Token)
+	if err != nil {
+		logRequestError(r, "connect GitHub", err)
+		message := "GitHub could not verify this token"
+		switch {
+		case errors.Is(err, github.ErrTokenScope):
+			message = "This classic GitHub token needs the repo scope"
+		case errors.Is(err, github.ErrTokenUnsupported):
+			message = "Use a GitHub personal access token (classic or fine-grained)"
+		}
+		writeAPIError(w, http.StatusBadRequest, "invalid_github_token", message)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"connected": true, "token_type": kind})
+}
+
+func (api integrationAPI) disconnect(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.Disconnect(r.Context(), owner.ID, r.PathValue("kind")); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "Integration could not be disconnected")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (api integrationAPI) startCodexLogin(w http.ResponseWriter, _ *http.Request, owner auth.Owner) {
+	flow, err := api.service.StartCodexLogin(owner.ID, owner.SessionVersion)
+	if err != nil {
+		writeAPIError(w, http.StatusConflict, "login_in_progress", "A Codex login is already running")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"login": flow})
+}
+
+func (api integrationAPI) codexLogin(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	flow, err := api.service.LoginFlow(owner.ID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, integrations.ErrLoginFlowNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "Codex login was not found")
+			return
+		}
+		writeAPIError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "Codex login state is temporarily unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"login": flow})
+}
+
+func (api integrationAPI) cancelCodexLogin(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.CancelLogin(owner.ID, r.PathValue("id")); err != nil {
+		if errors.Is(err, integrations.ErrLoginFlowNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "Codex login was not found")
+			return
+		}
+		writeAPIError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "Codex login could not be canceled yet")
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (api integrationAPI) retryCodexConnection(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.RetryCodexConnection(r.Context(), owner.ID); err != nil {
+		logRequestError(r, "retry Codex connection", err)
+		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Codex connection check is unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (api integrationAPI) connectClaude(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	var input struct {
+		Token string `json:"token"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if err := api.service.ConnectClaude(r.Context(), owner.ID, input.Token); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_claude_token", "Claude token could not be saved")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"saved": true})
+}
+
+func (api integrationAPI) checkClaudeConnection(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.CheckClaudeConnection(r.Context(), owner.ID); err != nil {
+		logRequestError(r, "check Claude connection", err)
+		writeAPIError(w, http.StatusConflict, "claude_check_not_ready", "Save the token and wait for delivery before checking the connection")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
+}
+
+func (api integrationAPI) setClaudeContext(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	var body struct {
+		AutoCompact    *bool  `json:"auto_compact"`
+		Threshold      int    `json:"threshold"`
+		PercentageBase string `json:"percentage_base"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	input := appRuntime.ClaudeContextSettings{Threshold: body.Threshold, PercentageBase: body.PercentageBase}
+	if body.AutoCompact != nil {
+		input.AutoCompact = *body.AutoCompact
+	}
+	if body.AutoCompact == nil || !input.Valid() {
+		writeAPIError(w, http.StatusBadRequest, "invalid_claude_context", invalidClaudeContextMessage)
+		return
+	}
+	if err := api.service.SetClaudeContextSettings(r.Context(), owner.ID, input); err != nil {
+		logRequestError(r, "save Claude context settings", err)
+		writeClaudeContextFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+var invalidClaudeContextMessage = fmt.Sprintf("Threshold must be %d–%d and percentage_base must be %s or %s",
+	appRuntime.ClaudeThresholdMin, appRuntime.ClaudeThresholdMax, appRuntime.ClaudePercentOfThreshold, appRuntime.ClaudePercentOfWindow)
+
+// Saved settings whose delivery failed are not lost: the coordinator retries.
+func writeClaudeContextFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, integrations.ErrClaudeContextDeliveryPending) {
+		writeAPIError(w, http.StatusServiceUnavailable, "delivery_pending", "Claude context settings were saved; delivery retries automatically")
+		return
+	}
+	writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Could not save Claude context settings; retry the save")
+}
