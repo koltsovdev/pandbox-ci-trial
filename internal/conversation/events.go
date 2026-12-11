@@ -12,6 +12,15 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+// WebInputText reads the provenance of an admitted message from its event.
+func (event Event) WebInputText() string {
+	if event.Type != EventUserInput || event.Data["from_web"] != true {
+		return ""
+	}
+	text, _ := event.Data["text"].(string)
+	return text
+}
+
 const (
 	// eventTimeout bounds one event insert or read-back.
 	eventTimeout = 10 * time.Second

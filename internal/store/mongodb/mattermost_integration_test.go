@@ -4,16 +4,24 @@ package mongodb
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/mattermost"
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/telegram"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
@@ -109,6 +117,204 @@ func TestMattermostLinkUniquenessAndRollback(t *testing.T) {
 	t.Run("checkpoint", func(t *testing.T) { checkMattermostCheckpoint(t, store, link) })
 	t.Run("accepted room and input position", func(t *testing.T) { checkMattermostCreatedRoom(t, store) })
 	t.Run("reserved export reference", func(t *testing.T) { checkFileExportOutbox(t, store) })
+	t.Run("connect generations", func(t *testing.T) { checkChatConnectionGenerations(t, store) })
+	t.Run("cold recovery from existing checkpoint", testMattermostColdRecovery)
+}
+
+type persistedMattermostFeed struct {
+	mattermost.Conversations
+	store *Store
+}
+
+func (s persistedMattermostFeed) Get(ctx context.Context, owner, id string) (conversation.Conversation, error) {
+	current, err := s.store.ConversationByID(ctx, id)
+	if err == nil && current.OwnerID != owner {
+		return conversation.Conversation{}, conversation.ErrNotFound
+	}
+	return current, err
+}
+
+func (s persistedMattermostFeed) Events(ctx context.Context, owner, id string, after uint64, limit int) ([]conversation.Event, <-chan struct{}, conversation.Conversation, error) {
+	current, err := s.Get(ctx, owner, id)
+	if err != nil {
+		return nil, nil, current, err
+	}
+	events, err := s.store.ConversationEventsAfter(ctx, id, after, limit)
+	return events, nil, current, err
+}
+
+func testMattermostColdRecovery(t *testing.T) {
+	const headSeq uint64 = 46592
+	const owner = "owner"
+	var reads atomic.Int32
+	type postedMessage struct {
+		ChannelID     string          `json:"channel_id"`
+		Message       string          `json:"message"`
+		PendingPostID string          `json:"pending_post_id"`
+		Props         json.RawMessage `json:"props"`
+	}
+	posts := make(chan postedMessage, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		reply := json.NewEncoder(out).Encode
+		switch req.URL.Path {
+		case "/api/v4/channels/channel":
+			_ = reply(map[string]string{"id": "channel", "type": "P"})
+		case "/api/v4/channels/channel/members/bot", "/api/v4/channels/channel/members/chat-owner":
+			out.WriteHeader(http.StatusOK)
+		case "/api/v4/config/client":
+			_ = reply(map[string]string{"MaxPostSize": "16383"})
+		case "/api/v4/websocket":
+			out.WriteHeader(http.StatusServiceUnavailable)
+		case "/api/v4/channels/channel/posts":
+			if req.URL.Query().Get("after") != "" {
+				_ = reply(map[string]any{"order": []string{}, "posts": map[string]any{}})
+			} else {
+				reads.Add(1)
+				out.WriteHeader(http.StatusRequestTimeout)
+			}
+		case "/api/v4/posts":
+			var p postedMessage
+			if err := json.NewDecoder(req.Body).Decode(&p); err != nil {
+				t.Errorf("decode simulated post: %v", err)
+				out.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			select {
+			case posts <- p:
+			default:
+				t.Error("unexpected repeated posts")
+			}
+			_ = reply(map[string]any{"id": p.PendingPostID, "channel_id": p.ChannelID, "user_id": "bot", "props": p.Props})
+		default:
+			t.Errorf("unexpected provider request %s", req.URL.Path)
+			http.NotFound(out, req)
+		}
+	}))
+	defer server.Close()
+	store, uri := providerMongoStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	room := conversation.Conversation{ID: "retained-room", OwnerID: owner, IdempotencyKey: "old-key",
+		Fingerprint: strings.Repeat("f", 64), SessionID: "sandbox", Status: conversation.StatusStopped,
+		EventSeq: headSeq + 1, Revision: 1, ActivityAt: now, UpdatedAt: now, CreatedAt: now,
+		Participants: []conversation.Participant{{Role: conversation.Primary, State: conversation.AgentIdle,
+			Spec: conversation.AgentSpec{Kind: "claude", Model: "opus", Effort: "high"}}}}
+	if inserted, err := store.InsertConversation(ctx, room); err != nil || !inserted {
+		t.Fatalf("seed conversation: inserted=%t err=%v", inserted, err)
+	}
+	for i, text := range []string{"original unconfirmed head", "later output"} {
+		event := conversation.Event{ConversationID: room.ID, Seq: headSeq + uint64(i), At: now, Type: conversation.EventAgentText,
+			Role: conversation.Primary, Data: map[string]any{"text": text}}
+		if err := store.InsertConversationEvent(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := mattermost.Link{Instance: fmt.Sprintf("%x", sha256.Sum256([]byte(server.URL))), ChannelID: "channel", ConversationID: room.ID}
+	input := mattermost.InputPosition{CreateAt: now.UnixMilli(), PostID: "last-input", After: "last-input"}
+	generation, err := store.InsertMattermostConnectedLink(ctx, link, headSeq-1, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := cryptoutil.NewAEAD(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, err := credentials.NewService(store, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := credentials.MattermostConfig{ServerURL: server.URL, PublicURL: "https://v1.example",
+		BotID: "bot", BotUsername: "pandbox", BoundUserID: "chat-owner", BotToken: "fixture-token"}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Put(ctx, owner, credentials.MattermostKind, credentials.MattermostName, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(ctx, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close(context.Background())
+	readVault, err := credentials.NewService(reopened, cipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	integration := mattermost.New(mattermost.Dependencies{Credentials: readVault, Links: reopened, Conversations: persistedMattermostFeed{store: reopened}})
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); integration.Run(workerCtx, owner) }()
+	defer func() { stopWorker(); <-done }()
+	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		checkpoint, err := reopened.MattermostCheckpoint(deadline, link)
+		if err != nil {
+			t.Fatalf("reopened checkpoint: %v", err)
+		}
+		if checkpoint.Generation != generation {
+			t.Fatalf("recovery changed the link generation: %+v", checkpoint)
+		}
+		if checkpoint.Seq == headSeq+1 {
+			break
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatalf("reader did not advance beyond %+v", checkpoint)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// The cold refusal probe makes two attempts. The post's own
+	// readback must also fail before it is sent with the mark.
+	if len(posts) != 2 || reads.Load() != 3 {
+		t.Fatalf("recovery read history %d times and dispatched %d posts", reads.Load(), len(posts))
+	}
+	first, second := <-posts, <-posts
+	label := []byte(`"title":"Possible duplicate"`)
+	if first.Message != "original unconfirmed head" || !bytes.Contains(first.Props, label) ||
+		second.Message != "later output" || bytes.Contains(second.Props, label) {
+		t.Fatalf("incorrect output after cold recovery: %+v then %+v", first, second)
+	}
+}
+
+func checkChatConnectionGenerations(t *testing.T, store *Store) {
+	t.Helper()
+	ctx := t.Context()
+	const room = "running-conversation"
+	mm := mattermost.Link{Instance: "server", ChannelID: "destination", ConversationID: room}
+	input := mattermost.InputPosition{CreateAt: 10, PostID: "recent-post", After: "recent-post"}
+	mmGen, err := store.InsertMattermostConnectedLink(ctx, mm, 11, input)
+	if err != nil || mmGen == "" {
+		t.Fatalf("insert Mattermost generation = %q, %v", mmGen, err)
+	}
+	if got, err := store.MattermostCheckpoint(ctx, mm); err != nil || got.Generation != mmGen || !got.Seeded || got.Seq != 11 {
+		t.Fatalf("output seed = %+v, %v", got, err)
+	}
+	if got, err := store.MattermostInputPosition(ctx, mm, mmGen); err != nil || got == nil || *got != input {
+		t.Fatalf("input seed = %+v, %v", got, err)
+	}
+	check := func(want chatintegrations.ChatLink) {
+		t.Helper()
+		got, err := store.ChatLinksForConversations(ctx, []string{room, "no-connect-generation"})
+		if err != nil || !slices.Equal(got, []chatintegrations.ChatLink{want}) {
+			t.Fatalf("stored link projection = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationMattermost, Instance: mm.Instance, ChatID: mm.ChannelID, ConversationID: room, Generation: mmGen})
+	if err := store.DeleteMattermostLink(ctx, mm, mmGen); err != nil {
+		t.Fatal(err)
+	}
+	tg := telegram.Link{OwnerID: "owner", BotID: 123, ChatID: -222, ConversationID: room}
+	tgGen, err := store.InsertTelegramConnectedLink(ctx, tg, 14)
+	if err != nil || tgGen == "" || tgGen == mmGen {
+		t.Fatalf("insert Telegram generation = %q, %v", tgGen, err)
+	}
+	if got, err := store.TelegramCheckpoint(ctx, tg); err != nil || got.Generation != tgGen || !got.Seeded || got.Seq != 14 || got.LinkedAt.IsZero() {
+		t.Fatalf("Telegram seed = %+v, %v", got, err)
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationTelegram, Instance: "123", ChatID: "-222", ConversationID: room, Generation: tgGen})
 }
 
 func checkMattermostCreatedRoom(t *testing.T, store *Store) {

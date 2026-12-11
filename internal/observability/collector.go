@@ -16,6 +16,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// DiagnosticCollectionInterval is the Manager's periodic runtime diagnostics cadence.
+const DiagnosticCollectionInterval = 30 * time.Second
+
 const (
 	defaultInventoryTimeout = 5 * time.Second
 	defaultRuntimeTimeout   = 5 * time.Second

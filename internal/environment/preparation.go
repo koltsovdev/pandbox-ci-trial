@@ -22,10 +22,18 @@ type Preparation struct {
 	MaxAttempts           int64            `json:"max_attempts"`
 	InfrastructureRetries int64            `json:"infrastructure_retries"`
 	NextAttemptAt         *time.Time       `json:"next_attempt_at,omitempty"`
+	Source                string           `json:"source,omitempty"`
+	Solving               bool             `json:"solving,omitempty"`
 	RetryAvailableAt      *time.Time       `json:"retry_available_at,omitempty"`
 	ReasonCode            string           `json:"reason_code,omitempty"`
 	Reason                string           `json:"reason,omitempty"`
 	CanRetry              bool             `json:"can_retry"`
 	ObservedAt            time.Time        `json:"observed_at"`
 	Percentage            *int             `json:"percentage"`
+
+	// Display only, never serialized: the one component this projection
+	// reports on, by its product name ("GitHub CLI", or "Codex 0.174.0" for a
+	// unit), and whether the wait is its version lookup.
+	Component string `json:"-"`
+	Lookup    bool   `json:"-"`
 }

@@ -17,7 +17,7 @@ code through the REST API.
 [Install guide](deploy/README.md#install-a-public-release) ·
 [OpenAPI](api/openapi.yaml) · [Security](SECURITY.md)
 
-![Claude Code answers a task sent from Telegram: three tool calls ending in passing Go tests, then the fix](docs/images/chat.png)
+![A task sent from the browser with a CSV attachment and two delivery ticks, followed by Claude Code’s reply and a file attached to the next draft](docs/images/chat.png)
 
 *Pandbox UI with demo data.*
 
@@ -30,27 +30,34 @@ awake. Reach your agents from wherever you are:
 
 | 🌐 Browser | ✈️ Telegram | 💬 Mattermost | 🔌 REST API |
 | :-- | :-- | :-- | :-- |
-| Live terminals, agent tabs and conversation history | Message your agents from your phone | Talk to agents in Mattermost channels | Create sandboxes and send tasks from your own code |
+| Send tasks, follow conversations and reopen live terminals | Message your agents from your phone | Talk to agents in Mattermost channels | Create sandboxes and send tasks from your own code |
 
 Close your browser while a terminal agent works and reconnect to the same
-live terminal later. For Telegram and Mattermost sessions, read the same
-conversation in the browser. Pandbox stores its workspace files, saved
-credentials and session history on your host. Your agents still talk to the
-model providers you connect.
+live terminal later. You can also write to agents in the browser, including
+in conversations started in Telegram or Mattermost. Messages appear as
+soon as you send them. One tick means Pandbox accepted the message. Two
+mean the agent received it. Attach files with the paperclip, paste them
+into the composer or drop them into the conversation.
+
+Pandbox stores its workspace files, saved credentials and session history
+on your host. Your agents still talk to the model providers you connect.
 
 ### Isolated sandboxes in one click
 
 Describe an environment once as a profile: CLI tools and versions from the mise
 registry, plus MongoDB, PostgreSQL, Redis or Playwright Chromium. Pandbox
-builds and checks the images ahead of time.
+installs and verifies tool versions in shared volumes and mounts them read-only
+in each sandbox. It downloads service images in the background. If a service
+cannot start, the workspace still opens and shows the reason. You can retry the
+service in the same sandbox.
 
 <table><tr>
 <td><img src="docs/images/profile-editor.png" alt="Editing a profile with Codex, Claude Code, Go, Node.js, PostgreSQL and Redis, Pandbox UI with demo data"></td>
-<td><img src="docs/images/profiles.png" alt="Profiles with their tool versions and the build queue preparing a second profile, Pandbox UI with demo data"></td>
+<td><img src="docs/images/profiles.png" alt="Profiles with their tool versions and a second profile waiting in the build queue, Pandbox UI with demo data"></td>
 </tr></table>
 
 Pick a profile, a GitHub or GitLab repository and an agent, click
-**Create sandbox**, and a fresh workspace starts from the prepared image with
+**Create sandbox**, and a fresh workspace opens with the profile's tools and
 your code checked out.
 
 ![The New sandbox dialog with a repository, a profile with Codex, Claude Code, Go, Node.js, PostgreSQL and Redis, and Full access selected, Pandbox UI with demo data](docs/images/new-sandbox.png)
@@ -100,11 +107,21 @@ start an agent or a terminal.
 
   ![A browser terminal showing Go test output next to Codex and Claude Code tabs of the same sandbox, Pandbox UI with demo data](docs/images/workspace.png)
 
-- **Voice input.** Dictate into an agent terminal in the browser. Pandbox
-  transcribes with your own OpenAI API key and inserts the text for you to send.
+- **Voice input.** Dictate in the conversation composer or an agent terminal
+  with your own OpenAI API key. In the composer, **Transcribe** adds the text
+  to the draft. **Transcribe & Send** sends the transcript with the draft and
+  attachments if the draft is unchanged. If you edit the draft while
+  transcribing, the transcript is added for you to review. In Telegram, a
+  voice message to the bot is transcribed with the same key: the bot replies
+  with the **Transcript** and sends it to the agent as your text message.
+
 - **Telegram and Mattermost bots.** Link your own bot, choose a profile and a
-  repository, and talk to an agent from chat. An experimental pair mode adds a
-  second agent as an advising peer.
+  repository, and talk to an agent from chat. Choose **Pair** when starting a
+  session in chat to add an advising peer that reviews the primary agent's
+  work.
+  In **Settings → Integrations**, each Telegram or Mattermost integration has
+  its own **Messages in chats** filters: **Peer**, **Tool calls**,
+  **Messages between agents**, and **System notices**.
 - **Call HTTP APIs without putting tokens in the sandbox.** Save a token in
   Pandbox and assign the connection to an environment profile. The agent calls
   the API through a local socket, and Pandbox substitutes the token in the

@@ -78,9 +78,17 @@ type messageWriter interface {
 	WriteMessage(*gelf.Message) error
 	Close() error
 }
+type gelfTransportDiagnosticsKey struct{}
+
+// WithGELFTransportDiagnostics requests transport measurements for a log record.
+func WithGELFTransportDiagnostics(ctx context.Context) context.Context {
+	return context.WithValue(ctx, gelfTransportDiagnosticsKey{}, true)
+}
+
 type pendingLog struct {
-	message *gelf.Message
-	bytes   int
+	message              *gelf.Message
+	bytes                int
+	transportDiagnostics bool
 }
 
 // Exporter owns the one sender, bounded queue and its connection. Closing the
@@ -168,7 +176,7 @@ func (e *Exporter) notice(reason string) {
 		e.local.Warn("Graylog export degraded", "event", "diagnostics_export_degraded", "outcome", "degraded", "reason_code", reason, "dropped", e.dropped.Load(), "send_errors", e.sendErrors.Load())
 	}
 }
-func (e *Exporter) enqueue(m *gelf.Message) error {
+func (e *Exporter) enqueue(m *gelf.Message, transportDiagnostics bool) error {
 	if e.outbox != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), logWriteBudget)
 		defer cancel()
@@ -199,7 +207,7 @@ func (e *Exporter) enqueue(m *gelf.Message) error {
 		return ErrDiagnosticCapacity
 	}
 	select {
-	case e.queue <- pendingLog{m, size}:
+	case e.queue <- pendingLog{message: m, bytes: size, transportDiagnostics: transportDiagnostics}:
 		e.queuedBytes += size
 		e.mu.Unlock()
 	default:
@@ -252,6 +260,9 @@ func (e *Exporter) run(ctx context.Context) {
 		// go-gelf has no deadline setter. The timer closes this exact connection;
 		// Close interrupts its real owner, and run stays the sole writer.
 		timer := time.AfterFunc(logWriteBudget, func() { _ = writer.Close() })
+		if p.transportDiagnostics {
+			p.message.Extra["_exported_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		}
 		err := writer.WriteMessage(p.message)
 		stopped := timer.Stop()
 		if err != nil || !stopped {
@@ -401,6 +412,13 @@ func addLogAttr(fields map[string]any, groups []string, a slog.Attr) {
 func (h *diagnosticHandler) Handle(ctx context.Context, r slog.Record) error {
 	fields := cloneFields(h.fields)
 	r.Attrs(func(a slog.Attr) bool { addLogAttr(fields, h.groups, a); return true })
+	transportDiagnostics, _ := ctx.Value(gelfTransportDiagnosticsKey{}).(bool)
+	if transportDiagnostics && h.exporter.outbox != nil {
+		syncs := h.exporter.outbox.SyncStats()
+		fields["gelf_http_sync_calls_total"] = syncs.Calls
+		fields["gelf_http_sync_duration_ns_total"] = syncs.Total.Nanoseconds()
+		fields["gelf_http_sync_max_ns"] = syncs.Max.Nanoseconds()
+	}
 	safe := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
 	if _, ok := fields["event_id"]; !ok {
 		var id [16]byte
@@ -421,6 +439,6 @@ func (h *diagnosticHandler) Handle(ctx context.Context, r slog.Record) error {
 	} else if r.Level < slog.LevelInfo {
 		level = 7
 	}
-	exportErr := h.exporter.enqueue(&gelf.Message{Version: "1.1", Host: "pandbox-v1", Short: r.Message, TimeUnix: float64(r.Time.UnixNano()) / 1e9, Level: level, Extra: extra})
+	exportErr := h.exporter.enqueue(&gelf.Message{Version: "1.1", Host: "pandbox-v1", Short: r.Message, TimeUnix: float64(r.Time.UnixNano()) / 1e9, Level: level, Extra: extra}, transportDiagnostics)
 	return errors.Join(err, exportErr)
 }

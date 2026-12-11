@@ -42,7 +42,7 @@ func seedRecoverySlots(t *testing.T, ctx context.Context, s *Store, slots ...too
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := s.savePreparationSlots(ctx, pool, slots); err != nil || !ok {
+	if ok, err := s.savePreparationSlots(ctx, pool, slots, ""); err != nil || !ok {
 		t.Fatalf("seed preparation slots: %v %v", ok, err)
 	}
 }
@@ -81,11 +81,11 @@ type recoveryClaimBoundaryStore struct {
 }
 
 func (s *recoveryClaimBoundaryStore) AcquirePreparationSlot(ctx context.Context, worker string, lease time.Duration) (tools.PreparationSlot, bool, error) {
-	slot, ok, err := s.Store.AcquirePreparationSlot(ctx, worker, lease)
-	if ok && err == nil {
+	slot, acquired, err := s.Store.AcquirePreparationSlot(ctx, worker, lease)
+	if acquired && err == nil {
 		s.afterAcquire(ctx, slot)
 	}
-	return slot, ok, err
+	return slot, acquired, err
 }
 
 func (s *recoveryClaimBoundaryStore) ClaimArtifact(ctx context.Context, worker string, lease time.Duration) (tools.Artifact, bool, error) {
@@ -126,8 +126,12 @@ func testRecoveryClaimFencesAttempt(t *testing.T) {
 					if ok, err := s.CompleteArtifactCleanup(ctx, old.BuildKey, old.Generation); err != nil || !ok {
 						t.Fatalf("cleanup: %v %v", ok, err)
 					}
-					if a, err := s.RetryArtifact(ctx, old.BuildKey, old.Generation, "retry-after-cleanup", 20); err != nil || a.Status != tools.ArtifactQueued || a.Attempt != nil {
-						t.Fatalf("retry did not requeue a fresh attempt: %+v %v", a, err)
+					// Seed the result of a predecessor Retry between observation
+					// and claim. The candidate must never take that fresh work.
+					if _, err := s.database.Collection(ToolArtifactsCollection).UpdateByID(ctx, old.BuildKey,
+						bson.M{"$set": bson.M{"status": tools.ArtifactQueued, "stage": "waiting_for_builder"},
+							"$unset": bson.M{"attempt": ""}}); err != nil {
+						t.Fatal(err)
 					}
 				}
 			}
