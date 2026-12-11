@@ -3,6 +3,7 @@ package environment
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -10,8 +11,31 @@ import (
 	"github.com/koltsovdev/pandbox/internal/artifact"
 )
 
+func TestUnitSessionRequiresACompositionAwareManager(t *testing.T) {
+	base := artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}
+	release := Resolution{LocalImage: base, WorkspaceImage: base.ImageID, BaseImage: base.ImageID, Platform: base.Platform,
+		EnvironmentFingerprint: "composition", Composition: &ToolComposition{Verification: artifact.ToolUnitVerification{Base: base}}}
+	frozen := release.FreezeForSession()
+	if frozen.WorkspaceImage != "" || frozen.LocalImage != (artifact.LocalImage{}) {
+		t.Fatal("unit-backed session would admit its base as a complete workspace to an older Manager")
+	}
+	if frozen.FrozenSandboxImage() != base || frozen.ReleaseID() != release.ReleaseID() {
+		t.Fatal("freezing lost the exact base or release identity")
+	}
+	encoded, err := json.Marshal(frozen)
+	var public Resolution
+	if err != nil || json.Unmarshal(encoded, &public) != nil || public.LocalImage != base || public.WorkspaceImage != base.ImageID {
+		t.Fatalf("the API lost the actual local image of a unit session: %s, %v", encoded, err)
+	}
+	release.Composition = nil
+	legacy := release.FreezeForSession()
+	if legacy.WorkspaceImage != base.ImageID || legacy.FrozenSandboxImage() != base {
+		t.Fatal("freezing changed a legacy workspace image binding")
+	}
+}
+
 func publishedFixture(now time.Time) Profile {
-	r := Resolution{ResolvedAt: now.Add(-2 * time.Hour), ValidUntil: now.Add(-time.Hour), Platform: "linux/arm64", BuildContract: "contract", BuildInputDigest: "lock", Tools: []Tool{{ID: "codex", Version: "1", SourceIdentity: "npm:codex@1"}}, Services: []Service{}, LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"}}
+	r := Resolution{ResolvedAt: now.Add(-2 * time.Hour), ValidUntil: now.Add(-time.Hour), Platform: "linux/arm64", BuildContract: LegacyWorkspaceBuildContract, BuildInputDigest: "lock", Tools: []Tool{{ID: "codex", Version: "1", SourceIdentity: "npm:codex@1"}}, Services: []Service{}, LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"}}
 	r.WorkspaceImage = r.LocalImage.ImageID
 	r.WorkspaceBuildKey, r.EnvironmentFingerprint, _ = r.Identity()
 	p := Profile{ID: "p", Revision: 1, Status: "failed", Definition: Definition{Tools: []ToolChoice{{ID: "codex", Selector: Selector{Kind: SelectLatest}}}, Services: []ServiceChoice{}}, Desired: &r, Ready: &r, Preparation: &Preparation{State: "failed", ReasonCode: "subprocess_failed"}}
@@ -40,12 +64,12 @@ func TestAdmissionUsesLastVerifiedReleaseRegardlessOfCandidate(t *testing.T) {
 			p.PendingDefinition, p.Desired, p.Status, p.Preparation = &candidate, nil, "preparing", &Preparation{State: "queued"}
 		}, AdmissionAdmitted},
 		{"unstamped_legacy_ready", func(p *Profile) { p.PublishedDefinition = "" }, AdmissionRejected},
-		{"build_contract_changed", func(p *Profile) { r := *p.Desired; r.BuildContract = "next"; p.Desired = &r }, AdmissionRejected},
+		{"build_contract_changed", func(p *Profile) { r := *p.Desired; r.BuildContract = "next"; p.Desired = &r }, AdmissionAdmitted},
 		{"build_contract_rebuilding", func(p *Profile) {
 			r := *p.Desired
 			r.BuildContract = "next"
 			p.Desired, p.Status, p.Preparation = &r, "preparing", &Preparation{State: "running"}
-		}, AdmissionWaiting},
+		}, AdmissionAdmitted},
 		{"failed_candidate_keeps_live_release", func(p *Profile) {
 			candidate := p.Definition
 			candidate.Tools = []ToolChoice{{ID: "codex", Selector: Selector{Kind: SelectExact, Version: "2"}}}
@@ -76,23 +100,6 @@ func TestAdmissionUsesLastVerifiedReleaseRegardlessOfCandidate(t *testing.T) {
 				t.Fatal("rejection lost its reason")
 			}
 		})
-	}
-}
-
-func TestLegacyUnstampedReadyRemainsUsableWhileItIsTheCurrentCandidate(t *testing.T) {
-	now := time.Now()
-	p := publishedFixture(now)
-	r := *p.Ready
-	r.ValidUntil = now.Add(time.Hour)
-	p.Ready, p.Desired, p.Status, p.Preparation, p.PublishedDefinition = &r, &r, "ready", nil, ""
-	if d := p.DecideAdmission(now); d.State != AdmissionAdmitted {
-		t.Fatalf("legacy current release rejected: %+v", d)
-	}
-	next := r
-	next.EnvironmentFingerprint = "next"
-	p.Desired, p.Status = &next, "preparing"
-	if d := p.DecideAdmission(now); d.State != AdmissionWaiting {
-		t.Fatalf("unstamped release without current candidate admitted: %+v", d)
 	}
 }
 

@@ -1,6 +1,6 @@
 import { useAPIConnectionList } from "../api-connections/useAPIConnectionList";
 import {PreparationStatus, releaseLabel, ReleaseStatus} from "./PreparationStatus";
-import { useState, type MouseEventHandler } from "react";
+import { useId, useState, type MouseEventHandler } from "react";
 import type { EnvironmentProfile, PreparationQueue } from "../../api";
 import { composition } from "./components";
 import {
@@ -10,6 +10,7 @@ import {
   type Editor,
 } from "./ProfileEditor";
 import { useEnvironmentProfiles } from "./useEnvironmentProfiles";
+import { profileListOrder } from "./profileOrdering";
 export function ProfileCards({
   profiles,
   selected,
@@ -29,21 +30,23 @@ export function ProfileCards({
   queue?: PreparationQueue;
   statusID?: string;
 }) {
+  // The card's aria-label names the profile, so the mark is its description.
+  const systemMark = useId();
   const [all, setAll] = useState(false),
     [query, setQuery] = useState(""),
     [details, setDetails] = useState(false);
   const normalize = (text: string) => text.trim().toLowerCase();
+  const ordered = profileListOrder(profiles);
   let items = all
-    ? [...profiles]
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .filter((item) =>
-          normalize(item.name + " " + composition(item.definition)).includes(
-            normalize(query),
-          ),
-        )
-    : profiles.slice(0, 2);
+    ? ordered.filter((item) =>
+        normalize(item.name + " " + composition(item.definition)).includes(
+          normalize(query),
+        ),
+      )
+    : ordered.slice(0, 2);
   if (!all && selected && !items.some((item) => item.id === selected.id))
     items = [items[0], selected].filter(Boolean);
+  const collapsedPair = !all && items.length === 2;
   // Manual Retry follows the server's can_retry, also while an older release is
   // admitted and only the candidate failed.
   const retry = selected?.preparation?.can_retry ? (
@@ -61,7 +64,7 @@ export function ProfileCards({
           hidden={profiles.length <= 2}
           onClick={() => setAll(!all)}
         >
-          {all ? "Recent profiles" : `All profiles (${profiles.length})`}
+          {all ? "Show fewer" : `All profiles (${profiles.length})`}
         </button>
       </div>
       <div className="design-profile-search" hidden={!all}>
@@ -75,6 +78,7 @@ export function ProfileCards({
       </div>
       <div
         className="design-profile-grid"
+        data-layout={collapsedPair ? "pair" : undefined}
         role="radiogroup"
         aria-label="Environment profile"
       >
@@ -82,10 +86,11 @@ export function ProfileCards({
           <button
             type="button"
             key={item.id}
-            className="design-profile-card"
+            className={item.id === "default" ? "design-profile-card design-profile-system" : "design-profile-card"}
             role="radio"
             aria-checked={item.id === selected?.id}
             aria-label={item.name}
+            aria-describedby={item.id === "default" ? systemMark : undefined}
             tabIndex={
               item.id === selected?.id ||
               (!items.some((p) => p.id === selected?.id) && i === 0)
@@ -120,6 +125,7 @@ export function ProfileCards({
           >
             <span className="design-card-top">
               <strong>{item.name}</strong>
+              {item.id === "default" && <span id={systemMark} className="profile-system-mark">System</span>}
               <span className="design-card-check" aria-hidden="true">
                 ✓
               </span>
@@ -148,7 +154,7 @@ export function ProfileCards({
           <button
             type="button"
             className="design-link"
-            hidden={!selected || selected.id === "default"}
+            hidden={!selected}
             onClick={onEdit}
           >
             Edit

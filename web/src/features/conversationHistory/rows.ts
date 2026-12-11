@@ -1,20 +1,12 @@
 import type { HistoryEvent } from "./types";
+import type { HistorySource } from "./messageFilterCategories";
 
-export const historySources = {
-  primary: "Primary",
-  peer: "Peer",
-  input: "Owner or API client",
-  tools: "Tool calls",
-  peers: "Messages between peers",
-  sandbox: "Messages between sandboxes",
-  system: "System notices",
-} as const;
-
-export type HistorySource = keyof typeof historySources;
-
-// Feed filters list the sources in this order; peer sources exist only in pairs.
-export const historySourceOrder = Object.keys(historySources) as HistorySource[];
-export const pairHistorySources: ReadonlySet<HistorySource> = new Set(["peer", "peers"]);
+export function feedAgentLabel(role: "primary" | "peer", pair: boolean, name: string | undefined, agents: ReadonlyMap<string, string>) {
+  const slot = role === "primary" ? 1 : 2;
+  if (!name) return pair || role === "peer" ? `Agent ${slot}` : "Agent";
+  const other = agents.get(role === "primary" ? "peer" : "primary");
+  return pair && other === name ? `${name} (${slot})` : name;
+}
 
 export type HistoryRow = {
   key: string;
@@ -52,7 +44,7 @@ const messageUpdates = new Set([
 
 export function historySource(event: HistoryEvent): HistorySource | undefined {
   if (event.type === "user.input" || event.type === "message.edited") return "input";
-  if (event.type.startsWith("sandbox.message")) return "sandbox";
+  if (event.type.startsWith("sandbox.message")) return "peers";
   if (event.type === "message" || event.type === "message.refused") {
     const from = textField(event.data, "from");
     const to = textField(event.data, "to");

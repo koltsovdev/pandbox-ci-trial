@@ -16,8 +16,8 @@ func (checkoutTestPlanner) BuildPreparationPlan(_ context.Context, record Record
 	return PreparationPlan{RepositoryID: record.RepositoryID, RepositoryPath: "team/repo"}, nil
 }
 
-func (checkoutTestPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error) {
-	return []GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}}, nil
+func (checkoutTestPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error) {
+	return MaterializedWorkspace{GitAccess: []GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}}, GitIdentity: &GitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}}, nil
 }
 
 func TestCreateWithoutCheckoutPublishesContextAndReplays(t *testing.T) {
@@ -62,7 +62,8 @@ func TestCreateWithoutCheckoutPublishesContextAndReplays(t *testing.T) {
 	}
 	var data appRuntime.EnvironmentContext
 	if err = json.Unmarshal([]byte(runtime.contexts[runtime.contextRevision]), &data); err != nil || !stored.IsReadyForWork() ||
-		data.Workspace != "/workspace" || data.SetupMode != "not_applicable" || len(data.GitAccess) != 1 || data.GitAccess[0].Host != "gitlab.example" {
+		data.Workspace != "/workspace" || data.SetupMode != "not_applicable" || len(data.GitAccess) != 1 || data.GitAccess[0].Host != "gitlab.example" ||
+		data.GitIdentity == nil || *data.GitIdentity != (appRuntime.ContextGitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}) {
 		t.Fatalf("identity-only workspace context: %+v ready=%t err=%v", data, stored.IsReadyForWork(), err)
 	}
 	if runtime.starts != 0 {

@@ -139,7 +139,7 @@ func runMattermostStockMessenger(t *testing.T) {
 			Generation: 1, ExecutionID: "exec", TurnID: "turn", Data: map[string]any{"phase": "completed", "status": "completed"}},
 	}
 	stockMessengerHistory(t, store, thinkingRoom, thinkingEvents)
-	conversations := conversation.NewService(store, store, nil, nil, nil)
+	conversations := conversation.NewService(store, nil, nil, nil)
 	defer conversations.Close()
 	startAdapter := func() func() {
 		adapter := mattermost.New(mattermost.Dependencies{Credentials: vault, Presentation: store, Links: store, Conversations: conversations, PublicOrigin: stock.server})

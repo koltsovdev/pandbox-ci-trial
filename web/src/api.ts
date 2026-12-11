@@ -1,5 +1,5 @@
 import type { ConversationSnapshot, ConversationSummary, HistoryCursor, HistoryPage } from "./features/conversationHistory/types";
-import type { HistorySource } from "./features/conversationHistory/rows";
+import type { MessageFilterCategory } from "./features/conversationHistory/messageFilterCategories";
 import type { StorageView } from "./features/statistics/types";
 import type { AgentKind, LaunchKind } from "./agents";
 import {
@@ -68,6 +68,17 @@ export interface TimeZoneSettings {
   revision: number;
 }
 
+export interface GitIdentity {
+  name: string;
+  email: string;
+}
+
+// Empty name and email mean nothing is saved and new sandboxes use default.
+export interface GitIdentitySettings extends GitIdentity {
+  revision: number;
+  default: GitIdentity;
+}
+
 export type SandboxLimitIssueCode = "unconfirmed" | "identity_conflict" | "cpu_quota_conflict" | "update_rejected";
 
 export interface SandboxLimitApplication {
@@ -85,7 +96,7 @@ export interface SandboxLimits {
   apply?: SandboxLimitApplication;
 }
 
-export type OwnerFeedSource = HistorySource;
+export type OwnerFeedSource = MessageFilterCategory["ownerSources"][number];
 
 export interface OwnerView {
   hidden_feed_sources: OwnerFeedSource[];
@@ -115,17 +126,6 @@ export interface ThemeSettings {
   sandbox_name_style?: SandboxNameStyle;
 }
 import { newIdentity } from "./identity";
-
-/** Experimental pair mode limits, stored on the server. */
-export interface PairSettings {
-  revision: number;
-  idle_seconds: number;
-  max_message_chars: number;
-  queue_limit: number;
-  messages_per_minute: number;
-}
-export type PairSettingKey = Exclude<keyof PairSettings, "revision">;
-export type PairSettingsLimits = Record<PairSettingKey, { min: number; max: number }>;
 
 export type MattermostChannelHeaderMode = "off" | "without_context" | "full";
 
@@ -160,12 +160,15 @@ export type TelegramStatusCardMode = "off" | "without_context" | "full";
 
 export type ChatAuthorDisplay = "automatic" | "line" | "bot_only";
 
+export type ChatMessageSource = Extract<MessageFilterCategory, { messengerOptional: true }>["id"];
+
 export interface ChatPresentation {
   thinking_details: boolean;
   author_display: ChatAuthorDisplay;
+  disabled_message_sources?: ChatMessageSource[];
 }
 
-export type MattermostPresentationPatch = Partial<Pick<ChatPresentation, "author_display">>;
+export type MattermostPresentationPatch = Partial<Pick<ChatPresentation, "author_display" | "disabled_message_sources">>;
 
 export interface TelegramSettings {
   bot_id: string;
@@ -285,6 +288,8 @@ export interface Preparation {
   max_attempts: number;
   infrastructure_retries: number;
   next_attempt_at?: string;
+  source?: string;
+  solving?: boolean;
   retry_available_at?: string;
   reason_code?: string;
   reason?: string;
@@ -344,6 +349,29 @@ export interface PreparationQueue {
   reason?: string;
   observed_at: string;
   revision: number;
+  // The live Worker's service image observations, one per digest. Service
+  // downloads run outside the preparation slots and never change the counts.
+  service_images?: ServiceImageStatus[];
+}
+// Display only: a profile is admitted without its service images.
+export interface ServiceImageStatus {
+  id: string;
+  version: string;
+  image: string;
+  state: "available" | "pulling" | "waiting_for_download" | "waiting" | "blocked" | "unknown";
+  reason_code?: string;
+  reason?: string;
+  next_attempt_at?: string;
+  observed_at?: string;
+  // The viewer's own last sandbox start of this image in this release.
+  last_start?: ServiceStartMark;
+}
+export interface ServiceStartMark {
+  outcome: "started" | "failed" | "not_checked";
+  stage?: ServiceStartFailure["stage"];
+  reason_code?: string;
+  exit_code?: number;
+  at?: string;
 }
 export interface EnvironmentProfilesSnapshot {
   profiles: EnvironmentProfile[];
@@ -383,6 +411,7 @@ export interface EnvironmentProfile {
   ready?: EnvironmentResolution;
   status: "preparing" | "ready" | "failed";
   failure?: string;
+  service_images?: ServiceImageStatus[];
 }
 export interface MiseTool {
   short: string;
@@ -526,6 +555,14 @@ export type AgentCatalogEntry = {
   efforts: AgentOption[];
 };
 export type AgentCatalog = Partial<Record<AgentKind, AgentCatalogEntry>>;
+export type AgentSelection = { kind: AgentKind; model: string; effort: string };
+/** The messenger between sandboxes: off, the sandboxes of the same repository, or all of the owner's. */
+export type MessengerMode = "off" | "project" | "all";
+export type RecentConversationConfiguration = {
+  participants: { role: "primary" | "peer"; agent: AgentSelection }[]; succeeded_at?: string;
+  messenger?: boolean; messenger_scope?: "project";
+};
+export type RecentAgentModel = AgentSelection & { succeeded_at?: string };
 
 /** Activity evidence of one execution. A runtime older than pending_since leaves it absent: activity unknown. */
 export type ExecutionObservation = {
@@ -538,10 +575,29 @@ export type ExecutionObservation = {
   pending_operations?: { boundary: string; started_at: string }[];
 };
 
+// Why a service did not start in this sandbox, from its first start or its
+// last retry. It stays while a retry is recovering.
+export interface ServiceStartFailure {
+  stage: "not_started" | "exited" | "not_ready";
+  reason_code: string;
+  exit_code?: number;
+  message: string;
+  observed_at: string;
+}
+
+export interface SessionService {
+  id: string;
+  version: string;
+  image: string;
+  connection: string;
+  state: "preparing" | "ready_at_start" | "ready" | "recovering" | "degraded" | "deleting" | (string & {});
+  start_failure?: ServiceStartFailure;
+}
+
 export interface Session {
   title?: string;
   session_mode?: "pair" | "solo";
-  session_integration?: "api" | "mattermost" | "telegram" | "unknown";
+  session_integration?: "api" | "mattermost" | "telegram" | "none" | "unknown";
   conversation_activity?: { working: boolean | null } | null;
   last_activity_at?: string;
   execution_observation?: ExecutionObservation | null;
@@ -551,7 +607,7 @@ export interface Session {
   task_description?: string;
   launch_mode?: "interactive" | "headless";
   repository_path?: string;
-  agent_selection?: { kind: AgentKind; model: string; effort: string };
+  agent_selection?: AgentSelection;
   agent_selection_revision?: number;
   view_revision?: number;
   first_work_ready_at?: string;
@@ -575,13 +631,7 @@ export interface Session {
   profile_id?: string;
   profile_revision?: number;
   environment?: EnvironmentResolution;
-  services?: {
-    id: string;
-    version: string;
-    image: string;
-    connection: string;
-    state: string;
-  }[];
+  services?: SessionService[];
   status: string;
   failure?: string;
   provisioning_phase?: string;
@@ -962,6 +1012,15 @@ export const api = {
     request<{ current: ConversationSummary | null; conversations: ConversationSummary[] }>(`/v1/sessions/${encodeURIComponent(id)}/conversations`, { signal, cache: "no-store" }),
   conversationSnapshot: (id: string, signal?: AbortSignal) =>
     request<{ conversation: ConversationSnapshot }>(`/v1/conversations/${encodeURIComponent(id)}`, { signal, cache: "no-store" }),
+  changeMessenger: (id: string, mode: MessengerMode, expected: MessengerMode) =>
+    request<{ mode: MessengerMode; changed: boolean }>(`/v1/conversations/${encodeURIComponent(id)}/messenger`, {
+      method: "PATCH", body: JSON.stringify({ mode, expected }),
+    }),
+  sendConversationMessage: (id: string, text: string, key: string, clientRef: string, signal?: AbortSignal,
+    attachments?: readonly { file: string }[]) =>
+    request<{ message: { id: string; state: string; client_ref?: string } }>(`/v1/conversations/${encodeURIComponent(id)}/messages`, {
+      method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({ to: "primary", text, client_ref: clientRef, attachments }), signal,
+    }),
   conversationEventsPage: (id: string, cursor?: HistoryCursor, signal?: AbortSignal) => {
     const query = cursor ? cursor.before === undefined ? `?after_seq=${cursor.after}` : `?before_seq=${cursor.before}` : "";
     return request<HistoryPage>(`/v1/conversations/${encodeURIComponent(id)}/history${query}`, { signal, cache: "no-store" });
@@ -1434,6 +1493,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ expected_revision, time_zone }),
     }),
+  gitIdentitySettings: (signal?: AbortSignal) =>
+    request<GitIdentitySettings>("/v1/settings/git-identity", { signal, cache: "no-store" }),
+  saveGitIdentitySettings: (expected_revision: number, name: string, email: string) =>
+    request<GitIdentitySettings>("/v1/settings/git-identity", {
+      method: "PUT",
+      body: JSON.stringify({ expected_revision, name, email }),
+    }),
   sandboxLimits: (signal?: AbortSignal) =>
     request<SandboxLimits>("/v1/settings/sandbox-limits", { signal, cache: "no-store" }),
   saveSandboxLimits: (expected_revision: number, cpu_percent: number, memory_gb: number, signal?: AbortSignal) =>
@@ -1455,18 +1521,6 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ expected_revision, recap_enabled }),
     }),
-  pairSettings: () =>
-    request<{ settings: PairSettings; limits: PairSettingsLimits }>(
-      "/v1/settings/pair",
-    ),
-  savePairSettings: (expected_revision: number, settings: PairSettings) =>
-    request<{ settings: PairSettings; limits: PairSettingsLimits }>(
-      "/v1/settings/pair",
-      {
-        method: "PUT",
-        body: JSON.stringify({ ...settings, expected_revision }),
-      },
-    ),
   mattermostSettings: (signal?: AbortSignal) =>
     request<MattermostSettings>("/api/v1/integrations/mattermost", { signal }),
   saveMattermostSettings: (input: MattermostSettingsInput) =>
@@ -1506,6 +1560,21 @@ export const api = {
   measureStorage: () => request<StorageView>("/v1/settings/storage/refresh", { method: "POST" }),
   resourceHistory: () =>
     request<{ samples: ResourceSnapshot[] }>("/v1/resources/history"),
+  recentConversationConfigurations: (signal?: AbortSignal) =>
+    request<{ configurations: RecentConversationConfiguration[]; models?: RecentAgentModel[] }>("/v1/conversations/recent-configurations", { signal }),
+  createConversation: (
+    repository: string, profile: { id: string; revision: number }, primary: AgentSelection,
+    agentFullAccess: boolean, key: string, signal?: AbortSignal, messenger: MessengerMode = "off",
+  ) =>
+    request<{ conversation: ConversationSnapshot }>("/v1/conversations", {
+      method: "POST", headers: { "Idempotency-Key": key },
+      body: JSON.stringify({
+        profile_id: profile.id, profile_revision: profile.revision, repository_id: repository,
+        agent_full_access: agentFullAccess, participants: [{ role: "primary", agent: primary }],
+        ...(messenger === "all" ? { messenger: true } : messenger === "project" ? { messenger_scope: "project" } : {}),
+      }),
+      signal,
+    }),
   createSession: (
     repository_id: string | undefined,
     capabilities: string[],
@@ -1514,6 +1583,7 @@ export const api = {
     idempotencyKey: string = newIdentity(),
     signal?: AbortSignal,
     agentFullAccess = false,
+    agentSelection?: AgentSelection,
   ) =>
     request<{ session: Session }>(
       "/v1/sessions",
@@ -1526,6 +1596,7 @@ export const api = {
           profile_id: profile.id,
           profile_revision: profile.revision,
           agent_full_access: agentFullAccess,
+          ...(agentSelection ? { agent_selection: agentSelection } : {}),
           ...(initial_terminal ? { initial_terminal } : {}),
         }),
         signal,

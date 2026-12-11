@@ -1,5 +1,6 @@
 // Package github is the small github.com client V1 needs: token validation,
-// the owner's accessible repositories and one repository by its numeric ID.
+// the token's login, the owner's accessible repositories and one repository
+// by its numeric ID.
 // Only github.com is supported; the addresses are fixed, not configurable.
 package github
 
@@ -111,15 +112,9 @@ func (c *Client) ValidateToken(ctx context.Context, token string) (TokenKind, er
 	if token == "" || len(token) > 1024 || strings.ContainsAny(token, "\r\n \t") {
 		return "", errors.New("GitHub token is invalid")
 	}
-	var user struct {
-		Login string `json:"login"`
-	}
-	header, err := c.do(ctx, token, "/user", nil, &user)
+	_, header, err := c.user(ctx, token)
 	if err != nil {
 		return "", err
-	}
-	if user.Login == "" {
-		return "", errors.New("GitHub returned no user for the token")
 	}
 	scopes, reported := header["X-Oauth-Scopes"]
 	switch {
@@ -160,6 +155,28 @@ func (c *Client) ListRepositories(ctx context.Context, ownerID string, page int)
 		return nil, false, err
 	}
 	return repositories, hasNextLink(header.Get("Link")), nil
+}
+
+// TokenLogin is the account name of a token the caller already holds.
+func (c *Client) TokenLogin(ctx context.Context, token string) (string, error) {
+	login, _, err := c.user(ctx, token)
+	return login, err
+}
+
+// user is GET /user for one token: the account login and the response
+// headers, which carry the classic token's scopes.
+func (c *Client) user(ctx context.Context, token string) (string, http.Header, error) {
+	var user struct {
+		Login string `json:"login"`
+	}
+	header, err := c.do(ctx, token, "/user", nil, &user)
+	if err != nil {
+		return "", nil, err
+	}
+	if user.Login == "" {
+		return "", nil, errors.New("GitHub returned no user for the token")
+	}
+	return user.Login, header, nil
 }
 
 // Repository loads one repository by its immutable numeric ID, which survives

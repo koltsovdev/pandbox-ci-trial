@@ -43,7 +43,6 @@ function sidebarProps(sandbox: Session): ComponentProps<typeof WorkspaceSidebar>
     owner: { id: "owner", username: "owner", setup_state: "active" }, sandboxes: [sandbox], tabs: {}, repositories: [],
     selectedSandbox: sandbox.id, selectedTab: null, settingsSelected: false, creation: null,
     grouped: false, inventoryReady: true, now: 0, cursors: {}, pageLoads: {}, pageErrors: {}, width: 288,
-    rename: { name: "Tab" as const, state: null, busy: false, begin: vi.fn(), change: vi.fn(), cancel: vi.fn(), save: vi.fn(async () => undefined) },
     mobileOpen: false, blocked: false, onWidth: vi.fn(), onGrouped: vi.fn(), onNew: vi.fn(), onSettings: vi.fn(),
     onSelectCreation: vi.fn(), onSelectSandbox: vi.fn(), onSelectTab: vi.fn(), onOpenTab: vi.fn(), onLoadMore: vi.fn(),
     onLoadMoreSessions: vi.fn(), canOpenTab: () => false, onHideMobile: vi.fn(), onNavigate: vi.fn(),
@@ -65,7 +64,8 @@ it("keeps the complete task title and groups by the linked repository", () => {
   const heading = screen.getByRole("heading", { name: apiSandbox.task_description });
   expect(heading).toBeVisible();
   expect(heading).toHaveAttribute("title", apiSandbox.task_description);
-  expect(screen.getAllByText(apiSandbox.task_description!)).toEqual([heading]);
+  expect(screen.getAllByText(apiSandbox.task_description!)).toHaveLength(1);
+  expect(heading).toContainElement(screen.getByText(apiSandbox.task_description!));
 });
 
 it("keeps the complete repository suffix in the visual fallback title", () => {
