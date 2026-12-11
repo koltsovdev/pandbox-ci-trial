@@ -78,6 +78,26 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.profile-service-notices {
+  margin: 0 0 .2rem;
+  padding: 0;
+  list-style: none;
+  font-size: .82rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-service-notices li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 .75rem; }
+.profile-service-notices [data-tone="warning"] { color: var(--color-warning); }
+.profile-service-notices [data-tone="failed"] { color: var(--color-danger); }
+.profile-service-images {
+  margin: .5rem 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--color-secondary);
+  font-size: .8rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
 .profile-list-progress {
   display: block;
   appearance: none;

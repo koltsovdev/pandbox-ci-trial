@@ -45,6 +45,7 @@ const (
 	CategoryService    = "service"     // V1's own containers, their images and data volumes
 	CategoryDatabase   = "database"    // V1's database
 	CategoryImages     = "images"      // images V1 prepared for tools and profiles
+	CategoryToolUnits  = "tool_units"  // installed tools shared by sandboxes
 	CategorySandboxes  = "sandboxes"   // sandbox containers, their volumes and files
 	CategoryBuildCache = "build_cache" // V1's BuildKit builder
 	CategoryLogs       = "logs"        // container logs and local diagnostics

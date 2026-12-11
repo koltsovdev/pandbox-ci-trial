@@ -25,6 +25,7 @@ var errCodexOwnerCreateRejected = errors.New("codex owner create was rejected be
 
 const codexProofRPCTimeout = 10 * time.Second
 const closeInterruptedLogin = "manager_restarted_during_login"
+const codexSignInUnsupported = "codex_sign_in_unsupported"
 
 const (
 	codexOwnerHealthProbeTimeout = 10 * time.Second
@@ -77,12 +78,11 @@ func (s *Service) transitionCodexConnection(ctx context.Context, state *flowStat
 	return stored, nil
 }
 
-func codexProvisioningFingerprint(spec appRuntime.SandboxSpec, operationID string, toolImage artifact.LocalImage) string {
+func codexProvisioningFingerprint(spec appRuntime.SandboxSpec, operationID string) string {
 	payload := struct {
 		Spec        appRuntime.SandboxSpec `json:"spec"`
 		OperationID string                 `json:"operation_id"`
-		ToolImage   artifact.LocalImage    `json:"tool_image"`
-	}{spec, operationID, toolImage}
+	}{spec, operationID}
 	encoded, _ := json.Marshal(payload)
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
@@ -153,18 +153,26 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 		}
 		switch metadata.Step {
 		case stepResolveSpec:
-			var baseLocal, toolLocal artifact.LocalImage
-			var toolRef artifact.Ref
 			if s.toolCatalog == nil {
 				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, errors.New("local tool catalog is unavailable")
 			}
-			baseLocal, toolRef, err = s.toolCatalog.ReadyForRole(ctx, agents.Codex, "auth-owner")
-			toolLocal = toolRef.LocalImage
+			baseLocal, unit, err := s.toolCatalog.ReadyMountedCodex(ctx)
 			if err != nil {
 				if retryErr := retry("tool_catalog_unavailable", err); retryErr != nil {
 					return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, errors.Join(err, retryErr)
 				}
 				continue
+			}
+			if unit == nil {
+				if retryErr := retry("codex_tool_preparing"); retryErr != nil {
+					return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, retryErr
+				}
+				continue
+			}
+			if !unit.CodexAuthOwner {
+				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, &appRuntime.ProvisioningFault{
+					Outcome: appRuntime.OutcomePermanentFailure, Reason: codexSignInUnsupported,
+				}
 			}
 			verifier, ok := s.runtime.(appRuntime.LocalImageVerifier)
 			if !ok {
@@ -173,19 +181,7 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 			if err := verifier.VerifyLocalImage(ctx, baseLocal); err != nil {
 				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, err
 			}
-			if err := verifier.VerifyLocalImage(ctx, toolLocal); err != nil {
-				if appRuntime.ProvisioningReason(err) == "local_image_missing" {
-					if reporter, ok := s.toolCatalog.(interface {
-						ReportUnavailable(context.Context, string, artifact.LocalImage) error
-					}); ok {
-						if reportErr := reporter.ReportUnavailable(ctx, "", toolLocal); reportErr != nil {
-							return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, errors.Join(err, reportErr)
-						}
-					}
-				}
-				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, err
-			}
-			baseImage, toolImage := baseLocal.ImageID, toolLocal.ImageID
+			baseImage := baseLocal.ImageID
 			if verifier, ok := s.runtime.(appRuntime.RoleRuntimeImageVerifier); ok {
 				if err := verifier.VerifyRoleRuntimeImage(ctx, baseImage, appRuntime.RoleLogin); err != nil {
 					return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, err
@@ -210,17 +206,19 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 				SessionID: metadata.SessionID, Image: baseImage, LocalImage: baseLocal, Role: appRuntime.RoleLogin,
 				AgentRuntime: true, CodexAuthProjection: true, CodexAuthOwner: true, PrivateHome: metadata.PrivateHome,
 				AgentEnvironment: s.codexOwnerAgentEnvironment(state),
+				ToolUnits:        codexUnitMounts(unit),
 			})
 			if freezeErr != nil {
 				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, freezeErr
 			}
-			fingerprint := codexProvisioningFingerprint(spec, metadata.OperationID, toolLocal)
+			fingerprint := codexProvisioningFingerprint(spec, metadata.OperationID)
 			_, err = s.transitionCodexConnection(ctx, state, metadata.Phase, stepResolveSpec, func(next *codexConnectionMetadata) {
-				next.Image, next.ToolImage = baseImage, toolImage
-				next.LocalImage, next.ToolLocalImage = baseLocal, toolLocal
+				next.Image, next.ToolImage = baseImage, ""
+				next.LocalImage, next.ToolLocalImage = baseLocal, artifact.LocalImage{}
 				// The same write stores the open binding that holds this
 				// generation; it is confirmed before the next external step.
-				next.ToolArtifact = &toolRef
+				next.ToolUnit = unit
+				next.ToolArtifact = nil
 				next.AgentEnvironment = append([]string(nil), spec.AgentEnvironment...)
 				next.SpecFingerprint, next.Step = fingerprint, stepEnsureContainer
 			})
@@ -259,10 +257,15 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 				}
 			}
 			spec := appRuntime.SandboxSpec{SessionID: metadata.SessionID, Image: metadata.Image, LocalImage: metadata.LocalImage, Role: appRuntime.RoleLogin, AgentRuntime: true, CodexAuthProjection: true, CodexAuthOwner: true, PrivateHome: metadata.PrivateHome, AgentEnvironment: append([]string(nil), metadata.AgentEnvironment...)}
+			spec.ToolUnits = codexUnitMounts(metadata.ToolUnit)
 			// Only this live executor's first marker and exclusively known non-dispatch
 			// outcomes prove absence. An inherited marker or any earlier ambiguous
 			// attempt keeps its obligation even if a later preflight fails.
 			result, ensureErr := s.provisioningRuntime.EnsureSandbox(ctx, appRuntime.ProvisioningSpec{SandboxSpec: spec, OperationID: metadata.OperationID, SpecFingerprint: metadata.SpecFingerprint})
+			var missing *appRuntime.ToolUnitUnavailable
+			if errors.As(ensureErr, &missing) {
+				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, s.recordMissingCodexUnit(ctx, missing)
+			}
 			rejected := result.Outcome == appRuntime.OutcomeRejected || result.Outcome == appRuntime.OutcomePermanentFailure
 			neverDispatched = neverDispatched && (result.Outcome == appRuntime.OutcomeNotDispatched || rejected)
 			if rejected {
@@ -292,6 +295,9 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 			}
 			_, err = s.transitionCodexConnection(ctx, state, metadata.Phase, stepEnsureContainer, func(next *codexConnectionMetadata) {
 				next.ContainerID, next.Step = result.Sandbox.ContainerID, stepEnsureTools
+				if metadata.ToolUnit != nil {
+					next.Step = stepEnsureStart
+				}
 				next.DisposableVolumes = append([]appRuntime.DisposableVolume(nil), result.Sandbox.DisposableVolumes...)
 			})
 			if errors.Is(err, errCodexLifecycleChanged) {
@@ -404,6 +410,11 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 			identity := appRuntime.OperationIdentity{SessionID: metadata.SessionID, Role: appRuntime.RoleLogin, OperationID: metadata.OperationID, SpecFingerprint: metadata.SpecFingerprint, ImageID: metadata.Image}
 			result, startErr := s.provisioningRuntime.EnsureInitialStart(ctx, owner, identity)
 			if result.Outcome == appRuntime.OutcomePermanentFailure || result.Outcome == appRuntime.OutcomeIdentityConflict {
+				if result.Outcome == appRuntime.OutcomePermanentFailure {
+					if missing := appRuntime.RejectedToolUnit(result.Sandbox, codexUnitMounts(metadata.ToolUnit)); missing != nil {
+						startErr = errors.Join(startErr, s.recordMissingCodexUnit(ctx, missing))
+					}
+				}
 				return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, &appRuntime.ProvisioningFault{Outcome: result.Outcome, Reason: result.Reason, Cause: startErr}
 			}
 			if startErr != nil || result.Outcome == appRuntime.OutcomeUnknown || result.Outcome == appRuntime.OutcomePending {
@@ -423,6 +434,15 @@ func (s *Service) provisionCodexOwner(ctx context.Context, state *flowState) (sa
 			sandbox := appRuntime.Sandbox{ContainerID: metadata.ContainerID, SessionID: metadata.SessionID, Role: appRuntime.RoleLogin}
 			bridge, bridgeErr := s.agentRuntime.OpenAgent(ctx, sandbox)
 			if bridgeErr != nil {
+				if metadata.ToolUnit != nil && errors.Is(bridgeErr, appRuntime.ErrSandboxContainerStopped) {
+					operation := appRuntime.OperationIdentity{SessionID: metadata.SessionID, Role: appRuntime.RoleLogin, OperationID: metadata.OperationID, SpecFingerprint: metadata.SpecFingerprint, ImageID: metadata.Image}
+					observed, observeErr := s.provisioningRuntime.ObserveSandbox(ctx, sandbox, operation)
+					if observeErr == nil && observed.Outcome == appRuntime.OutcomeConfirmed {
+						if missing := appRuntime.RejectedToolUnit(observed.Sandbox, codexUnitMounts(metadata.ToolUnit)); missing != nil {
+							return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, s.recordMissingCodexUnit(ctx, missing)
+						}
+					}
+				}
 				if errors.Is(bridgeErr, appRuntime.ErrUnsupportedRuntime) || errors.Is(bridgeErr, appRuntime.ErrSandboxIdentityMismatch) {
 					return appRuntime.Sandbox{}, appRuntime.AgentIdentity{}, bridgeErr
 				}
@@ -1300,6 +1320,19 @@ func retainOwnerVolumes(m *codexConnectionMetadata, observed appRuntime.Sandbox)
 // refusal is permanent and no Docker call follows; an unknown outcome is
 // retried and never read as absence.
 func (s *Service) confirmCodexToolBinding(ctx context.Context, metadata codexConnectionMetadata) error {
+	if metadata.ToolUnit != nil {
+		confirmer, ok := s.toolCatalog.(interface {
+			ConfirmToolUnitUse(context.Context, []artifact.ToolUnit) (bool, error)
+		})
+		if !ok {
+			return errors.New("mounted tool confirmation is unavailable")
+		}
+		allowed, err := confirmer.ConfirmToolUnitUse(ctx, codexUnitMounts(metadata.ToolUnit))
+		if err == nil && !allowed {
+			err = &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomePermanentFailure, Reason: "codex_tool_unit_released"}
+		}
+		return err
+	}
 	confirmer, ok := s.toolCatalog.(artifactUseConfirmer)
 	if !ok {
 		return errors.New("artifact confirmation is unavailable")
@@ -1312,4 +1345,20 @@ func (s *Service) confirmCodexToolBinding(ctx context.Context, metadata codexCon
 		return &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomePermanentFailure, Reason: "codex_tool_artifact_released"}
 	}
 	return nil
+}
+
+func codexUnitMounts(unit *artifact.ToolUnit) []artifact.ToolUnit {
+	if unit == nil {
+		return nil
+	}
+	return []artifact.ToolUnit{unit.Clone()}
+}
+
+func (s *Service) recordMissingCodexUnit(ctx context.Context, missing *appRuntime.ToolUnitUnavailable) error {
+	if recorder, ok := s.toolCatalog.(interface {
+		RecordToolUnitLoss(context.Context, artifact.ToolUnit) error
+	}); ok {
+		return errors.Join(missing, recorder.RecordToolUnitLoss(ctx, missing.Unit))
+	}
+	return missing
 }

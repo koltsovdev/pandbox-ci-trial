@@ -4,12 +4,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
 type replayWriteContextKey struct{}
+type markedPostContextKey struct{}
+
+func markUnprovenPost(ctx context.Context) context.Context {
+	return context.WithValue(ctx, markedPostContextKey{}, true)
+}
+
+func isMarkedPost(ctx context.Context) bool {
+	marked, _ := ctx.Value(markedPostContextKey{}).(bool)
+	return marked
+}
 
 type replayWriteScope struct {
 	key    deliveryWriteKey
@@ -24,8 +36,14 @@ type replayThread struct {
 // Only the ordered reader uses the receipts. A replacement worker joins the
 // previous reader before using the same link's in-memory state.
 type replayWrites struct {
+	messageFilter      chatintegrations.OutputMessageFilter
+	hiddenToolStarts   map[toolCardKey]uint64
+	hiddenToolResult   uint64
 	seq                uint64
+	eventAt            time.Time
 	recovering         bool
+	proofFailures      int
+	markedRecovery     bool
 	receipts           map[deliveryWriteKey]*postReceipt
 	threadRoots        map[deliveryWriteKey]replayThread
 	textAuthor         *answerIdentity
@@ -37,6 +55,7 @@ type replayWrites struct {
 func (w *replayWrites) settledThrough(seq uint64) {
 	if w.seq <= seq {
 		w.recovering = false
+		w.proofFailures, w.markedRecovery = 0, false
 		clear(w.receipts)
 		clear(w.threadRoots)
 		w.textAuthor = nil
@@ -44,6 +63,11 @@ func (w *replayWrites) settledThrough(seq uint64) {
 		w.replacement = false
 		w.replacementChecked = false
 	}
+}
+
+func markedRecovery(ctx context.Context) bool {
+	scope, ok := ctx.Value(replayWriteContextKey{}).(replayWriteScope)
+	return ok && scope.writes != nil && scope.writes.markedRecovery
 }
 
 func (s replayWriteScope) receipt(part string) (*postReceipt, deliveryWriteKey) {
@@ -86,6 +110,8 @@ type replaySink struct {
 func (s replaySink) scoped(ctx context.Context, seq uint64, kind string) context.Context {
 	if s.writes.seq != seq {
 		s.writes.seq = seq
+		s.writes.eventAt = time.Time{}
+		s.writes.proofFailures, s.writes.markedRecovery = 0, false
 		clear(s.writes.receipts)
 		clear(s.writes.threadRoots)
 		s.writes.textAuthor = nil

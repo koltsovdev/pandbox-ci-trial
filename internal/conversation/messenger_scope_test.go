@@ -404,7 +404,7 @@ func TestProjectMessengerWideningPreservesToolsAcrossStarts(t *testing.T) {
 	if got := room.stored().View(Primary); got.ExecutionID != before.ExecutionID || got.Generation != before.Generation {
 		t.Fatalf("switch changed the process = %+v", got)
 	}
-	room.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
+
 	rs.clock.Add(2 * time.Hour)
 	room.onRunner(func(r *runner) { r.housekeeping() })
 	room.eventually("idle", func() bool { return room.stored().View(Primary).State == AgentIdle })

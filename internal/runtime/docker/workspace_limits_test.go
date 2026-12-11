@@ -269,7 +269,7 @@ func TestWorkspaceLimitsDoNotDispatchWithUnknownCapacity(t *testing.T) {
 	}
 }
 
-func TestWorkspaceLimitsComposeConfirmationCapsOnCreateAndApply(t *testing.T) {
+func TestWorkspaceLimitsSetOrdinaryCreateAndProtectLegacyConfirmationOnApply(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		confirmation bool
@@ -281,7 +281,6 @@ func TestWorkspaceLimitsComposeConfirmationCapsOnCreateAndApply(t *testing.T) {
 			runtime, engine, _ := newWorkspaceLimitTestRuntime()
 			engine.info.NCPU = 4
 			spec := workspaceSpec(test.name)
-			spec.EnvironmentConfirmation = test.confirmation
 			create := func(name string) {
 				t.Helper()
 				engine.containerInspectErr = errdefs.ErrNotFound
@@ -292,7 +291,7 @@ func TestWorkspaceLimitsComposeConfirmationCapsOnCreateAndApply(t *testing.T) {
 			}
 			assertLimits := func(stage string, limits containertypes.Resources, cpu, memory int64) {
 				t.Helper()
-				if test.confirmation {
+				if test.confirmation && !strings.HasPrefix(stage, "Create ") {
 					cpu = min(cpu, preparationlimits.MaxNanoCPUs)
 					memory = min(memory, preparationlimits.Memory)
 					if limits.CPUShares != preparationlimits.CPUShares || limits.PidsLimit == nil || *limits.PidsLimit != preparationlimits.PIDs {
@@ -321,14 +320,19 @@ func TestWorkspaceLimitsComposeConfirmationCapsOnCreateAndApply(t *testing.T) {
 			save(0, 100, 3, 0)
 			create("above cap")
 			assertLimits("Create above cap", engine.containerOptions.HostConfig.Resources, 4_000_000_000, 3<<30)
+			if test.confirmation {
+				// Simulate the labels and resource settings of a retained legacy probe.
+				engine.containerLabels[environmentConfirmationLabel] = "true"
+				engine.limits.CPUShares = preparationlimits.CPUShares
+				pids := int64(preparationlimits.PIDs)
+				engine.limits.PidsLimit = &pids
+			}
 			engine.listed = []containertypes.Summary{{ID: engine.id, Labels: engine.containerLabels, ImageID: engine.containerImage}}
 			reapply(1)
 			assertLimits("Reapply above cap", engine.limits, 4_000_000_000, 3<<30)
 
 			save(1, 10, 1, 1)
 			assertLimits("Save below cap", engine.limits, 400_000_000, 1<<30)
-			create("below cap")
-			assertLimits("Create below cap", engine.containerOptions.HostConfig.Resources, 400_000_000, 1<<30)
 			assertLimits("confirmed below cap", engine.limits, 400_000_000, 1<<30)
 
 			save(2, 100, 3, 1)

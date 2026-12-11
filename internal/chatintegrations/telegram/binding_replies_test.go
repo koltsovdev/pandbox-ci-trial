@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -43,11 +44,14 @@ func bindingReplyWorker(t *testing.T) (*worker, *[]string) {
 	w.client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/setMyCommands") {
 			var input struct {
-				Scope botCommandScope `json:"scope"`
+				Scope    botCommandScope `json:"scope"`
+				Commands []botCommand    `json:"commands"`
 			}
-			want := botCommandScope{Type: "chat", ChatID: testOwner}
-			if err := json.NewDecoder(req.Body).Decode(&input); err != nil || input.Scope != want || w.bound.Load() != testOwner {
-				t.Error("commands were registered outside the bound owner's DM")
+			private := botCommandScope{Type: "chat", ChatID: testOwner}
+			groups := botCommandScope{Type: "all_group_chats"}
+			if err := json.NewDecoder(req.Body).Decode(&input); err != nil || (input.Scope != private && input.Scope != groups) ||
+				w.bound.Load() != testOwner || !slices.Equal(input.Commands, unlinkedOwnerCommands) {
+				t.Error("binding registered commands outside the verified unlinked scopes")
 			}
 			return botOK(true)
 		}

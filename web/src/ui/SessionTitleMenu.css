@@ -1,0 +1,27 @@
+.session-title-options { min-width: 0; max-width: 100%; }
+.session-title-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-shell .header-title-line .session-title-trigger {
+  display: flex;
+  align-items: center;
+  gap: .36rem;
+  min-height: 2rem;
+  max-width: 100%;
+  padding: 0 .2rem;
+  color: var(--color-text);
+  background: transparent;
+  text-align: start;
+  font-weight: inherit;
+}
+.app-shell .header-title-line .session-title-options h1 { padding-inline: .2rem; margin-inline: -.2rem; overflow: visible; }
+.session-title-trigger svg { flex: none; color: var(--color-muted); }
+.session-title-trigger[data-filtered="true"] svg { color: var(--color-accent); }
+.app-shell .session-title-trigger:is(:hover, [aria-expanded="true"]) { background: var(--color-hover); }
+.app-shell .header-title-line .session-title-edit-trigger { justify-content: center; width: 2.25rem; }
+
+.session-title-options .session-title-menu {
+  z-index: 12;
+  width: min(15rem, calc(100vw - 5.25rem));
+  min-width: 0;
+  max-height: min(28rem, calc(100dvh - 5rem));
+  overflow: auto;
+}

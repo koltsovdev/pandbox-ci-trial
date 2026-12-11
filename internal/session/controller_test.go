@@ -270,8 +270,8 @@ func (permanentPlanner) BuildPreparationPlan(context.Context, Record) (Preparati
 	return PreparationPlan{}, fmt.Errorf("%w: repository ID is invalid", ErrPermanentProvisioning)
 }
 
-func (permanentPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error) {
-	return nil, nil
+func (permanentPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error) {
+	return MaterializedWorkspace{}, nil
 }
 
 func TestControllerPermanentPlanFailureDoesNotRetry(t *testing.T) {

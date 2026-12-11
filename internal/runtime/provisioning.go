@@ -109,6 +109,10 @@ type ImageMaterializer interface {
 	EnsureImage(context.Context, string, string) (string, error)
 }
 
+type CachedImageMaterializer interface {
+	EnsureCachedImage(context.Context, string, string) (string, error)
+}
+
 type ServiceResourceSpec struct {
 	ContainerID string
 
@@ -127,6 +131,33 @@ type ServiceResourceRuntime interface {
 	DeleteServiceContainer(context.Context, ServiceResourceSpec) error
 	DeleteServiceVolume(context.Context, ServiceResourceSpec) error
 	DeleteServiceNetwork(context.Context, string, string, string) error
+}
+
+// ServiceStart is a first-start observation of a service container. A
+// container awaiting its first start is started; one whose process has
+// exited since its start is reported with its exit code and left stopped.
+type ServiceStart struct {
+	Ready      bool
+	Exited     bool
+	ExitCode   int
+	ObservedAt time.Time
+}
+
+// ServiceStartObserver serves a sandbox's first service start and the retry
+// of a service that never became ready. Recovery and the health observer of
+// a running sandbox keep ObserveServiceReady, which restarts a stopped
+// service on every observation. With a ContainerID in the spec the
+// observation is tied to that instance, else to the service's name.
+type ServiceStartObserver interface {
+	ObserveServiceStart(context.Context, ServiceResourceSpec) (ServiceStart, error)
+}
+
+// ServiceInstanceProbe checks one recorded service container, by the ID in
+// the spec, without starting or removing it. A missing or stopped one, or a
+// check that finished with a non-zero code, is not ready; an error is no
+// answer, except ErrServiceCheckTimedOut.
+type ServiceInstanceProbe interface {
+	ServiceInstanceReady(context.Context, ServiceResourceSpec) (bool, error)
 }
 
 // ServiceDiagnosis explains why a sidecar service is not ready. The runtime
