@@ -28,9 +28,11 @@ func (c *Controller) retryMutation(record Record, step LifecycleStep, result app
 	return c.retry(record, record.Lifecycle.Provision.OperationID, step, cause)
 }
 
+// nextService is the first service still to start. A service that failed to
+// start is settled without being Ready: the sandbox goes on without it.
 func nextService(spec FrozenProvisionSpec) int {
 	for index := range spec.ServiceSteps {
-		if !spec.ServiceSteps[index].Ready {
+		if step := spec.ServiceSteps[index]; !step.Ready && !failedAtStart(step) {
 			return index
 		}
 	}
@@ -84,11 +86,13 @@ func (c *Controller) ensureServiceImage(record Record) error {
 	if !ok {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "service image materializer is unavailable")
 	}
-	ctx, cancel := c.provisionContext(record, 2*time.Minute)
+	ctx, cancel := c.provisionContext(record, min(2*time.Minute, serviceStartDeadline(record.Lifecycle.Provision).Sub(c.now().UTC())))
 	_, err = materializer.EnsureImage(ctx, manifest.Manifest.Image, record.Lifecycle.Provision.Spec.Environment.Platform)
 	cancel()
 	if err != nil {
-		return c.retry(record, record.Lifecycle.Provision.OperationID, StepEnsureServiceImage, err)
+		return c.serviceStepFailed(record, index, StepEnsureServiceImage, err, func() (ServiceStartFailure, *ServiceObservation) {
+			return c.imageStartFailure(record, index, err)
+		})
 	}
 	lifecycle := record.Lifecycle.Clone()
 	lifecycle.Provision.Spec.ServiceSteps[index].ImageMaterialized = true
@@ -110,6 +114,9 @@ func (c *Controller) ensureServiceVolume(record Record) error {
 	defer cancel()
 	observed, ensureErr := services.EnsureServiceVolume(ctx, manifest)
 	if err := provisioningOutcomeError(observed, ensureErr); err != nil {
+		if handled, settleErr := c.refusedServiceResource(record, index, StepEnsureServiceVolume, observed, err, "service_volume_unavailable", ": its volume could not be prepared; no start was attempted"); handled {
+			return settleErr
+		}
 		return c.retryMutation(record, StepEnsureServiceVolume, observed, ensureErr)
 	}
 	lifecycle := record.Lifecycle.Clone()
@@ -136,6 +143,9 @@ func (c *Controller) ensureServiceContainer(record Record) error {
 	id := observed.Sandbox.ContainerID
 	ensureErr = provisioningOutcomeError(observed, ensureErr)
 	if ensureErr != nil {
+		if handled, settleErr := c.refusedServiceResource(record, index, StepEnsureServiceContainer, observed, ensureErr, "service_container_unavailable", ": its container was refused; no start was attempted"); handled {
+			return settleErr
+		}
 		if id != "" && record.Lifecycle.Provision.Spec.ServiceSteps[index].ContainerID == "" {
 			lifecycle := record.Lifecycle.Clone()
 			lifecycle.Provision.Spec.ServiceSteps[index].ContainerID = id
@@ -165,13 +175,32 @@ func (c *Controller) observeService(record Record) error {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, err.Error())
 	}
 	ctx, cancel := c.provisionContext(record, 10*time.Second)
-	ready, observeErr := services.ObserveServiceReady(ctx, manifest)
-	cancel()
-	if ready.Outcome != appRuntime.OutcomePending {
-		observeErr = provisioningOutcomeError(ready, observeErr)
+	var ready appRuntime.ProvisioningResult
+	var observeErr error
+	if starter, ok := services.(appRuntime.ServiceStartObserver); ok {
+		// First start: a process that exited is a confirmed outcome, not a
+		// reason to start it again until the readiness bound.
+		var started appRuntime.ServiceStart
+		started, observeErr = starter.ObserveServiceStart(ctx, manifest)
+		ready = appRuntime.ProvisioningResult{Outcome: appRuntime.OutcomePending, ObservedAt: started.ObservedAt}
+		if started.Ready {
+			ready.Outcome = appRuntime.OutcomeConfirmed
+		}
+		cancel()
+		if observeErr == nil && started.Exited {
+			return c.serviceExited(record, index, started.ExitCode)
+		}
+	} else {
+		ready, observeErr = services.ObserveServiceReady(ctx, manifest)
+		cancel()
+		if ready.Outcome != appRuntime.OutcomePending {
+			observeErr = provisioningOutcomeError(ready, observeErr)
+		}
 	}
 	if observeErr != nil {
-		return c.retry(record, record.Lifecycle.Provision.OperationID, StepObserveService, observeErr)
+		return c.serviceStepFailed(record, index, StepObserveService, observeErr, func() (ServiceStartFailure, *ServiceObservation) {
+			return c.observationStartFailure(record, index)
+		})
 	}
 	lifecycle := record.Lifecycle.Clone()
 	if ready.Outcome != appRuntime.OutcomeConfirmed {
@@ -185,7 +214,9 @@ func (c *Controller) observeService(record Record) error {
 		_, _, err := c.commit(record, lifecycle.Provision.OperationID, LifecyclePatch{Lifecycle: lifecycle})
 		return err
 	}
+	started := c.now().UTC()
 	lifecycle.Provision.Spec.ServiceSteps[index].Ready = true
+	lifecycle.Provision.Spec.ServiceSteps[index].StartedAt = &started
 	lifecycle.Provision.Spec.ServiceSteps[index].Health = "ready"
 	lifecycle.Provision.Spec.ServiceSteps[index].ObservedAt = ready.ObservedAt
 	lifecycle.Provision.Spec.ServiceSteps[index].HealthFailures = 0
@@ -196,9 +227,16 @@ func (c *Controller) observeService(record Record) error {
 	return c.commitAndNotify(record, lifecycle.Provision.OperationID, LifecyclePatch{Lifecycle: immediate(lifecycle, c.now)})
 }
 
+// serviceProbeInterval spaces the readiness commands of a healthy service.
+// Each one starts a client such as mongosh, which costs up to a CPU-second.
+const serviceProbeInterval = time.Minute
+
 // A Ready workspace keeps its Terminal and process grants while the existing
-// controller observes its sidecar services. Three unsuccessful semantic probes
-// bound automatic recovery; an explicit retry clears the durable failure count.
+// controller observes its sidecar services. Every observation starts a
+// stopped service again. A healthy one runs its readiness command once per
+// serviceProbeInterval, measured from its last confirmation; a recovering one
+// runs it every time. Three unsuccessful observations bound automatic
+// recovery; an explicit retry clears the durable failure count.
 func (c *Controller) observeServiceHealth(record Record, lifecycle *Lifecycle) {
 	if record.Environment == nil || len(lifecycle.Provision.Spec.ServiceSteps) == 0 {
 		return
@@ -219,13 +257,29 @@ func (c *Controller) observeServiceHealth(record Record, lifecycle *Lifecycle) {
 			step.Health = "degraded"
 			continue
 		}
+		observe := services.ObserveServiceReady
+		running, between := services.(appRuntime.ServiceRunningObserver)
+		between = between && step.Health == "ready" && !step.ObservedAt.IsZero()
+		if between {
+			// A confirmation stamped ahead of the clock (the wall clock stepped
+			// back) is due now, not when the clock catches up with it.
+			elapsed := c.now().Sub(step.ObservedAt)
+			between = elapsed >= 0 && elapsed < serviceProbeInterval
+		}
+		if between {
+			observe = running.ObserveServiceRunning
+		}
 		probeCtx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-		ready, probeErr := services.ObserveServiceReady(probeCtx, spec)
+		ready, probeErr := observe(probeCtx, spec)
 		cancel()
 		if probeErr != nil {
 			c.logger.Warn("service health probe failed", "session_id", record.ID, "service_id", step.ID, "error", probeErr)
 		}
 		if ready.Outcome == appRuntime.OutcomeConfirmed && probeErr == nil {
+			if between {
+				// A running service keeps its last confirmation.
+				continue
+			}
 			step.Health = "ready"
 			step.ObservedAt = ready.ObservedAt
 			step.HealthFailures = 0

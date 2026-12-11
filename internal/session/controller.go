@@ -466,6 +466,10 @@ func (c *Controller) retry(record Record, operationID string, step LifecycleStep
 	if provisioning && next.After(lifecycle.Provision.Deadline) {
 		next = lifecycle.Provision.Deadline
 	}
+	// An optional service never waits into the time kept for the workspace.
+	if cutoff := serviceStartDeadline(lifecycle.Provision); provisioning && serviceStartStep(step) && next.After(cutoff) {
+		next = cutoff
+	}
 	if record.Status == StateIncompatible && (appRuntime.PermanentProvisioningError(cause) || lifecycle.Retry.Attempts >= 3) {
 		next = now.Add(time.Minute)
 	}

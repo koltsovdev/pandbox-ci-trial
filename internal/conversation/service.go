@@ -62,12 +62,10 @@ const (
 	provisioningTimeout = 30 * time.Minute
 	provisioningPoll    = 2 * time.Second
 	// housekeepingPeriod limits idle-stop delay to 5 seconds.
-	// With idle_seconds set to 0, the transition itself also stops the process.
 	housekeepingPeriod = 5 * time.Second
 	restartWindow      = 10 * time.Minute
 	restartBudget      = 3
 	maxUserInputChars  = 100_000
-	settingsRefresh    = 30 * time.Second
 	// saveTimeout bounds one pair state read-back and write.
 	saveTimeout = 10 * time.Second
 	// cancelTimeout bounds one execution cancellation and its check.
@@ -111,7 +109,6 @@ func (r CreateRequest) specs() []AgentSpec {
 
 type Service struct {
 	repository        Repository
-	settings          SettingsRepository
 	sandboxes         Sandboxes
 	executions        Executions
 	chatFiles         chatFileReader
@@ -153,12 +150,12 @@ type Service struct {
 	conversationActivity func(ownerID, sessionID string)
 }
 
-func NewService(repository Repository, settings SettingsRepository, sandboxes Sandboxes, executions Executions, logger *slog.Logger) *Service {
+func NewService(repository Repository, sandboxes Sandboxes, executions Executions, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{repository: repository, settings: settings, sandboxes: sandboxes, executions: executions, chatFileSlots: make(chan struct{}, chatFileReadSlots), logger: logger, now: time.Now, recoveryRetry: recoveryRetryMin,
+	return &Service{repository: repository, sandboxes: sandboxes, executions: executions, chatFileSlots: make(chan struct{}, chatFileReadSlots), logger: logger, now: time.Now, recoveryRetry: recoveryRetryMin,
 		outboxLimit: outboxLimit, documentLimit: documentLimit, stopReserve: stopReserve, links: newLinkCache(linkCacheSize), ctx: ctx, cancel: cancel, runners: map[string]*runner{}, finished: map[string]struct{}{}, waiters: map[string]map[chan struct{}]struct{}{}}
 }
 
@@ -500,7 +497,7 @@ func (s *Service) replayCreate(ctx context.Context, request CreateRequest, finge
 	}
 	s.adopt(existing.Clone(), true)
 	if existing.Status == StatusActive {
-		return s.loadConversation(ctx, request.OwnerID, existing.ID, true)
+		return s.loadConversation(ctx, request.OwnerID, existing.ID, true, nil)
 	}
 	return existing, nil
 }
@@ -511,7 +508,7 @@ func (s *Service) replayCreate(ctx context.Context, request CreateRequest, finge
 // process its start time and the CLI version from the sandbox's tools.
 // Those tools are frozen at acceptance and every generation uses that version.
 func (s *Service) Get(ctx context.Context, ownerID, id string) (Conversation, error) {
-	p, err := s.loadConversation(ctx, ownerID, id, true)
+	p, err := s.loadConversation(ctx, ownerID, id, true, nil)
 	if err != nil {
 		return Conversation{}, err
 	}
@@ -553,13 +550,17 @@ func (s *Service) Get(ctx context.Context, ownerID, id string) (Conversation, er
 }
 
 func (s *Service) load(ctx context.Context, ownerID, id string) (Conversation, error) {
-	return s.loadConversation(ctx, ownerID, id, false)
+	return s.loadConversation(ctx, ownerID, id, false, nil)
 }
 
-func (s *Service) loadConversation(ctx context.Context, ownerID, id string, verifyMessenger bool) (Conversation, error) {
+// loadConversation reads the conversation as its runner holds it, or as
+// stored without one. timing, when set, gets the runner's queue wait and
+// the run of that read (an admission's measurement).
+func (s *Service) loadConversation(ctx context.Context, ownerID, id string, verifyMessenger bool, timing *admissionTiming) (Conversation, error) {
 	if r := s.runner(id); r != nil {
 		var snapshot Conversation
-		err := r.call(ctx, func() error {
+		var queue, run time.Duration
+		err := r.timedCall(ctx, &queue, &run, func() error {
 			if r.conv.OwnerID != ownerID {
 				return ErrNotFound
 			}
@@ -578,6 +579,9 @@ func (s *Service) loadConversation(ctx context.Context, ownerID, id string, veri
 			snapshot = r.snapshot()
 			return nil
 		})
+		if timing != nil && commandAnswered(err) {
+			timing.loadQueue, timing.load = queue, run
+		}
 		if err == nil {
 			return snapshot, nil
 		}
@@ -711,17 +715,6 @@ func (s *Service) notify(id string) {
 	for wake := range waiters {
 		close(wake)
 	}
-}
-
-func (s *Service) Settings(ctx context.Context, ownerID string) (Settings, error) {
-	return s.settings.LoadSettings(ctx, ownerID)
-}
-
-func (s *Service) SaveSettings(ctx context.Context, ownerID string, value Settings, expectedRevision int64) (Settings, error) {
-	if !value.Valid() || expectedRevision < 0 {
-		return Settings{}, ErrInvalidInput
-	}
-	return s.settings.SaveSettings(ctx, ownerID, value, expectedRevision)
 }
 
 func (s *Service) runner(id string) *runner {

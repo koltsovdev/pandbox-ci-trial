@@ -96,25 +96,18 @@ func (r *runner) housekeeping() {
 	}
 }
 
-// idleAtOnce runs the idle check after a committed transition when the
-// idle stop is 0 (the first safe moment), and after an
-// inspection of a Codex process's background terminals settled. The
-// transition is a whole runner command (an output chunk, a message, a
-// cancel), with the writes it handed over: never between the rows of one
-// chunk.
-func (r *runner) idleAtOnce() {
-	inspected := r.inspected
+// afterTerminalInspection reruns idle and retirement checks when the Codex
+// background-terminal inspection settles at the end of a runner command.
+func (r *runner) afterTerminalInspection() {
+	if !r.inspected {
+		return
+	}
 	r.inspected = false
 	if r.conv.ServiceControlled || r.fenced || r.applying || r.conv.Status != StatusActive || r.conv.StopStatus != "" || r.unconfirmedMemory() {
 		return
 	}
-	if inspected {
-		// The checks the inspection was asked for (inspectTerminals).
-		for _, role := range r.conv.Roles() {
-			r.retireStalled(role)
-		}
-	} else if r.currentSettings().IdleSeconds != 0 {
-		return
+	for _, role := range r.conv.Roles() {
+		r.retireStalled(role)
 	}
 	for _, role := range r.conv.Roles() {
 		r.inspectTerminals(role)
@@ -125,8 +118,7 @@ func (r *runner) idleAtOnce() {
 // idleCheck ends the process of every quiet participant once the
 // conversation had no activity for idle_seconds.
 func (r *runner) idleCheck() {
-	settings := r.currentSettings()
-	if r.service.now().Sub(r.conv.ActivityAt) < settings.idle() {
+	if r.service.now().Sub(r.conv.ActivityAt) < idleTimeout {
 		return
 	}
 	// A running turn is activity even when a long tool prints nothing, and

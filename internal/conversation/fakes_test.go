@@ -28,10 +28,10 @@ import (
 // ---- repository ----
 
 type memoryRepository struct {
-	mu       sync.Mutex
-	pairs    map[string]Conversation
-	events   map[string][]Event
-	settings map[string]Settings
+	mu     sync.Mutex
+	pairs  map[string]Conversation
+	events map[string][]Event
+
 	// links are the stored subagent links; failLinkInserts fails that many
 	// inserts, lostLinkAcks stores that many but reports an error,
 	// failLinkLookups fails that many reads; linkLookups counts the reads.
@@ -92,7 +92,7 @@ type memoryRepository struct {
 }
 
 func newMemoryRepository() *memoryRepository {
-	return &memoryRepository{pairs: map[string]Conversation{}, events: map[string][]Event{}, settings: map[string]Settings{},
+	return &memoryRepository{pairs: map[string]Conversation{}, events: map[string][]Event{},
 		payloads: map[string]MessagePayload{}, outcomes: map[string]Message{},
 		commands: map[string]OperationCommand{}, operationOutcomes: map[string]Operation{}, recent: map[string]RecentConfiguration{}}
 }
@@ -559,30 +559,6 @@ func (m *memoryRepository) SubagentLinkByID(_ context.Context, id string) (Subag
 	}
 	link, ok := m.links[id]
 	return link, ok, nil
-}
-
-func (m *memoryRepository) LoadSettings(_ context.Context, owner string) (Settings, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if value, ok := m.settings[owner]; ok {
-		return value, nil
-	}
-	return DefaultSettings(), nil
-}
-
-func (m *memoryRepository) SaveSettings(_ context.Context, owner string, value Settings, expected int64) (Settings, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	current, ok := m.settings[owner]
-	if !ok {
-		current = DefaultSettings()
-	}
-	if current.Revision != expected {
-		return Settings{}, ErrSettingsConflict
-	}
-	value.Revision = expected + 1
-	m.settings[owner] = value
-	return value, nil
 }
 
 // clonePair deep-copies every field, like the Mongo store (which also keeps
@@ -2065,7 +2041,7 @@ func (h *harness) createRequest(primary, peer string) CreateRequest {
 }
 
 func (h *harness) newService() *Service {
-	s := NewService(h.repo, h.repo, h.sandboxes, h.executions, h.logger)
+	s := NewService(h.repo, h.sandboxes, h.executions, h.logger)
 	s.now = h.clock.Now
 	return s
 }
@@ -2137,15 +2113,6 @@ func (h *harness) onRunner(fn func(r *runner)) {
 	if err := r.call(context.Background(), func() error { fn(r); return nil }); err != nil {
 		h.t.Fatal(err)
 	}
-}
-
-func (h *harness) setSettings(mutate func(*Settings)) {
-	value := DefaultSettings()
-	mutate(&value)
-	h.repo.mu.Lock()
-	h.repo.settings["owner"] = value
-	h.repo.mu.Unlock()
-	h.onRunner(func(r *runner) { r.settingsAt = time.Time{} })
 }
 
 func base64Encode(data []byte) string { return base64.StdEncoding.EncodeToString(data) }

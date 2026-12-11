@@ -1,5 +1,9 @@
 import { useAPIConnectionList } from "../api-connections/useAPIConnectionList";
-import { AGENTS, AGENT_KINDS, LAUNCH_KINDS, isAgentKind, launchLabel, canLaunchAgent } from "../../agents";
+import { AGENTS, isAgentKind, launchLabel, canLaunchAgent, type AgentKind } from "../../agents";
+import { Button } from "../../ui/Button";
+import { Field } from "../../ui/Field";
+import { RadioChoices } from "../../ui/RadioChoices";
+import { Select } from "../../ui/Select";
 import { useAccess, useProtectedRead } from '../auth/useProtectedRead';
 import { isAuthInterruption } from '../auth/authOutcome';
 import {
@@ -10,6 +14,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { FocusTrap, Portal } from "@mantine/core";
 import {api} from "../../api";
 import type {
+  AgentSelection,
   IntegrationStatus,
   Repository,
   RepositorySource,
@@ -24,6 +29,7 @@ import {
   type Editor,
 } from "./ProfileEditor";
 import { ProfileDialog } from "./ProfileDialog";
+import { useAPIAgentSelection } from "./useAPIAgentSelection";
 import { useEnvironmentProfiles } from "./useEnvironmentProfiles";
 import { FullAccessConfirmation } from "./FullAccessConfirmation";
 import {
@@ -38,12 +44,16 @@ import {
   type SandboxDraft,
 } from "./preferences";
 import "./design.css";
-export type SandboxSubmission = { draft: SandboxDraft };
+export type SandboxSubmission = { draft: SandboxDraft; headless?: AgentSelection; classic?: AgentSelection };
+export type SandboxLaunchSelection = { mode: "headless" | "classic"; agent?: AgentSelection };
+
+const openWithOptions = [{value: "harness", label: "Harness"}, {value: "terminal", label: "Terminal"}] as const;
 
 export function NewSandboxDialog({
   ownerID,
   opened,
   integrations,
+  retryLaunch,
   onCancel,
   onClosed,
   onCreate,
@@ -53,18 +63,18 @@ export function NewSandboxDialog({
   ownerID: string;
   opened: boolean;
   integrations: IntegrationStatus;
+  retryLaunch?: SandboxLaunchSelection;
   catalog?: ToolCatalog[];
   onCancel: () => void;
   onClosed?: () => void;
   onCreate: (submission: SandboxSubmission) => void;
   onRepositoryResolved?: (repository: Repository) => void;
-  onCodexAction?: (action: Exclude<CodexConnectionAction, null>) => void;
+  onCodexAction?: (action: Exclude<CodexConnectionAction, null>, launch?: SandboxLaunchSelection) => void;
 }) {
   const preparationStatusID = useId();
   const suspended = useAccess().phase !== 'ready';
   const initial = useRef(loadDraft(ownerID));
   const defaults = initial.current;
-  const launchChosen = useRef(Boolean(defaults));
   const connection = useCodexConnection(integrations.codex_connection);
   const [recentRepositories,setRecentRepositories] = useState<Repository[]>([]);
   const [recentError,setRecentError] = useState(false);
@@ -84,18 +94,18 @@ export function NewSandboxDialog({
     id: defaults?.repository ?? "",
     valid: !defaults?.repository,
   });
-  const [launch, setLaunch] = useState(
-    defaults?.launch ?? (canLaunchAgent(integrations, AGENT_KINDS[0]) ? AGENT_KINDS[0] : "terminal"),
-  );
-  const [fullAccess, setFullAccess] = useState(
-    defaults?.agentFullAccess ?? false,
+  const [openWith, setOpenWith] = useState<"harness" | "terminal">("harness");
+  const [preferredKind, setPreferredKind] = useState<AgentKind>();
+  const [classicTerminal, setClassicTerminal] = useState(false);
+  const [fullAccessFor, setFullAccessFor] = useState(
+    defaults?.agentFullAccess && isAgentKind(defaults.launch) ? defaults.launch : null,
   );
   const warningRevision = 1;
-  const permissionProvider = isAgentKind(launch) ? launch : AGENT_KINDS[0];
   const [confirmed, setConfirmed] = useState(false),
-    [confirming, setConfirming] = useState(false),
+    [confirming, setConfirming] = useState<AgentKind | null>(null),
     [remember, setRemember] = useState(false),
-    [submitAfterConfirm, setSubmitAfterConfirm] = useState(false);
+    [submitAfterConfirm, setSubmitAfterConfirm] = useState<SandboxSubmission>();
+  const [confirmationProblem, setConfirmationProblem] = useState("");
   const [selected, setSelected] = useState<EnvironmentProfile | null>(null),
     [selectedID, setSelectedID] = useState(defaults?.profile?.id ?? "default");
   const [editor, setEditor] = useState<Editor | null>(null), [saving, setSaving] = useState(false);
@@ -115,48 +125,29 @@ export function NewSandboxDialog({
   closeCallback.current = onClosed;
   const select = (profile: EnvironmentProfile | null) => {
     setSelected(profile);
-    if (profile) {
-      setSelectedID(profile.id);
-      if (launch !== "terminal" && !profile.definition.tools.some((item) => item.id === launch)) {
-        setLaunch("terminal");
-        setFullAccess(false);
-      }
-    }
+    if (profile) setSelectedID(profile.id);
   };
   const connectionList = useAPIConnectionList(opened);
   const data = useEnvironmentProfiles(opened, selectedID, select);
   useEffect(() => {
     if (!opened) return;
     const draft = loadDraft(ownerID);
-    launchChosen.current = Boolean(draft);
     const profileID = draft?.profile?.id ?? "default";
-    // The published selection can still belong to a cancelled profile choice.
-    // Validate the restored launch against the draft's current profile instead.
-    const profile =
-      data.profiles.find((item) => item.id === profileID) ??
-      data.profiles.find((item) => item.id === "default");
-    const restoredLaunch =
-      profile && draft?.launch && draft.launch!=="terminal" && !profile.definition.tools.some((item) => item.id === draft.launch)
-        ? "terminal"
-        : (draft?.launch ?? (canLaunchAgent(integrations, AGENT_KINDS[0]) ? AGENT_KINDS[0] : "terminal"));
+    const restoredKind = isAgentKind(draft?.launch) ? draft.launch : undefined;
     setRepository(draft?.repository ?? "");
     setRepositoryQuery("");
     setSelectedID(profileID);
-    setLaunch(restoredLaunch);
-    setFullAccess(restoredLaunch !== "terminal" && (draft?.agentFullAccess ?? false));
+    setOpenWith("harness");
+    setPreferredKind(restoredKind);
+    setClassicTerminal(retryLaunch?.mode === "classic");
+    setFullAccessFor(draft?.agentFullAccess && restoredKind ? restoredKind : null);
     setConfirmed(false);
-    setConfirming(false);
+    setConfirming(null);
     setRemember(false);
-    setSubmitAfterConfirm(false);
+    setSubmitAfterConfirm(undefined);
+    setConfirmationProblem("");
     setEditor(null);
-  }, [opened, ownerID]);
-  const defaultAgentAvailable = canLaunchAgent(integrations, AGENT_KINDS[0]);
-  useEffect(() => {
-    if (!opened || launchChosen.current) return;
-    const agent = AGENT_KINDS[0];
-    // Keep the selected agent on a connection lapse so creation stays blocked.
-    if (defaultAgentAvailable && (!selected || selected.definition.tools.some(tool => tool.id === agent))) setLaunch(agent);
-  }, [opened, ownerID, defaultAgentAvailable, selected]);
+  }, [opened, ownerID, retryLaunch]);
   useEffect(() => {
     if (opened) {
       if (!suspended && !confirming && !editor) title.current?.focus({ preventScroll: true });
@@ -175,16 +166,32 @@ export function NewSandboxDialog({
     )
       focus.focus({ preventScroll: true });
   }, [opened, suspended]);
+  const harness = openWith === "harness";
+  const apiAgent = useAPIAgentSelection({ opened, enabled: opened && !suspended, ownerID, preferredKind, integrations,
+    profile: selected, retrySelection: retryLaunch?.agent });
+  const agent = harness ? apiAgent.kind : undefined;
+  const selection = harness ? apiAgent.selection : undefined;
+  const pendingAgent = submitAfterConfirm?.headless ?? submitAfterConfirm?.classic;
+  const confirmationSelection = pendingAgent && [
+    apiAgent.model?.id === pendingAgent.model ? apiAgent.model.label : pendingAgent.model,
+    apiAgent.efforts.find(effort => effort.id === pendingAgent.effort)?.label ?? pendingAgent.effort,
+  ].join(" · ");
+  const selectionID = useId();
+  const codexGuidance = harness && (agent === "codex" || (!agent && selected?.definition.tools.some(tool => tool.id === "codex")));
+  const claudeGuidance = harness && !canLaunchAgent(integrations, "claude") &&
+    (agent === "claude" || (!agent && selected?.definition.tools.some(tool => tool.id === "claude")));
+  const fullAccess = Boolean(agent && fullAccessFor === agent);
+  const setFullAccess = (enabled: boolean) => setFullAccessFor(enabled ? agent ?? null : null);
   const preference = useMemo<SandboxDraft>(
     () => ({
       repository,
-      launch,
+      launch: harness ? agent ?? "codex" : "terminal",
       profile: selected
         ? { id: selected.id, revision: selected.revision }
         : (defaults?.profile ?? { id: "default", revision: 1 }),
-      agentFullAccess: launch !== "terminal" && fullAccess,
+      agentFullAccess: fullAccess,
     }),
-    [repository, launch, selected, fullAccess],
+    [repository, harness, agent, selected, fullAccess],
   );
   const repositoryValid =
     (!repositoryQuery.trim() && !repository) ||
@@ -194,10 +201,10 @@ export function NewSandboxDialog({
     !selected ||
     selected.status !== "ready" ||
     !selected.ready ||
+    (harness && !selection) ||
     (selected.admission
       ? selected.admission.state !== "admitted"
-      : selected.ready.environment_fingerprint !== selected.desired?.environment_fingerprint) ||
-    (isAgentKind(launch) && (!selected.ready.tools.some(item => item.id === launch) || !canLaunchAgent(integrations, launch)));
+      : selected.ready.environment_fingerprint !== selected.desired?.environment_fingerprint);
 
   const blockedReason = !repositoryValid
     ? "repository_invalid"
@@ -205,7 +212,7 @@ export function NewSandboxDialog({
       ? "profile_missing"
       : selected.status !== "ready" || !selected.ready
         ? "profile_not_ready"
-        : launch === "codex" && !connection.canLaunch
+        : codexGuidance && !connection.canLaunch
           ? "codex_unavailable"
           : invalid
             ? "form_invalid"
@@ -226,6 +233,15 @@ export function NewSandboxDialog({
     integrations.codex_connection,
     selected?.id,
   ]);
+  const chooseLaunch = (next: typeof openWith) => {
+    if (next !== openWith) {
+      setClassicTerminal(false);
+      setFullAccessFor(null);
+      setConfirmed(false);
+      setConfirmationProblem("");
+      setOpenWith(next);
+    }
+  };
   const requestCreate = () => {
     diagnoseConnection("action_request", {
       ...connectionConfirmation(integrations.codex_connection),
@@ -233,18 +249,21 @@ export function NewSandboxDialog({
       profile_id: selected?.id,
       outcome: invalid ? "blocked" : "clicked",
     });
+    setConfirmationProblem("");
     if (invalid) return;
+    const submission = { draft: preference, ...(selection ? classicTerminal ? { classic: selection } : { headless: selection } : {}) };
     if (
-      launch !== "terminal" &&
+      agent &&
       fullAccess &&
       !confirmed &&
-      !warningAcknowledged(ownerID, warningRevision, permissionProvider)
+      !warningAcknowledged(ownerID, warningRevision, agent)
     ) {
-      setSubmitAfterConfirm(true);
-      setConfirming(true);
+      apiAgent.pinSelection();
+      setSubmitAfterConfirm(submission);
+      setConfirming(agent);
       return;
     }
-    onCreate({ draft: preference });
+    onCreate(submission);
   };
   const closeEditor = () => { setEditor(null); data.setError(""); };
   const restoreEditorFocus = () => {
@@ -268,8 +287,8 @@ export function NewSandboxDialog({
             ? `Reconnect ${selectedSource ? repositorySourceName(selectedSource) : "GitLab or GitHub"}, or clear the repository.`
             : !repositoryValid
               ? "Choose an available repository or clear the selection."
-              : launch === "codex" && !connection.canLaunch
-                ? "Connect Codex, or open with Terminal."
+              : harness && !selection && apiAgent.status === "ready" && selected.status === "ready" && selected.ready
+                ? "Choose a model from a connected agent in this environment."
                 : "";
   return (
     <>
@@ -286,7 +305,7 @@ export function NewSandboxDialog({
               hidden={suspended}
               style={suspended ? { display: 'none' } : undefined}
               aria-hidden={suspended || !!editor || undefined}
-              inert={suspended || confirming || !!editor || undefined}
+              inert={suspended || !!confirming || !!editor || undefined}
               onKeyDown={(event) => {
                 if (event.key === "Escape" && !confirming && !editor) {
                   event.preventDefault();
@@ -360,76 +379,35 @@ export function NewSandboxDialog({
                     />
                     <section className="design-section design-launch-section">
                       <h2>Open with</h2>
- {isAgentKind(launch) && !canLaunchAgent(integrations, launch) ? <p>Connect {AGENTS[launch].label} in Settings → Integrations.</p> : null}
-                      <div
-                        className="design-segments"
-                        role="radiogroup"
-                        aria-label="Open with"
-                      >
-                        {LAUNCH_KINDS.map((value) => (
-                          <button
-                            type="button"
-                            role="radio"
-                            key={value}
-                            aria-checked={launch === value}
-                            tabIndex={launch === value ? 0 : -1}
-                            disabled={
-                              value !== "terminal" &&
-                              Boolean(selected) &&
-                              !selected!.definition.tools.some(
-                                (item) => item.id === value,
-                              )
-                            }
-                            onClick={() => {
-                              launchChosen.current = true;
-                              setLaunch(value);
-                              if (value !== launch) {
-                                setFullAccess(false);
-                                setConfirmed(false);
-                              }
-                            }}
-                            onKeyDown={(event) => {
-                              if (
-                                [
-                                  "ArrowLeft",
-                                  "ArrowRight",
-                                  "ArrowUp",
-                                  "ArrowDown",
-                                ].includes(event.key)
-                              ) {
-                                event.preventDefault();
-                                const enabled = LAUNCH_KINDS.filter(
-                                  choice => choice === "terminal" || selected?.definition.tools.some(item => item.id === choice),
-                                );
-                                const direction = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
-                                const next = enabled[(enabled.indexOf(value) + direction + enabled.length) % enabled.length];
-                                if (
-                                  next === "terminal" ||
-                                  selected?.definition.tools.some(
-                                    (item) => item.id === next,
-                                  )
-                                ) {
-                                  launchChosen.current = true;
-                                  if (next !== launch) { setFullAccess(false); setConfirmed(false); }
-                                  setLaunch(next);
-                                  const parent =
-                                    event.currentTarget.parentElement;
-                                  requestAnimationFrame(() =>
-                                    parent
-                                      ?.querySelector<HTMLElement>(
-                                        '[aria-checked="true"]',
-                                      )
-                                      ?.focus(),
-                                  );
-                                }
-                              }
-                            }}
-                          >
-                            {launchLabel(value)}
-                          </button>
-                        ))}
-                      </div>
-                      <fieldset className="design-permissions" hidden={launch === "terminal"}>
+                      {claudeGuidance && <p>Connect {AGENTS.claude.label} in Settings → Integrations.</p>}
+                      <RadioChoices label="Open with" appearance="segments" value={openWith} onChange={chooseLaunch} options={openWithOptions} />
+                      {harness && apiAgent.status === "loading" && <p role="status">Loading agent settings…</p>}
+                      {harness && apiAgent.status === "failed" && <div className="design-agent-catalog-error">
+                        <p role="status">Agent catalog unavailable.</p>
+                        <Button type="button" appearance="compact" variant="secondary" onClick={apiAgent.retry}>Retry catalog</Button>
+                      </div>}
+                      {harness && <div className="design-agent-settings">
+                        <div className="form-field">
+                          <Field label="Model" htmlFor={`${selectionID}-model`} />
+                          <Select id={`${selectionID}-model`} label="Model" value={apiAgent.modelValue}
+                            display={apiAgent.model?.label ?? "Choose a model"} disabled={!apiAgent.modelOptions.length}
+                            onChange={value => {
+                              const kind = apiAgent.chooseModel(value);
+                              if (kind && kind !== agent) setFullAccessFor(null);
+                              setConfirmed(false);
+                              setConfirmationProblem("");
+                            }} fitViewport dropdownWidth="max(100%, min(18rem, calc(100vw - 3rem)))"
+                            getOptions={() => ({ groups: apiAgent.modelOptions })} />
+                        </div>
+                        <div className="form-field">
+                          <Field label="Reasoning effort" htmlFor={`${selectionID}-effort`} />
+                          <Select id={`${selectionID}-effort`} label="Reasoning effort" value={apiAgent.effort?.id ?? null}
+                            display={apiAgent.effort?.label ?? "Choose a model first"} disabled={!selection}
+                            onChange={apiAgent.chooseEffort} fitViewport
+                            getOptions={() => ({ groups: [{ options: apiAgent.efforts.map(({id, label}) => ({value: id, title: label})) }] })} />
+                        </div>
+                      </div>}
+                      <fieldset className="design-permissions" hidden={!harness} disabled={!selection}>
                         <legend>Permissions</legend>
                         <div className="design-permission-options">
                           {([
@@ -443,13 +421,14 @@ export function NewSandboxDialog({
                                 aria-label={label}
                                 checked={fullAccess === full}
                                 onChange={() => {
-                                  launchChosen.current = true;
+                                  if (!agent) return;
+                                  apiAgent.pinSelection();
                                   if (!full) {
                                     setFullAccess(false);
                                     setConfirmed(false);
-                                  } else if (warningAcknowledged(ownerID, warningRevision, permissionProvider)) {
+                                  } else if (warningAcknowledged(ownerID, warningRevision, agent)) {
                                     setFullAccess(true);
-                                  } else setConfirming(true);
+                                  } else setConfirming(agent);
                                 }}
                               />
                               <span className="design-permission-check" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="m3 8 3 3 7-7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg></span>
@@ -458,12 +437,21 @@ export function NewSandboxDialog({
                           ))}
                         </div>
                       </fieldset>
+                      {harness && <p className="design-hint">
+                        {classicTerminal ? "Classic terminal" : "Default mode"} ·{" "}
+                        <Button appearance="editor" variant="link" onClick={() => {
+                          apiAgent.pinSelection();
+                          setClassicTerminal(current => !current);
+                        }}>
+                          {classicTerminal ? "Switch to default mode" : "Switch to classic terminal"}
+                        </Button>
+                      </p>}
                       <div
                         className="design-codex-guidance"
-                        hidden={launch !== "codex" || connection.canLaunch}
+                        hidden={!codexGuidance || connection.canLaunch}
                       >
                         {connection.state === "not_connected" ? (
-                          <p>Connect Codex before starting a Codex tab.</p>
+                          <p>Connect Codex in Settings → Integrations.</p>
                         ) : (
                           <p>{connection.message}</p>
                         )}
@@ -473,7 +461,9 @@ export function NewSandboxDialog({
                             className="design-link"
                             onClick={() => {
                               saveDraft(ownerID, preference);
-                              onCodexAction(connection.action!);
+                              onCodexAction(connection.action!, {
+                                mode: classicTerminal ? "classic" : "headless", agent: apiAgent.retainedSelection,
+                              });
                             }}
                           >
                             {connection.action === "reconnect"
@@ -493,7 +483,7 @@ export function NewSandboxDialog({
                         role="status"
                         data-create-reason
                       >
-                        {reason}
+                        {reason || confirmationProblem}
                       </p>
                       <button
                         type="submit"
@@ -521,7 +511,7 @@ export function NewSandboxDialog({
         onDelete={async base => {
           await data.archive(base);
           const fallback = data.profiles.find(profile => profile.id === "default");
-          if (fallback) saveDraft(ownerID, { ...preference, profile: { id: fallback.id, revision: fallback.revision }, launch: (preference.launch==="terminal" || fallback.definition.tools.some(tool => tool.id === preference.launch)) ? preference.launch : "terminal", agentFullAccess: fallback.definition.tools.some(tool => tool.id === preference.launch) && preference.agentFullAccess });
+          if (fallback) saveDraft(ownerID, { ...preference, profile: { id: fallback.id, revision: fallback.revision }, agentFullAccess: fallback.definition.tools.some(tool => tool.id === preference.launch) && preference.agentFullAccess });
           closeEditor();
         }}
         onDiscardCandidate={base => {
@@ -537,29 +527,36 @@ export function NewSandboxDialog({
           }).catch(() => {}).finally(() => setSaving(false));
         }} />}
       <FullAccessConfirmation
-        provider={launchLabel(launch)}
-        opened={confirming}
+        provider={confirming ? launchLabel(confirming) : undefined}
+        selection={confirmationSelection}
+        opened={!!confirming}
         remember={remember}
         onRemember={setRemember}
         onCancel={() => {
-          setConfirming(false);
-          setSubmitAfterConfirm(false);
+          setConfirming(null);
+          setSubmitAfterConfirm(undefined);
           setFullAccess(false);
         }}
         onConfirm={() => {
-          if (isAgentKind(launch) && !canLaunchAgent(integrations, launch)) {
-            setSubmitAfterConfirm(false);
+          setConfirming(null);
+          setSubmitAfterConfirm(undefined);
+          if (!confirming || confirming !== agent || !canLaunchAgent(integrations, confirming)) {
             return;
           }
-          setConfirming(false);
           setFullAccess(true);
           setConfirmed(true);
-          if (remember) acknowledgeWarning(ownerID, warningRevision, permissionProvider);
-          if (submitAfterConfirm) {
-            setSubmitAfterConfirm(false);
-            if (!invalid)
-              onCreate({ draft: { ...preference, agentFullAccess: true } });
+          if (remember) acknowledgeWarning(ownerID, warningRevision, confirming);
+          if (!submitAfterConfirm || invalid) return;
+          const requested = submitAfterConfirm.draft;
+          const requestedAgent = submitAfterConfirm.headless ?? submitAfterConfirm.classic;
+          if (requestedAgent && (requested.profile.id !== preference.profile.id ||
+              requested.profile.revision !== preference.profile.revision || requested.repository !== preference.repository ||
+              !apiAgent.modelOptions.some(group => group.options.some(option => option.value === `${requestedAgent.kind}:${requestedAgent.model}` && !option.disabled)) ||
+              !apiAgent.efforts.some(effort => effort.id === requestedAgent.effort))) {
+            setConfirmationProblem("Review the updated environment and agent settings before creating.");
+            return;
           }
+          onCreate({ ...submitAfterConfirm, draft: { ...preference, agentFullAccess: true } });
         }}
       />
     </>

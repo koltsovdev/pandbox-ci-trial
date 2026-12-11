@@ -14,6 +14,7 @@ import { metadata, profileComponentName } from "../new-sandbox/components";
 import { useEnvironmentProfiles } from "../new-sandbox/useEnvironmentProfiles";
 import { hasReleaseUpdate, preparationPercentage, updateLabels, updatedComponentVersions } from "./profileUpdate";
 import { buildPosition, ProfilesQueue } from "./ProfilesQueue";
+import { ServiceImageDetails, ServiceNotices } from "./serviceImages";
 import "./profiles.css";
 
 function useAnimatedProgress(percentage: number | null, identity?: string) {
@@ -82,12 +83,6 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
   const percentage = active ? preparationPercentage(profile.preparation) : null;
   const displayed = useAnimatedProgress(percentage, profile.preparation?.identity);
   const reason = profile.preparation?.reason?.trim() || profile.failure?.trim() || "Environment preparation could not be completed";
-  const status = update ? updateLabels[update]
-    : ready ? "Ready" : failed ? shortFailure(reason)
-    : !preparing ? "Not ready"
-    : state === "queued" ? "Queued"
-    : state === "retry_wait" ? "Waiting to retry preparation"
-    : "Preparing";
   const changes = update ? updatedComponentVersions(profile) : undefined;
   const target = profile.preparation?.desired_fingerprint ?? profile.desired?.environment_fingerprint;
   const preparation = profile.preparation;
@@ -95,8 +90,17 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
   const position = queue?.worker_state === "ready" && state === "queued" && waitingForImage && preparation?.profile_revision === profile.revision &&
     preparation.desired_fingerprint === profile.desired?.environment_fingerprint && profile.desired?.workspace_build_key
     ? queue.queue?.items.find(item => item.kind === "workspace_environment" && item.build_key === profile.desired?.workspace_build_key)?.position : undefined;
-  const waiting = state === "queued" && (position ? `Waiting for environment image · ${buildPosition(position)}`
-    : waitingForImage ? "Waiting for environment image" : preparationStageLabel(preparation?.stage) || "Preparing environment");
+  const source = state === "retry_wait" ? preparation?.source : undefined;
+  const status = source ? `Waiting for ${source}`
+    : position ? `Queued, ${buildPosition(position)}`
+    : preparation?.solving ? "Building environment"
+    : update ? updateLabels[update]
+    : ready ? "Ready" : failed ? shortFailure(reason)
+    : !preparing ? "Not ready"
+    : state === "queued" ? "Queued"
+    : state === "retry_wait" ? "Waiting to retry preparation"
+    : "Preparing";
+  const waiting = state === "queued" && (waitingForImage ? "Waiting for environment image" : preparationStageLabel(preparation?.stage) || "Preparing environment");
   const rebuilding = changes?.length === 0 && !profile.candidate
     && Boolean(target && target !== profile.ready?.environment_fingerprint);
   const descriptions = (changes ?? []).map(change => {
@@ -147,8 +151,9 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
         </div>}
         {summaryID && <p className="profile-update-summary" id={summaryID}>{summary.join(" · ")}</p>}
         {waitingID && <p className="profile-update-summary" id={waitingID}>{waiting}</p>}
-        {state === "retry_wait" && !(expanded && update) && preparation?.next_attempt_at &&
-          <p className="profile-update-summary">Next attempt at <DateTime value={preparation.next_attempt_at} style="time" seconds={false} /></p>}
+        {ready && <ServiceNotices profile={profile} onEdit={onEdit} />}
+        {state === "retry_wait" && !(expanded && (update || source)) && preparation?.next_attempt_at &&
+          <p className="profile-update-summary">{source ? "Next try at " : "Next attempt at "}<DateTime value={preparation.next_attempt_at} style="time" seconds={false} /></p>}
         {active && <progress className="profile-list-progress" aria-label={`${profile.name}: ${update ? "update" : "build"} progress`} max={100}
           value={displayed ?? undefined} aria-valuenow={percentage ?? undefined}
           aria-valuetext={percentage === null ? undefined : `${percentage}%`} />}
@@ -163,6 +168,7 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
         {update && <h4 className="profile-components-label">Current release</h4>}
         <EnvironmentSummary definition={profile.definition} resolution={profile.ready ?? profile.desired} layout="profile-row"
           label={update ? "Current release components" : undefined} />
+        {ready && <ServiceImageDetails profile={profile} />}
       </div>}
       <Button appearance="list" variant="inset-link" onClick={onEdit}>Edit</Button>
       {expanded && update && <ReleaseStatus profile={profile} details={{ changes: descriptions, rebuilding, attemptShown: Boolean(pausedID) }} />}

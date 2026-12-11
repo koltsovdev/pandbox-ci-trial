@@ -30,6 +30,7 @@ type eventSender struct {
 	toolClockCtx  context.Context
 	toolClocks    sync.WaitGroup
 	busy          atomic.Bool
+	recovery      *outputRecovery
 	placement     anchorplacement.Placement[conversation.Role, string]
 	waits         map[conversation.Role]agentStartWait
 	partnerPosts  *partnerPostBindings
@@ -46,7 +47,26 @@ type eventSender struct {
 
 var errOutputSenderUnconfigured = errors.New("output sender lacks Mattermost pacing or authorization")
 
+type eventOutputMode uint8
+
+const (
+	outputWithNotices eventOutputMode = iota
+	outputWithoutNotices
+	outputFiltered
+)
+
+type eventOutput struct {
+	mode    eventOutputMode
+	publish func() eventResult
+}
+
 func (s *eventSender) SendEvent(ctx context.Context, current conversation.Conversation, event conversation.Event) delivery.Result {
+	return s.sendOutput(ctx, current, event, eventOutput{outputWithNotices, func() eventResult {
+		return s.send(ctx, current, event)
+	}})
+}
+
+func (s *eventSender) sendOutput(ctx context.Context, current conversation.Conversation, event conversation.Event, output eventOutput) delivery.Result {
 	s.busy.Store(true)
 	defer s.busy.Store(false)
 	if event.Type == conversation.EventAgentStatus {
@@ -58,22 +78,32 @@ func (s *eventSender) SendEvent(ctx context.Context, current conversation.Conver
 	if event.Type == conversation.EventAgentFileExport {
 		return s.sendFileExport(ctx, current, event)
 	}
-	result := s.closeOrphanTools(ctx, event)
+	result := s.closeOrphanTools(ctx, event, output.mode)
 	if result.settled() {
-		result = append(result, s.send(ctx, current, event)...)
+		result = append(result, output.publish()...)
 	}
-	if len(result) == 0 {
-		return delivery.Result{Outcome: delivery.Ignored}
+	return output.mode.result(result)
+}
+
+func (mode eventOutputMode) result(parts eventResult) delivery.Result {
+	if parts.outcome() == deliveryIgnored {
+		switch {
+		case mode != outputFiltered:
+			return delivery.Result{Outcome: delivery.Ignored}
+		case slices.ContainsFunc(parts, confirmedPart):
+			return delivery.Result{Outcome: delivery.Delivered}
+		default:
+			return delivery.Result{Outcome: delivery.Skipped}
+		}
 	}
-	last := len(result) - 1
-	outcome := outputResult(result[last])
-	if !result.settled() {
-		outcome.PartiallyDelivered = slices.ContainsFunc(result[:last], func(part partResult) bool {
-			return part.outcome == deliveryConfirmed
-		})
+	outcome := outputResult(parts[len(parts)-1])
+	if !parts.settled() {
+		outcome.PartiallyDelivered = slices.ContainsFunc(parts[:len(parts)-1], confirmedPart)
 	}
 	return outcome
 }
+
+func confirmedPart(part partResult) bool { return part.outcome == deliveryConfirmed }
 
 func (s *eventSender) SendGap(ctx context.Context, current conversation.Conversation, gap delivery.Gap) delivery.Result {
 	s.busy.Store(true)
@@ -84,7 +114,7 @@ func (s *eventSender) SendGap(ctx context.Context, current conversation.Conversa
 		text = fmt.Sprintf("Pandbox’s retained history no longer includes conversation event %d.", gap.From)
 	}
 	result := s.sendDeliveryNotice(ctx, current.SessionID, text)
-	if result.Outcome == delivery.Delivered {
+	if result.Outcome == delivery.Delivered || result.Outcome == delivery.Skipped {
 		for role, state := range s.plans {
 			state.afterGap = true
 			s.plans[role] = state
@@ -109,7 +139,7 @@ func (s *eventSender) NotifyDeferred(ctx context.Context, seq uint64, reason err
 	if ctx.Err() != nil {
 		return
 	}
-	if errors.Is(reason, errDeliveryNoticeLookup) {
+	if errors.Is(reason, errDeliveryNoticeLookup) || errors.Is(reason, chatintegrations.ErrMessageFilterLookup) {
 		s.worker.service.deps.Logger.Warn("Mattermost is waiting to read a delivery outcome", "event_seq", seq, "error", reason)
 		return
 	}
@@ -149,6 +179,8 @@ func outputResult(part partResult) delivery.Result {
 		return delivery.Result{Outcome: delivery.Delivered}
 	case deliveryIgnored:
 		return delivery.Result{Outcome: delivery.Ignored}
+	case deliverySkipped:
+		return delivery.Result{Outcome: delivery.Skipped}
 	case deliveryRefused:
 		return delivery.Result{Outcome: delivery.Refused, Err: part.err, Permanent: part.permanent}
 	case deliveryDeferred:
@@ -161,6 +193,11 @@ func outputResult(part partResult) delivery.Result {
 func (s *eventSender) write(ctx context.Context, send func(context.Context) error) error {
 	if s.pacer == nil || s.checkLink == nil {
 		return errOutputSenderUnconfigured
+	}
+	if isMarkedPost(ctx) {
+		request, cancel := context.WithTimeout(ctx, restRequestTimeout)
+		defer cancel()
+		return s.pacer.Attempt(request, s.checkLink, send)
 	}
 	return s.pacer.Write(ctx, s.checkLink, send)
 }
@@ -194,6 +231,8 @@ func (s *eventSender) send(ctx context.Context, current conversation.Conversatio
 		return s.postMessageRefused(ctx, current, event)
 	case conversation.EventSandboxMessage:
 		return s.postSandboxMessage(ctx, event)
+	case conversation.EventUserInput:
+		return s.postWebInput(ctx, event)
 	case conversation.EventMessageDelivered, conversation.EventMessageDropped, conversation.EventMessageUnknown:
 		return s.postDeliveryOutcome(ctx, current, event)
 	}
@@ -213,6 +252,11 @@ func (s *eventSender) createPost(ctx context.Context, p post, write func(context
 		p.ChannelID = s.channelID
 		receipt, key := scope.receipt("create/" + scope.key.part)
 		result := receipt.create(ctx, s.worker.client, p, key, scope.writes.recovering, s.checkLink, write)
+		if result.outcome == deliverySkipped && result.err != nil {
+			operation, reason, status := providerFailure(result.err)
+			s.worker.service.deps.Logger.Warn("Mattermost delivery recovery settled without confirmation",
+				"channel", s.channelID, "event_seq", key.seq, "operation", operation, "reason_code", reason, "http_status", status)
+		}
 		return s.confirmPostAuthor(ctx, receipt.pending, result, receipt, write)
 	}
 	p.ChannelID, p.PendingPostID = s.channelID, rand.Text()
@@ -228,9 +272,10 @@ func (s *eventSender) createPost(ctx context.Context, p post, write func(context
 }
 
 type answerThread struct {
-	root    string
-	written bool
-	reserve int
+	root      string
+	written   bool
+	reserve   int
+	codeQuote bool
 	// The first part of a new thread can use different text and props.
 	rootIdentity answerIdentity
 	confirmed    func(post)
@@ -278,9 +323,13 @@ func (s *eventSender) postAnswer(ctx context.Context, identity answerIdentity, t
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	width := s.postLimit - identity.prefixWidth()
+	limit := s.postLimit
+	if thread != nil && thread.codeQuote {
+		limit -= len(codeQuoteStart) + len(codeQuoteEnd)
+	}
+	width := limit - identity.prefixWidth()
 	if thread != nil && thread.root == "" {
-		rootWidth := s.postLimit - thread.rootIdentity.prefixWidth()
+		rootWidth := limit - thread.rootIdentity.prefixWidth()
 		rootWidth -= min(thread.reserve, max(0, rootWidth-1))
 		width = min(width, rootWidth)
 	}
@@ -311,6 +360,12 @@ func (s *eventSender) postAnswerPart(ctx context.Context, identity answerIdentit
 			p.authorFallback = ""
 		}
 	}
+	if thread != nil && thread.codeQuote {
+		p.Message = codeQuoteStart + text + codeQuoteEnd
+		if newRoot {
+			p.Message = thread.rootIdentity.prefix + p.Message
+		}
+	}
 	result := s.createPost(ctx, p, s.write, newRoot)
 	if thread != nil && result.outcome == deliveryConfirmed {
 		thread.written = true
@@ -318,6 +373,7 @@ func (s *eventSender) postAnswerPart(ctx context.Context, identity answerIdentit
 	if newRoot && result.outcome == deliveryConfirmed {
 		p.ID, thread.root = result.post.ID, result.post.ID
 		if thread.confirmed != nil {
+			preserveCreateMarker(&p, result.post)
 			thread.confirmed(p)
 		}
 	}
@@ -360,11 +416,15 @@ func (s *eventSender) postTool(ctx context.Context, current conversation.Convers
 	if started != nil && phase == "started" {
 		return nil // an already displayed start for the same invocation
 	}
-	if started == nil && phase == "completed" {
+	if started == nil && phase == "completed" && !toolStartWasFiltered(ctx, event.Seq) {
 		var err error
-		started, err = s.recoverToolCard(ctx, key)
+		var unproven bool
+		started, unproven, err = s.recoverToolCompletion(ctx, key)
 		if err != nil {
 			return eventResult{{outcome: deliveryRefused, err: err}}
+		}
+		if unproven {
+			ctx = markUnprovenPost(ctx)
 		}
 	}
 	name := cardPlainText.Replace(eventText(event.ShortView(), "name"))
@@ -393,12 +453,15 @@ func (s *eventSender) postTool(ctx context.Context, current conversation.Convers
 			root = started.RootID
 		}
 		if started.unusable {
-			confirmed, err := s.unusableToolCompletionConfirmed(ctx, started.post)
+			confirmed, unproven, err := s.unusableToolCompletionConfirmed(ctx, started.post)
 			if err != nil {
 				return eventResult{{outcome: deliveryUnconfirmed, err: err}}
 			}
 			if confirmed {
 				return eventResult{{outcome: deliveryConfirmed, post: started.post}}
+			}
+			if unproven {
+				ctx = markUnprovenPost(ctx)
 			}
 			return s.postToolInThread(toolCompletionReplacement(ctx, started.ID), current, event, key, card, root, nil)
 		}
@@ -424,12 +487,16 @@ func (s *eventSender) postTool(ctx context.Context, current conversation.Convers
 				return s.postToolInThread(ctx, current, event, key, card, root, nil)
 			}
 		}
-		if result.outcome == deliveryConfirmed {
+		if result.outcome == deliveryConfirmed || result.outcome == deliverySkipped {
 			s.forgetTool(key)
 		}
 		return eventResult{result}
 	}
-	return s.postToolInThread(ctx, current, event, key, card, s.placement.Anchor(event.Role), clock)
+	root := s.placement.Anchor(event.Role)
+	if isMarkedPost(ctx) && phase == "completed" {
+		root = "" // The missing proof cannot bind this completion to the old thread.
+	}
+	return s.postToolInThread(ctx, current, event, key, card, root, clock)
 }
 
 func (s *eventSender) postToolInThread(ctx context.Context, current conversation.Conversation, event conversation.Event,
@@ -444,7 +511,8 @@ func (s *eventSender) postToolInThread(ctx context.Context, current conversation
 	if !ok {
 		return cardSizeRefusal()
 	}
-	return s.postInThread(ctx, current, event, root, true, func(root string) eventResult {
+	needAnchor := !isMarkedPost(ctx) || eventText(event, "phase") != "completed"
+	return s.postInThread(ctx, current, event, root, needAnchor, func(root string) eventResult {
 		p.RootID = root
 		result := s.createPost(ctx, p, s.write, clock != nil)
 		if clock != nil && result.outcome == deliveryConfirmed {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -13,11 +14,52 @@ import (
 
 const (
 	deliveryMarkerProp         = "pandbox_delivery"
-	deliveryLookupPages        = 25
-	deliveryLookupPageSize     = 200
-	deliveryLookupBudget       = 30 * time.Second
+	deliveryLookupPageSize     = 50
+	deliveryLookupBudget       = 4 * time.Second
 	deliveryLookupIntentMargin = 10 * time.Minute
 )
+
+var errDeliveryProofWindow = errors.New("recent Mattermost posts do not cover the delivery window")
+
+type postProofUnavailable struct{ error }
+
+func (e postProofUnavailable) Unwrap() error { return e.error }
+
+func historyProofError(err error) error {
+	if postMayHaveSucceeded(err) {
+		return postProofUnavailable{err}
+	}
+	return err
+}
+
+type proofPageKey struct{}
+
+// One delivery attempt may check a refusal marker and several parts. They
+// can all use the same provider observation until the reader retries.
+type proofPage struct {
+	channel string
+	posts   channelPostList
+	err     error
+}
+
+func (c client) recentPostsForProof(ctx context.Context, channelID string) (channelPostList, error) {
+	cache, _ := ctx.Value(proofPageKey{}).(*proofPage)
+	if cache != nil && cache.channel == channelID {
+		return cache.posts, cache.err
+	}
+	ctx, cancel := context.WithTimeout(ctx, deliveryLookupBudget)
+	defer cancel()
+	query := url.Values{
+		"per_page":         {strconv.Itoa(deliveryLookupPageSize)},
+		"skipFetchThreads": {"true"},
+		"collapsedThreads": {"false"},
+	}
+	page, err := c.readChannelPosts(ctx, channelID, query)
+	if cache != nil {
+		cache.channel, cache.posts, cache.err = channelID, page, err
+	}
+	return page, err
+}
 
 // A write key names a logical operation, including the branch of a split or
 // fallback. Neither an HTTP attempt nor the current rendering names a write.
@@ -56,49 +98,54 @@ func (c client) findDeliveryPost(ctx context.Context, channelID, botID, marker s
 }
 
 func (c client) findChannelPost(ctx context.Context, channelID, botID string, intent time.Time, match func(post) bool) (post, error) {
-	budget, cancel := context.WithTimeout(ctx, deliveryLookupBudget)
-	defer cancel()
-
-	query := url.Values{
-		"per_page":         {strconv.Itoa(deliveryLookupPageSize)},
-		"skipFetchThreads": {"true"},
-		"collapsedThreads": {"false"},
+	page, err := c.recentPostsForProof(ctx, channelID)
+	if err != nil {
+		return post{}, historyProofError(err)
 	}
-	seen := make(map[string]struct{}, deliveryLookupPages)
-	for range deliveryLookupPages {
-		page, err := c.readChannelPosts(budget, channelID, query)
-		if err != nil {
-			return post{}, err
-		}
-		if page.Order == nil || page.Posts == nil {
-			return post{}, errResponse
-		}
-		if len(page.Order) == 0 {
-			return post{}, nil
-		}
-		var oldest int64
-		for _, id := range page.Order {
-			item, ok := page.Posts[id]
-			if !ok || id == "" || id != item.ID {
-				return post{}, errResponse
-			}
-			if item.ChannelID == channelID && item.UserID == botID &&
-				match(item) {
-				return item, nil
-			}
-			if item.CreateAt > 0 && (oldest == 0 || item.CreateAt < oldest) {
-				oldest = item.CreateAt
-			}
-		}
-		if oldest > 0 && !intent.IsZero() && oldest < intent.Add(-deliveryLookupIntentMargin).UnixMilli() {
-			return post{}, nil
-		}
-		before := page.Order[len(page.Order)-1]
-		if _, duplicate := seen[before]; duplicate {
-			return post{}, errResponse
-		}
-		seen[before] = struct{}{}
-		query.Set("before", before)
+	if page.Order == nil || page.Posts == nil || len(page.Order) > deliveryLookupPageSize {
+		return post{}, historyProofError(errResponse)
 	}
-	return post{}, nil
+	seen := make(map[string]struct{}, len(page.Order))
+	parents := make(map[string]struct{})
+	completeOrder := true
+	var lastCreated int64
+	var found post
+	for _, id := range page.Order {
+		item, ok := page.Posts[id]
+		_, duplicate := seen[id]
+		if !ok || duplicate || id == "" || id != item.ID ||
+			item.ChannelID != channelID || item.UserID == "" || item.CreateAt <= 0 {
+			return post{}, historyProofError(errResponse)
+		}
+		seen[id] = struct{}{}
+		if item.RootID != "" {
+			parents[item.RootID] = struct{}{}
+		}
+		if found.ID == "" && item.UserID == botID && match(item) {
+			found = item
+		}
+		if lastCreated > 0 && item.CreateAt > lastCreated {
+			completeOrder = false
+		}
+		lastCreated = item.CreateAt
+	}
+	// Mattermost includes a reply's parent in Posts even if the parent
+	// falls outside this page. Only ordered rows can prove a delivery.
+	for id := range page.Posts {
+		_, ordered := seen[id]
+		_, parent := parents[id]
+		if !ordered && !parent {
+			return post{}, historyProofError(errResponse)
+		}
+	}
+	if found.ID != "" {
+		return found, nil
+	}
+	// A full page proves absence only if its verified time range starts
+	// before the earliest plausible write. Do not walk a large channel.
+	if len(page.Order) < deliveryLookupPageSize ||
+		(completeOrder && !intent.IsZero() && lastCreated < intent.Add(-deliveryLookupIntentMargin).UnixMilli()) {
+		return post{}, nil
+	}
+	return post{}, postProofUnavailable{errDeliveryProofWindow}
 }

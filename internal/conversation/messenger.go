@@ -630,7 +630,7 @@ func (r *runner) takeOutside(ownerID string, send OutsideSend, answer func(outsi
 	}
 	origin := send.From
 	text := outsideLabel(origin) + "\n" + send.Text
-	if code, reason := r.outsideRefusal(send, text, r.currentSettings()); code != "" {
+	if code, reason := r.outsideRefusal(send, text); code != "" {
 		answer(outsideRefused(code, reason))
 		return
 	}
@@ -661,7 +661,7 @@ func (r *runner) takeOutside(ownerID string, send OutsideSend, answer func(outsi
 // another sandbox, in their documented order, and returns why it is
 // refused (no code: admitted). They are the partner's checks (peerRefusal)
 // with the rate counted per outside source.
-func (r *runner) outsideRefusal(send OutsideSend, text string, settings Settings) (code, reason string) {
+func (r *runner) outsideRefusal(send OutsideSend, text string) (code, reason string) {
 	recipient := r.conv.Participant(Primary)
 	switch {
 	case r.conv.Status != StatusActive || r.closing() || (!r.messengerCapable() && !r.messengerCapabilityUnconfirmed()):
@@ -670,17 +670,17 @@ func (r *runner) outsideRefusal(send OutsideSend, text string, settings Settings
 		// Never started by the messenger: that would bypass its restart
 		// budget or a recovery verdict.
 		return "recipient_unavailable", fmt.Sprintf("The agent of sandbox %s is unavailable right now; continue on your own.", send.To.Sandbox)
-	case utf8.RuneCountInString(send.Text) > settings.MaxMessageChars:
-		return "message_too_long", fmt.Sprintf("The message has %d characters; the limit is %d. Shorten it.", utf8.RuneCountInString(send.Text), settings.MaxMessageChars)
+	case utf8.RuneCountInString(send.Text) > maxMessageChars:
+		return "message_too_long", fmt.Sprintf("The message has %d characters; the limit is %d. Shorten it.", utf8.RuneCountInString(send.Text), maxMessageChars)
 	case r.encodedSize(Primary, "", text) > liveInputLimit:
 		return "message_too_large", "The message does not fit one input of the agent; shorten it."
 	}
-	if held := r.heldOutsideMessages(send.From.SessionID, settings.MessagesPerMinute); held >= settings.QueueLimit {
-		return "rate_queue_full", fmt.Sprintf("%d of your messages to sandbox %s already wait for the limit of %d messages per minute; they will be delivered in order. Send more once they are delivered.", held, send.To.Sandbox, settings.MessagesPerMinute)
+	if held := r.heldOutsideMessages(send.From.SessionID); held >= messageQueueLimit {
+		return "rate_queue_full", fmt.Sprintf("%d of your messages to sandbox %s already wait for the limit of %d messages per minute; they will be delivered in order. Send more once they are delivered.", held, send.To.Sandbox, messagesPerMinute)
 	}
 	count, bytes := r.unconfirmedSize(Primary)
 	waits := !recipient.accepting() || recipient.ProcessEnded
-	if (waits && count >= settings.QueueLimit) || count >= inboxMessages || bytes+len(text) > inboxBytes || r.finishedCount() >= finishedAdmission {
+	if (waits && count >= messageQueueLimit) || count >= inboxMessages || bytes+len(text) > inboxBytes || r.finishedCount() >= finishedAdmission {
 		return "queue_full", fmt.Sprintf("%d messages already wait for the agent of sandbox %s; try again later.", count, send.To.Sandbox)
 	}
 	return "", ""
@@ -689,12 +689,12 @@ func (r *runner) outsideRefusal(send OutsideSend, text string, settings Settings
 // heldOutsideMessages counts the accepted messages of one outside source
 // that wait for messages_per_minute, as heldPartnerMessages does for the
 // partner.
-func (r *runner) heldOutsideMessages(source string, limit int) int {
+func (r *runner) heldOutsideMessages(source string) int {
 	accepted := 0
 	for _, entry := range r.conv.Inbox {
 		if entry.Outside != nil && entry.Outside.SessionID == source && entry.State == MessageAccepted && !entry.RateCounted {
 			accepted++
 		}
 	}
-	return max(0, accepted-max(0, limit-len(r.recentOutsideSends(source, r.service.now()))))
+	return max(0, accepted-max(0, messagesPerMinute-len(r.recentOutsideSends(source, r.service.now()))))
 }

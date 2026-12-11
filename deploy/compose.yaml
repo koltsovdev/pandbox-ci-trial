@@ -135,11 +135,15 @@ services:
     cpu_shares: 2048
     profiles: [managed-mongo]
     image: mongo:7.0.30@sha256:da7bfd48ee2e48e6d0a60757f14eb26b0cb2929691ef9eded0f8cff0c77a8f9a
+    # Each check starts mongosh, up to a CPU-second: every 2 s while
+    # starting, then once a minute.
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ ping: 1 }).ok"]
-      interval: 5s
+      start_period: 60s
+      start_interval: 2s
+      interval: 60s
       timeout: 3s
-      retries: 20
+      retries: 3
     volumes:
       - pandbox-mongo-data:/data/db
     networks: [application]
