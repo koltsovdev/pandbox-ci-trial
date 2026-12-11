@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/conversation"
+	"github.com/koltsovdev/pandbox/internal/session"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -86,6 +87,57 @@ func TestRecentConfigurationsStoreOrderDedupAndLimit(t *testing.T) {
 	}
 	if got := recentIDs(t, store, "other"); !slices.Equal(got, []string{"x1"}) {
 		t.Fatalf("another owner's list = %v", got)
+	}
+}
+
+func TestRecentAgentModelsKeepDistinctModelsPerProvider(t *testing.T) {
+	store := pairMongoStore(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := store.RecordConfiguration(ctx, recentEntry("owner", "pair", "conversation", at)); err != nil {
+		t.Fatal(err)
+	}
+	record := func(kind, model, effort, id string, seconds int) {
+		t.Helper()
+		err := store.RecordRecentAgentModel(ctx, "owner", session.RecentAgentModel{
+			AgentSelection: session.AgentSelection{Kind: kind, Model: model, Effort: effort},
+			SucceededAt:    at.Add(time.Duration(seconds) * time.Second), SourceID: id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range recentAgentModelLimit + 2 {
+		record("codex", fmt.Sprintf("gpt-%02d", i), "medium", fmt.Sprint("terminal-", i), i+1)
+	}
+	record("claude", "sonnet", "low", "terminal-claude", 15)
+	record("claude", "haiku", "medium", "terminal-haiku", 14)
+	record("claude", "sonnet", "high", "terminal-claude-old", 13)
+	models, err := store.RecentAgentModels(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codex, claude []string
+	for _, model := range models {
+		if model.Kind == "codex" {
+			codex = append(codex, model.Model)
+		} else {
+			claude = append(claude, model.Model+":"+model.Effort)
+		}
+	}
+	if len(codex) != recentAgentModelLimit || !slices.Equal(codex[:3], []string{"gpt-13", "gpt-12", "gpt-11"}) ||
+		!slices.Equal(claude, []string{"sonnet:low", "haiku:medium", "opus:medium"}) {
+		t.Fatalf("Codex %v, Claude %v", codex, claude)
+	}
+	if other, err := store.RecentAgentModels(ctx, "other"); err != nil || len(other) != 0 {
+		t.Fatalf("other account models: %+v, %v", other, err)
+	}
+	if got := recentIDs(t, store, "owner"); !slices.Equal(got, []string{"conversation"}) {
+		t.Fatalf("configuration recents = %v", got)
+	}
+	rollback := &IncompatibleStorageError{Collections: map[string]int64{}, SampleIDs: map[string][]string{}}
+	if err := store.checkDocuments(ctx, RecentConfigurationsCollection, recentConfigurationValidator(), rollback); err != nil || len(rollback.Collections) != 0 {
+		t.Fatalf("the previous quick-start validator rejected data after model history writes: %v, %v", rollback, err)
 	}
 }
 

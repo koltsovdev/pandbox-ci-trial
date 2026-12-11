@@ -4,88 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"sync"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
 )
-
-// Metadata occupies two bounded slots in the existing refresh loop. Mongo's
-// partial unique source-owner index additionally caps a source across workers.
-func (w *Worker) runComponentRefreshLoop(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
-	var jobs sync.WaitGroup
-	done := make(chan struct{}, 2)
-	profileDone := make(chan struct{}, 1)
-	profileActive := false
-	nextProfile := time.Time{}
-	active := 0
-	defer func() { cancel(); jobs.Wait() }()
-	ticker := time.NewTicker(w.config.PollEvery)
-	defer ticker.Stop()
-	nextRegistry := time.Time{}
-	for {
-		now := w.now().UTC()
-		if !now.Before(nextRegistry) {
-			refreshCtx, stop := context.WithTimeout(ctx, CatalogHTTPTimeout)
-			err := w.Refresh(refreshCtx)
-			stop()
-			w.recordObservations(ctx, w.condition(err, w.now().UTC(), w.config.RefreshEvery+30*time.Second), nil, nil)
-			if err != nil && !errors.Is(err, context.Canceled) {
-				slog.Warn("component registry refresh failed", "error", err)
-			}
-			nextRegistry = now.Add(w.config.RefreshEvery)
-			if err != nil {
-				nextRegistry = now.Add(10 * time.Second)
-			} else {
-				// The existing refresh cadence also collects images whose last
-				// root went away, for example a deleted session.
-				w.requestRetention(ctx, "catalog_refresh")
-			}
-		}
-		if !profileActive && !now.Before(nextProfile) {
-			profileActive = true
-			jobs.Add(1)
-			go func() {
-				defer jobs.Done()
-				if err := w.reconcileCoreArtifacts(ctx); err != nil {
-					slog.Debug("core artifact admission waiting", "error", err)
-				}
-				if err := w.reconcileComponentProfiles(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					slog.Warn("profile reconciliation failed", "error", err)
-				}
-				profileDone <- struct{}{}
-			}()
-		}
-
-		if err := w.completeRequestedReconcile(ctx); err != nil && !errors.Is(err, ErrCatalogUnavailable) {
-			slog.Debug("core reconcile waiting for catalog", "error", err)
-		}
-		for active < 2 {
-			claim, ok, err := w.claimComponent(ctx)
-			if err != nil {
-				slog.Warn("component claim failed", "error", err)
-				break
-			}
-			if !ok {
-				break
-			}
-			active++
-			jobs.Add(1)
-			go func() { defer jobs.Done(); w.discoverComponent(ctx, claim); done <- struct{}{} }()
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-done:
-			active--
-		case <-profileDone:
-			profileActive = false
-			nextProfile = w.now().Add(w.config.PollEvery)
-		case <-ticker.C:
-		}
-	}
-}
 
 func (w *Worker) claimComponent(ctx context.Context) (ComponentCatalog, bool, error) {
 	repository, ok := w.repository.(ComponentCatalogWorkerRepository)
@@ -292,7 +216,15 @@ func (w *Worker) componentChunk(ctx context.Context, c ComponentCatalog, now tim
 	return CatalogChunk{}, metadataError(c.Key, 0, "invalid_metadata", false)
 }
 
-func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
+type environmentProfileWorkerRepository interface {
+	ListDesiredEnvironmentProfiles(context.Context) ([]environment.Profile, error)
+	MarkEnvironmentRetryScheduledCAS(context.Context, string, int64, int64, string, time.Time) (bool, error)
+}
+
+func (w *Worker) reconcileComponentProfiles(ctx context.Context, foreground bool) error {
+	if !w.config.UnitVolumes {
+		return nil
+	}
 	repository, ok := w.repository.(environmentProfileWorkerRepository)
 	if !ok {
 		return nil
@@ -305,13 +237,51 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var unitPass unitProfilePass
+	unitPass.base.Verification, unitPass.base.ABI, err = w.builder.(unitBuilder).toolUnitBase(ctx, w.config.Service.BaseImage)
+	if err != nil {
+		return err
+	}
+	keys := map[string]struct{}{}
 	for _, profile := range profiles {
+		if desired := profile.UnitDesired; desired != nil && desired.Composition != nil {
+			for _, key := range desired.Composition.Keys {
+				keys[key] = struct{}{}
+			}
+		}
+	}
+	unitPass.rows, err = w.repository.(unitProfileRepository).ListToolUnits(ctx, slices.Collect(maps.Keys(keys)))
+	if err != nil {
+		return err
+	}
+	unitPass.ensured = map[string]bool{}
+	observedCatalogs := make(map[string]ComponentCatalog)
+	for _, profile := range profiles {
+		isForeground := !profile.PreparationOrder().RequestedAt.IsZero()
+		if isForeground != foreground {
+			continue
+		}
+		pins, shipped, err := DefaultFirstTarget(profile, w.config.Service)
+		if err != nil {
+			// A broken build: no discovery and no writes for Default. Its
+			// projection shows the same error to the owner.
+			if w.defaultPinsReported.CompareAndSwap(false, true) {
+				slog.Error("shipped Default tool pins cannot be used", "event", "default_pins_invalid", "profile", profile.ID, "error", err)
+			}
+			continue
+		}
 		states := map[string]ComponentCatalog{}
 		collect := func(kind, id string, selector environment.Selector) error {
 			key := w.config.Service.ComponentKey(kind, id)
-			state, err := catalog.ReadComponentCatalog(ctx, key)
-			if err != nil && !errors.Is(err, ErrComponentCatalogAbsent) {
-				return err
+			catalogID := key.StorageID()
+			state, observed := observedCatalogs[catalogID]
+			if !observed {
+				loaded, err := catalog.ReadComponentCatalog(ctx, key)
+				if err != nil && !errors.Is(err, ErrComponentCatalogAbsent) {
+					return err
+				}
+				state = loaded
+				observedCatalogs[catalogID] = state
 			}
 			present := false
 			for _, release := range state.Releases {
@@ -334,15 +304,22 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 				if selector.Kind == environment.SelectExact && !present {
 					request.Exact = selector.Version
 				}
-				state, err = catalog.RequestComponentCatalog(ctx, key, request, w.now().UTC())
+				requested, err := catalog.RequestComponentCatalog(ctx, key, request, w.now().UTC())
+				delete(observedCatalogs, catalogID)
 				if err != nil {
 					return err
 				}
+				state = requested
 			}
 			states[kind+":"+id] = state.ForSelector(selector)
 			return nil
 		}
 		resolveProfile := func() error {
+			if shipped {
+				bounded, stop := context.WithTimeout(ctx, 4*time.Minute)
+				defer stop()
+				return w.reconcileShippedDefault(bounded, profile, pins, &unitPass)
+			}
 			definition := profile.TargetDefinition()
 			for _, choice := range definition.Tools {
 				if err := collect("tools", choice.ID, choice.Selector); err != nil {
@@ -372,8 +349,8 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 				}
 				if consumed {
 					fingerprint := ""
-					if profile.Desired != nil {
-						fingerprint = profile.Desired.EnvironmentFingerprint
+					if profile.UnitDesired != nil {
+						fingerprint = profile.UnitDesired.EnvironmentFingerprint
 					}
 					applied, err := repository.MarkEnvironmentRetryScheduledCAS(ctx, profile.ID, profile.Revision, profile.RetrySequence, fingerprint, w.now().UTC())
 					if err != nil || !applied {
@@ -384,7 +361,7 @@ func (w *Worker) reconcileComponentProfiles(ctx context.Context) error {
 			}
 			bounded, stop := context.WithTimeout(ctx, 4*time.Minute)
 			defer stop()
-			return w.reconcileEnvironmentProfile(bounded, repository, profile, states)
+			return w.reconcileToolComposition(bounded, profile, states, &unitPass)
 		}
 		if err := resolveProfile(); err != nil {
 			attrs := []any{"event", "environment_profile_preparation_failed", "outcome", "failed", "profile", profile.ID, "error", err}
@@ -409,6 +386,15 @@ func profilePreparationFailureLogAttrs(err error) []any {
 			attrs = append(attrs, "backend", mise.Backend)
 		}
 		attrs = append(attrs, miseFailureLogAttrs(err)...)
+		if mise.Stage == "lock" {
+			attrs = append(attrs, "mise_failure_kind", mise.Kind)
+			if mise.HTTPStatus != 0 {
+				attrs = append(attrs, "http_status", mise.HTTPStatus)
+			}
+			if mise.LockIssue != "" {
+				attrs = append(attrs, "mise_lock_issue", mise.LockIssue)
+			}
+		}
 	}
 	return attrs
 }
