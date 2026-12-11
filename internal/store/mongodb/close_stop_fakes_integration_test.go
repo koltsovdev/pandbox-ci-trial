@@ -472,7 +472,7 @@ func (s *closeStack) start() {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s.sessions = sessions
-	s.engine = conversation.NewService(s.store, s.store, stopSandboxes{sessions}, s.executions, logger)
+	s.engine = conversation.NewService(s.store, stopSandboxes{sessions}, s.executions, logger)
 	s.observer = &stopObserver{Service: s.engine, watched: s.watched, unended: make(chan struct{}, 1)}
 	s.tabs, err = terminal.NewService(t.Context(), s.store, sessions, s.runtime, logger, terminal.WithClosePolicy(s.preferences), terminal.WithCloseConversations(s.observer))
 	if err != nil {

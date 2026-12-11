@@ -260,8 +260,8 @@ func (c client) call(ctx context.Context, method string, input, result any) erro
 }
 
 func (c client) request(ctx context.Context, timeout time.Duration, method string, input, result any) error {
-	_, err := c.requestWithStatus(ctx, timeout, method, input, result)
-	return writeRequestError(err)
+	status, err := c.requestWithStatus(ctx, timeout, method, input, result)
+	return writeRequestError(method, status, err)
 }
 
 func (c client) requestWithStatus(ctx context.Context, timeout time.Duration, method string, input, result any) (int, error) {
@@ -274,14 +274,30 @@ func (c client) requestWithStatus(ctx context.Context, timeout time.Duration, me
 }
 
 func (c client) post(ctx context.Context, timeout time.Duration, method, contentType string, body io.Reader, result any, rich bool) error {
-	_, err := c.postWithStatus(ctx, timeout, method, contentType, body, result, rich)
-	return writeRequestError(err)
+	status, err := c.postWithStatus(ctx, timeout, method, contentType, body, result, rich)
+	return writeRequestError(method, status, err)
 }
 
-func writeRequestError(err error) error {
-	if _, unconfirmed := err.(requestFailure); unconfirmed {
-		// Delivery keeps treating ambiguous replies as unconfirmed writes.
-		return errUnconfirmed
+// writeFailure keeps only local operation and classification data. URL errors
+// and provider bodies can contain credentials or user text.
+type writeFailure struct {
+	operation string
+	class     requestFailure
+	status    int
+}
+
+func (e writeFailure) Error() string {
+	if e.status != 0 {
+		return fmt.Sprintf("Telegram %s was not confirmed (%s, HTTP %d)", e.operation, string(e.class), e.status)
+	}
+	return fmt.Sprintf("Telegram %s was not confirmed (%s)", e.operation, string(e.class))
+}
+
+func (writeFailure) Unwrap() error { return errUnconfirmed }
+
+func writeRequestError(method string, status int, err error) error {
+	if failure, unconfirmed := err.(requestFailure); unconfirmed {
+		return writeFailure{operation: method, class: failure, status: status}
 	}
 	return err
 }
@@ -297,6 +313,9 @@ func (c client) postWithStatus(ctx context.Context, timeout time.Duration, metho
 		return 0, requestFailure("request_setup")
 	}
 	req.Header.Set("Content-Type", contentType)
+	if err := delivery.CheckMutation(ctx); err != nil {
+		return 0, err
+	}
 	response, err := c.http.Do(req)
 	if err != nil {
 		// url.Error includes the token-bearing URL. Never return it or the

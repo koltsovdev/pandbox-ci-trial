@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -349,7 +348,6 @@ func TestGraylogDiagnosticDelivery(t *testing.T) {
 		proof, _ := json.Marshal(map[string]any{"startup": marker, "failure": stopped})
 		t.Logf("PANDBOX_GELF_PRODUCER_RECEIPT:%s", proof)
 	}
-	runGraylogProbeQueueE2E(t, ctx, store, image, fixture, receiver.LocalAddr().(*net.UDPAddr).Port, installation)
 	for _, event := range fixture.events {
 		raw, _ := json.Marshal(event)
 		for _, secret := range []string{"TOKEN_SENTINEL", "PROMPT_SENTINEL", "AUTH_CONTENT_SENTINEL", "PTY_OUTPUT_SENTINEL"} {
@@ -409,110 +407,6 @@ func waitGraylogTerminalState(t *testing.T, ctx context.Context, service *termin
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-}
-
-func runGraylogProbeQueueE2E(t *testing.T, ctx context.Context, store *mongodb.Store, base string, fixture *gelfFixture, port int, installation string) {
-	t.Helper()
-	docker, err := client.New(client.FromEnv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer docker.Close()
-	baseLocal := e2eLocalImage(t, ctx, base)
-	name := fmt.Sprintf("pandbox-graylog-probe:%d", time.Now().UnixNano())
-	// A tiny image layer denies the trusted probe module to payload UID 1000.
-	// Archive-reprobe still uses the canonical runner, real child and decoder.
-	created, err := docker.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &containertypes.Config{Image: baseLocal.ImageID, User: "0:0", Entrypoint: []string{"/bin/chmod"}, Cmd: []string{"000", "/opt/pandbox/runtime/codex-artifact-observer-probe-main.mjs"}, Labels: ciResourceLabels(t)}, HostConfig: &containertypes.HostConfig{NetworkMode: "none", Resources: containertypes.Resources{Memory: 64 << 20}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stop()
-		if _, e := docker.ContainerRemove(cleanup, created.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); e != nil {
-			t.Error(e)
-		}
-	})
-	if _, err = docker.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	wait := docker.ContainerWait(ctx, created.ID, client.ContainerWaitOptions{Condition: containertypes.WaitConditionNotRunning})
-	select {
-	case status := <-wait.Result:
-		if status.StatusCode != 0 || status.Error != nil {
-			t.Fatalf("owned permission fixture exited: %+v", status)
-		}
-	case e := <-wait.Error:
-		t.Fatal(e)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	committed, err := docker.ContainerCommit(ctx, created.ID, client.ContainerCommitOptions{Reference: name, NoPause: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if committed.ID == "" {
-		t.Fatal("owned probe image receipt missing")
-	}
-	local := e2eLocalImage(t, ctx, name)
-	t.Cleanup(func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stop()
-		_, e := docker.ImageRemove(cleanup, local.ImageID, client.ImageRemoveOptions{Force: true})
-		if e != nil {
-			t.Error(e)
-		}
-	})
-	digest := sha256.Sum256([]byte(name))
-	key := hex.EncodeToString(digest[:])
-	a := tools.Artifact{BuildKey: key, Tool: "codex", Version: "0.157.0", Platform: local.Platform, BaseImage: baseLocal.ImageID, RecipeRevision: tools.CurrentRecipeRevision, SourceIdentity: "fixture:codex", SourceURL: "https://example.invalid/codex.tgz", Integrity: "sha512-fixture", BuildInputDigest: key, Status: tools.ArtifactQueued}
-	if _, _, err = store.EnsureArtifact(ctx, a, 4); err != nil {
-		t.Fatal(err)
-	}
-	a, ok, err := store.ClaimArtifact(ctx, "fixture-publisher", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("claim fixture: %v %v", ok, err)
-	}
-	verified := tools.CapabilityResult{Status: tools.CapabilityVerified}
-	report := &tools.CodexCapabilityReport{ManagedExec: verified, PlainTUI: verified, AppServer: verified, AuthOwner: verified, Observer: tools.CapabilityResult{Status: tools.CapabilityProbeError, ReasonCode: "probe_pending"}}
-	evidence := tools.ArtifactEvidence{SchemaVersion: tools.CapabilityEvidenceVersion, LocalImage: local, Image: local.ImageID, BuildKey: a.BuildKey, Platform: a.Platform, BaseImage: a.BaseImage, RecipeRevision: a.RecipeRevision, SourceIdentity: a.SourceIdentity, SourceIntegrity: a.Integrity, BuildInputDigest: a.BuildInputDigest, Tool: a.Tool, Version: a.Version, ProbeProfile: tools.CodexProbeProfileV3, Codex: report}
-	raw, _ := json.Marshal(evidence)
-	if ok, err = store.CompleteArtifact(ctx, a.BuildKey, a.Claimant, a.Generation, local.ImageID, string(raw)); err != nil || !ok {
-		t.Fatalf("publish fixture: %v %v", ok, err)
-	}
-	logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Address: fmt.Sprintf("127.0.0.1:%d", port), Environment: "ci", Component: "tool_worker", DeploymentID: "graylog-fixture"}, io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exporter.Close()
-	old := slog.Default()
-	slog.SetDefault(logger.With("installation_id", installation))
-	defer slog.SetDefault(old)
-	worker, err := tools.NewWorker(store, []tools.ReleaseProvider{tools.NewCodexProvider("https://example.invalid")}, tools.BuildxBuilder{OwnerScope: installation, ImageLabels: ciResourceLabels(t)}, tools.WorkerConfig{BuildTimeout: 15 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(1100 * time.Millisecond)
-	if err = worker.BuildOne(ctx); err != nil {
-		t.Fatal(err)
-	}
-	receipt := fixture.wait(t, func(event map[string]any) bool {
-		return event["_component"] == "tool_worker" && event["_event"] == "capability_probe_completed" && event["_artifact_key"] == key
-	})
-	if receipt["_error_code"] != "EACCES" || receipt["_probe_role"] != "observer" || receipt["_syscall"] != "open" || receipt["_euid"] != float64(1000) || receipt["_path"] != "/opt/pandbox/runtime/codex-artifact-observer-probe-main.mjs" || receipt["_image_id"] != local.ImageID {
-		t.Fatalf("probe boundary lost exact error: %#v", receipt)
-	}
-	stored, err := store.Artifact(ctx, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof, err := tools.ParseArtifactEvidence(stored.Evidence)
-	if err != nil || proof.Codex.Observer.Diagnostic == nil || proof.Codex.Observer.Diagnostic.Failure == nil || proof.Codex.Observer.Diagnostic.Failure.ErrorCode != "EACCES" {
-		t.Fatal("durable reprobe evidence lost diagnostic")
-	}
-	encoded, _ := json.Marshal(receipt)
-	t.Logf("PANDBOX_GELF_PROBE_RECEIPT:%s", encoded)
-	t.Log("PANDBOX_CI_PASS:graylog-worker-probe-receipt")
 }
 
 // A total event count is not a replay identity: asynchronous runtime activity

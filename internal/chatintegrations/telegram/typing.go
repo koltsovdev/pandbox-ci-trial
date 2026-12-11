@@ -53,6 +53,9 @@ func (p *roomPresence) runTyping(ctx context.Context, updates <-chan conversatio
 			now := time.Now()
 			work.Observe(fresh, now)
 			if work.StillActive(previous, now) {
+				if err := p.checkWrite(ctx); err != nil {
+					return err
+				}
 				return p.worker.client.sendTyping(ctx, p.room.id)
 			}
 			return nil

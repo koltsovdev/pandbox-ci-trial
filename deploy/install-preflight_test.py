@@ -32,6 +32,9 @@ if 'compose' in a:
  with open(os.environ['TEST_DOCKER_LOG']+'.logging','a') as f:f.write(json.dumps({'addr':os.environ.get('GRAYLOG_ADDR'),'environment':os.environ.get('GRAYLOG_ENV'),'level':os.environ.get('PANDBOX_LOG_LEVEL')})+'\n')
 with open(os.environ['TEST_DOCKER_LOG'],'a') as f:f.write(json.dumps(a)+'\n')
 if a[:1]==['--context']:a=a[2:]
+if any(value.startswith('moby/buildkit') for value in a):
+ print('fixture BuildKit image is unavailable',file=sys.stderr)
+ sys.exit(1)
 engine='fixture-engine'
 image='sha256:'+'4'*64
 revision=os.environ.get('TEST_SOURCE_SHA','1'*40)
@@ -89,6 +92,8 @@ elif a[:1]==['inspect']:
  print({'{{.State.Running}}':'false','{{.State.Health.Status}}':'healthy','{{.Image}}':image}.get(t,''))
 elif a==['exec','--user','65532:65532','fixture-container','/usr/local/bin/pandbox-tool-worker','environment-probe','check']:
  assert not os.isatty(0) and os.read(0,1)==b'', 'worker confirmation check inherited stdin'
+ clock=Path(os.environ['TEST_DOCKER_LOG']+'.clock')
+ if os.environ.get('TEST_CLOCK_BEFORE_RECONCILE') and not clock.exists():clock.write_text(os.environ['TEST_CLOCK_BEFORE_RECONCILE'])
 elif a[:1]==['compose']:
  c=a[1:]
  if 'up' in c:runtime.write_text(json.dumps(dict(os.environ)))
@@ -97,9 +102,13 @@ elif a[:1]==['compose']:
   assert not os.isatty(0), 'machine helper inherited PTY stdin'
   assert os.read(0,1)==b'', 'machine helper consumed user input'
  if 'run' in c:
-  if 'local-artifact' in c:
-   verb=c[c.index('local-artifact')+1]
-   if verb!='cleanup': print(json.dumps({'status':'ready','local_image':{'engine_id':engine,'image_id':image,'platform':'linux/amd64'}}))
+  if '--entrypoint' in c and 'tool-worker' in c:
+   assert c[c.index('--entrypoint')+1]=='docker'
+   if 'info' in c:
+    print(os.environ.get('TEST_WORKER_ENGINE',engine))
+   else:
+    assert 'inspect' in c
+    print(image+' '+os.environ.get('TEST_WORKER_PLATFORM','linux/amd64'))
   elif 'bootstrap-status' in c:
    generation=int(owner.read_text()) if owner.exists() else 0
    state=('password_setup_required' if generation else '') if os.environ.get('TEST_PUBLIC_INSTALL') else 'active'
@@ -107,17 +116,30 @@ elif a[:1]==['compose']:
   elif 'bootstrap' in c:
    owner.write_text('1')
    print('{"bootstrap_generation":1,"temporary_password":"fixture-intermediate-handoff"}')
-  elif 'verify-local-image' in c: print(json.dumps({'engine_id':engine,'image_id':image,'platform':'linux/amd64'}))
+  elif 'runtime' in c and 'verify' in c: print(json.dumps({'status':'ready','local_image':{'engine_id':os.environ.get('TEST_MANAGER_ENGINE',engine),'image_id':image,'platform':'linux/amd64'}}))
  elif 'ps' in c:
   if '-a' not in c:print('fixture-container')
  elif 'exec' in c:
   if 'version' in c:print(json.dumps({'revision':revision},separators=(',',':')))
-  elif 'reconcile' in c:print('Default profile ready at revision 1')
+  elif 'reconcile' in c or '--require-admitted' in c:
+   if os.environ.get('TEST_CLOCK_AFTER_RECONCILE'):Path(os.environ['TEST_DOCKER_LOG']+'.clock').write_text(os.environ['TEST_CLOCK_AFTER_RECONCILE'])
+   if os.environ.get('TEST_RECONCILE_SILENT'):sys.exit(0)
+   if os.environ.get('TEST_RECONCILE_FAILURE'):
+    print('Default preparation failed: '+os.environ['TEST_RECONCILE_FAILURE'],file=sys.stderr)
+    print('{"level":"ERROR","msg":"command failed","error":"default environment preparation failed: '+os.environ['TEST_RECONCILE_FAILURE']+'"}',file=sys.stderr)
+    sys.exit(1)
+   if os.environ.get('TEST_RECONCILE_OBSERVATION'):
+    print(os.environ['TEST_RECONCILE_OBSERVATION'],file=sys.stderr)
+    print('details: retry_wait at resolving_versions; source mise versions; attempt 6',file=sys.stderr)
+    print('{"level":"ERROR","msg":"command failed","error":"wait for default profile: context deadline exceeded"}',file=sys.stderr)
+    sys.exit(1)
+   print('Default admits sandboxes on release '+'d'*64+'.' if '--require-admitted' in c else 'Default profile ready at revision 1')
   elif 'bootstrap-reissue' in c:
    assert owner.read_text() == '1' and c[c.index('--expected-generation')+1] == '1'
    owner.write_text('2')
    print('{"bootstrap_generation":2,"temporary_password":"fixture-final-handoff","expires_at":"2099-01-02T03:04:05Z"}')
-  elif 'status' in c:print('{"status":"ready"}')
+  elif 'status' in c:print(os.environ.get('TEST_TOOLS_STATUS','{"status":"ready"}'))
+ elif 'logs' in c:print(os.environ.get('TEST_WORKER_LOG',''))
 else:print('unexpected fixture operation',a,file=sys.stderr);sys.exit(99)
 '''
 
@@ -159,6 +181,10 @@ def owned_process_handles(parent):
             if handle is not None:
                 os.close(handle)
     return handles
+
+
+def default_wait(operation):
+    return 'reconcile' in operation or '--require-admitted' in operation
 
 
 def run_bounded(command, *, env, timeout=60, **kwargs):
@@ -266,6 +292,125 @@ class InstallerBoundaries(unittest.TestCase):
         self.assertNotEqual(result.returncode,0)
         self.assertIn('platform',result.stderr)
         self.assertFalse(any('up' in a for a in self.mutations()))
+
+    # `date +%s` runs ahead by the seconds the docker fixture writes to .clock.
+    DATE = '#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = +%s ] && [ -f "$TEST_DOCKER_LOG.clock" ]; then echo $(( $(/usr/bin/date +%s) + $(cat "$TEST_DOCKER_LOG.clock") )); else exec /usr/bin/date "$@"; fi\n'
+    OBSERVATION = ('Default is waiting to look up GitHub CLI versions. The lookup failed on attempt 6. '
+                   'Pandbox will retry at 2026-12-08 04:21:33 UTC.')
+
+    def fail_default_wait(self, **clock):
+        (self.bin/'date').write_text(self.DATE); (self.bin/'date').chmod(0o755)
+        self.env.update(TEST_RECONCILE_OBSERVATION=self.OBSERVATION, **clock)
+        started = time.monotonic()
+        result = self.run_installer(True)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        message = self.OBSERVATION + ' Run the installer again after that time.'
+        self.assertIn('install.sh: ' + message + '\n', result.stderr)
+        status = json.loads((self.state/'install-status.json').read_text())
+        self.assertEqual((status['status'], status['stage'], status['reason_code'], status['message']),
+                         ('failed', 'default_preparation', 'default_preparation_failed', message))
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        reconcile = next(index for index, operation in enumerate(operations) if default_wait(operation))
+        return operations[reconcile], operations[reconcile+1:], elapsed, result
+
+    # A terminal failure is saved as the wait's plain line: the tool or file
+    # and its remedy, with no generic advice to run the installer again.
+    def test_terminal_default_failure_saves_its_reason(self):
+        reason = ('This Pandbox build cannot prepare Default: the lock files of the GitHub CLI pin for linux/amd64 '
+                  '(defaultpins/linux-amd64/github-cli) do not belong to it: mise.lock records no attested GitHub CLI '
+                  'archive for this platform. Install another Pandbox release.')
+        self.env['TEST_RECONCILE_FAILURE'] = reason
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        message = 'Default preparation failed: ' + reason
+        self.assertIn('Default preparation did not finish:\n', result.stderr)
+        self.assertIn('install.sh: ' + message + '\n', result.stderr)
+        self.assertNotIn('Run the installer again', result.stderr)
+        status = json.loads((self.state/'install-status.json').read_text())
+        self.assertEqual((status['status'], status['stage'], status['reason_code'], status['message']),
+                         ('failed', 'default_preparation', 'default_preparation_failed', message))
+
+    # A wait that exits without its mode's confirmation fails by naming the
+    # confirmation it lacks, not a verdict on Default; a fresh install never
+    # checked a revision.
+    def test_each_wait_mode_names_its_missing_confirmation(self):
+        self.env['TEST_RECONCILE_SILENT'] = '1'
+        fresh = self.run_installer(True)
+        self.assertNotEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn('install.sh: Pandbox did not confirm that Default admits sandboxes\n', fresh.stderr)
+        self.assertNotIn('requested revision', fresh.stderr)
+        strict = self.run_installer(True)
+        self.assertNotEqual(strict.returncode, 0, strict.stderr)
+        self.assertIn('install.sh: Pandbox did not confirm that Default is ready at the requested revision\n', strict.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        modes = [operation[operation.index('tools') + 1] for operation in operations if default_wait(operation)]
+        self.assertEqual(modes, ['wait', 'reconcile'])
+
+    # A fresh installation requests no reconcile: it waits until Default
+    # admits sandboxes, and that line is its confirmation.
+    def test_fresh_install_waits_for_admission_without_a_request(self):
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        waits = [operation for operation in operations if default_wait(operation)]
+        self.assertEqual(len(waits), 1, waits)
+        wait = waits[0]
+        self.assertEqual(wait[wait.index('tools'):wait.index('--timeout')], ['tools', 'wait', '--require-admitted', 'default'])
+        self.assertFalse([operation for operation in operations if 'reconcile' in operation])
+
+    # Existing state, here an interrupted first apply, keeps the strict wait
+    # for a requested reconcile; its confirmation is the reconcile line.
+    def test_existing_state_keeps_the_strict_reconcile_wait(self):
+        first, _, _, _ = self.fail_default_wait()
+        self.assertIn('--require-admitted', first)
+        del self.env['TEST_RECONCILE_OBSERVATION']
+        self.log.write_text('')
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        waits = [operation for operation in operations if default_wait(operation)]
+        self.assertEqual(len(waits), 1, waits)
+        self.assertEqual(waits[0][waits[0].index('tools'):waits[0].index('--timeout')], ['tools', 'reconcile', '--wait', '--require-ready', 'default'])
+
+    # The outer work window is shorter than the 10 minute wait: the command is
+    # given what is left of it, and its last observation is the saved reason.
+    def test_default_wait_ends_inside_the_work_window_with_its_observation(self):
+        reconcile, after, elapsed, _ = self.fail_default_wait(TEST_CLOCK_BEFORE_RECONCILE='400')
+        timeout = reconcile[reconcile.index('--timeout')+1]
+        self.assertRegex(timeout, r'^[0-9]+s$')
+        # 720 s budget, 20 s cleanup reserve, 400 s already spent, 20 s margin.
+        self.assertLessEqual(int(timeout[:-1]), 280)
+        self.assertGreaterEqual(int(timeout[:-1]), 280 - int(elapsed) - 2)
+        self.assertTrue(any('status' in operation for operation in after), after)
+
+    # Near the deadline the optional diagnostics are skipped instead of
+    # replacing the saved reason with the deadline message.
+    def test_expired_default_diagnostics_keep_the_observation(self):
+        _, after, _, _ = self.fail_default_wait(TEST_CLOCK_AFTER_RECONCILE='697')
+        self.assertFalse([operation for operation in after if 'compose' in operation], after)
+        self.assertFalse((self.state/'default-preparation-diagnostics.txt').exists())
+
+    # Installer stderr may be published (hosted CI). The raw Worker state and
+    # log go to a private file; stderr keeps the observation.
+    def test_raw_default_diagnostics_stay_in_a_private_file(self):
+        marker = 'unlisted-field-marker-1980'
+        self.env.update(TEST_TOOLS_STATUS=json.dumps({'status': 'ready', 'unlisted': marker}),
+                        TEST_WORKER_LOG=json.dumps({'event': 'catalog_attempt_result', 'component_id': 'github-cli', 'unlisted': marker}))
+        _, _, _, result = self.fail_default_wait()
+        self.assertNotIn(marker, result.stdout + result.stderr)
+        self.assertIn(self.OBSERVATION, result.stderr)
+        diagnostics = self.state/'default-preparation-diagnostics.txt'
+        self.assertIn('Default preparation diagnostics: ' + str(diagnostics) + '\n', result.stderr)
+        self.assertIn(marker, diagnostics.read_text())
+        self.assertEqual(diagnostics.stat().st_mode & 0o777, 0o600)
+
+    # Metadata, Builder and Materializer carry a nested status of their own.
+    def test_tool_status_requires_the_worker_itself_ready(self):
+        self.env['TEST_TOOLS_STATUS'] = '{"status":"blocked","builder":{"status":"ready"}}'
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('install.sh: tool builder is not ready\n', result.stderr)
 
     def test_registry_credentials_are_external_configuration(self):
         config=json.loads(self.config.read_text())
@@ -545,7 +690,7 @@ class InstallerBoundaries(unittest.TestCase):
         identity = (self.state / 'public/manager/identity.json').read_bytes()
         self.assertEqual(json.loads(receipt)['current']['refs'], selected.images)
         self.assertEqual(json.loads(identity)['manifest_sha256'], selected.manifest_sha256)
-        reconcile = next(index for index, operation in enumerate(operations) if 'reconcile' in operation)
+        reconcile = next(index for index, operation in enumerate(operations) if default_wait(operation))
         socket_checks = [index for index, operation in enumerate(operations)
                          if operation[-2:] == ['environment-probe', 'check']]
         self.assertEqual(len(socket_checks), 2)

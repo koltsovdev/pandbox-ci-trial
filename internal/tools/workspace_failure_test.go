@@ -38,7 +38,7 @@ func TestClaudeProbeTimingIsRetriedAndMismatchIsIncompatible(t *testing.T) {
 }
 
 type failureMessageRepo struct {
-	dependencyBudgetRepository
+	workerRepositoryStub
 	recorded Failure
 }
 
@@ -49,7 +49,7 @@ func (r *failureMessageRepo) RecordArtifactFailure(_ context.Context, _, _ strin
 
 func TestAttemptFailureEventCarriesSanitizedProbeCause(t *testing.T) {
 	repository := &failureMessageRepo{}
-	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, preflightBuilder{}, WorkerConfig{Service: ServiceConfig{BaseImage: "base"}})
+	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, builderStub{}, WorkerConfig{Service: ServiceConfig{BaseImage: "base"}})
 	if err != nil {
 		t.Fatal(err)
 	}

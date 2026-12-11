@@ -3,6 +3,8 @@ package workspaceinit
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,4 +81,40 @@ func TestRunRejectsCredentialBearingCloneURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("URL userinfo was accepted")
 	}
+}
+
+// A handed-over workspace must reach every branch, not only the default one.
+func TestRunClonesEveryBranchWithTheStandardRefspec(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSL_NO_VERIFY", "true")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	served := t.TempDir()
+	source := filepath.Join(t.TempDir(), "source")
+	runGit(t, filepath.Dir(source), "init", "-q", "-b", "main", source)
+	if err := os.WriteFile(filepath.Join(source, "README.md"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, source, "add", "README.md")
+	runGit(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+	runGit(t, source, "branch", "feature/handoff")
+	runGit(t, served, "clone", "-q", "--bare", source, filepath.Join(served, "repo.git"))
+	runGit(t, filepath.Join(served, "repo.git"), "update-server-info")
+	server := httptest.NewTLSServer(http.FileServer(http.Dir(served)))
+	t.Cleanup(server.Close)
+
+	root := t.TempDir()
+	request := Request{Workspace: root, OperationID: "prepare-session", SpecFingerprint: strings.Repeat("b", 64), CloneURL: server.URL + "/repo.git", Branch: "main"}
+	if err := Run(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	refspec, err := exec.Command("git", "-C", repo, "config", "--get-all", "remote.origin.fetch").Output()
+	if err != nil || strings.TrimSpace(string(refspec)) != "+refs/heads/*:refs/remotes/origin/*" {
+		t.Fatalf("fetch refspec = %q, %v", refspec, err)
+	}
+	runGit(t, repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/feature/handoff")
+	runGit(t, repo, "checkout", "-q", "feature/handoff")
 }
