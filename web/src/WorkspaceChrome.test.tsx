@@ -44,28 +44,28 @@ it("uses one inline rename flow with Unicode validation and retryable errors", a
     return { ok: true, status: 200, json: async () => ({ terminal: { ...tab, title } }), headers: { get: (): string | null => null } };
   }));
   render(<RenameHarness />);
-  fireEvent.click(screen.getByRole("button", { name: "Rename tab" }));
-  const input = screen.getByLabelText("Tab name");
+  fireEvent.click(screen.getByRole("button", { name: tab.title }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename session" }));
+  const input = screen.getByLabelText("Session name");
   fireEvent.change(input, { target: { value: "界".repeat(81) } });
   fireEvent.keyDown(input, { key: "Enter" });
   expect(await screen.findByRole("alert")).toHaveTextContent("80 characters");
   expect(attempts).toBe(0);
   fireEvent.change(input, { target: { value: "レビュー 🚀" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save Tab name" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save Session name" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Rename unavailable");
-  fireEvent.click(screen.getByRole("button", { name: "Save Tab name" }));
-  await waitFor(() => expect(screen.queryByLabelText("Tab name")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "Save Session name" }));
+  await waitFor(() => expect(screen.queryByLabelText("Session name")).not.toBeInTheDocument());
   expect(attempts).toBe(2);
 });
 
 it("renders flat and grouped views from the same rows and keeps the pinned controls accessible", () => {
-  const rename = { name: "Tab" as const, state: null, begin: vi.fn(), change: vi.fn(), cancel: vi.fn(), save: vi.fn(async () => undefined) };
   const properties = {
     owner: { id: "owner", username: "owner", setup_state: "active", mfa_enabled: false },
     sandboxes: [sandbox], tabs: { [sandbox.id]: [tab] }, repositories: [{ id: "7", source: "gitlab", name: "pandbox", path_with_namespace: "example/pandbox", default_branch: "main" }],
     selectedSandbox: sandbox.id, selectedTab: tab.id, settingsSelected: false, creation: null,
     grouped: false, inventoryReady: true, now: Date.now(), cursors: {}, pageLoads: {}, pageErrors: {}, width: 272,
-    rename, mobileOpen: false, blocked: false, onWidth: vi.fn(), onGrouped: vi.fn(), onNew: vi.fn(), onSettings: vi.fn(), onSelectSandbox: vi.fn(), onSelectTab: vi.fn(), onOpenTab: vi.fn(), onLoadMore: vi.fn(), onLoadMoreSessions: vi.fn(), canOpenTab: () => true, onHideMobile: vi.fn(), onNavigate: vi.fn(),
+    mobileOpen: false, blocked: false, onWidth: vi.fn(), onGrouped: vi.fn(), onNew: vi.fn(), onSettings: vi.fn(), onSelectSandbox: vi.fn(), onSelectTab: vi.fn(), onOpenTab: vi.fn(), onLoadMore: vi.fn(), onLoadMoreSessions: vi.fn(), canOpenTab: () => true, onHideMobile: vi.fn(), onNavigate: vi.fn(),
   };
   const view = render(<WorkspaceSidebar {...properties as any} />);
   expect(screen.getByRole("button", { name: "Codex @ pandbox: Idle" })).toBeVisible();
@@ -102,7 +102,7 @@ it("renders flat and grouped views from the same rows and keeps the pinned contr
 });
 
 it("dims the last known status in a disconnected tab header", () => {
-  const rename = { name: "Tab" as const, state: null, busy: false, begin: vi.fn(), change: vi.fn(), cancel: vi.fn(), save: vi.fn(async () => undefined) };
+  const rename = { state: null, busy: false, begin: vi.fn(), change: vi.fn(), cancel: vi.fn(), save: vi.fn(async () => undefined) };
   render(<TerminalHeader tab={{ ...tab, transport_stale: true }} sandbox={sandbox} repository="repo" now={Date.now()} rename={rename} closing={false} onClose={vi.fn()} />);
   expect(screen.getByText("Idle").closest(".runtime-status")).toHaveClass("stale");
   expect(screen.getByRole("img", { name: "Idle" })).toHaveClass("unknown");
@@ -112,7 +112,7 @@ it("dims the last known status in a disconnected tab header", () => {
 it('keeps one headless row in either grouping without Terminal controls',()=>{
  const headless:Session={...sandbox,launch_mode:'headless',session_integration:'api',repository_path:'group/private',ready_for_work:true,runtime_reachable:true,active_executions:1,agent_selection:{kind:'codex',model:'gpt-6-sol',effort:'high'}};
  const now=Date.now();
- const props={owner:{id:'owner',username:'owner',setup_state:'active' as const},sandboxes:[headless],tabs:{[headless.id]:[tab]},repositories:[],selectedSandbox:null,selectedTab:null,settingsSelected:false,creation:null,inventoryReady:true,now,cursors:{},pageLoads:{},pageErrors:{},width:288,rename:{name:"Tab" as const,state:null,busy:false,begin:vi.fn(),change:vi.fn(),cancel:vi.fn(),save:vi.fn(async()=>undefined)},mobileOpen:false,blocked:false,onWidth:vi.fn(),onGrouped:vi.fn(),onNew:vi.fn(),onSettings:vi.fn(),onSelectCreation:vi.fn(),onSelectSandbox:vi.fn(),onSelectTab:vi.fn(),onOpenTab:vi.fn(),onLoadMore:vi.fn(),onLoadMoreSessions:vi.fn(),canOpenTab:()=>false,onHideMobile:vi.fn(),onNavigate:vi.fn(),runtimeSource:{connected:true,health:'healthy',observedAt:new Date(now).toISOString()}};
+ const props={owner:{id:'owner',username:'owner',setup_state:'active' as const},sandboxes:[headless],tabs:{[headless.id]:[tab]},repositories:[],selectedSandbox:null,selectedTab:null,settingsSelected:false,creation:null,inventoryReady:true,now,cursors:{},pageLoads:{},pageErrors:{},width:288,mobileOpen:false,blocked:false,onWidth:vi.fn(),onGrouped:vi.fn(),onNew:vi.fn(),onSettings:vi.fn(),onSelectCreation:vi.fn(),onSelectSandbox:vi.fn(),onSelectTab:vi.fn(),onOpenTab:vi.fn(),onLoadMore:vi.fn(),onLoadMoreSessions:vi.fn(),canOpenTab:()=>false,onHideMobile:vi.fn(),onNavigate:vi.fn(),runtimeSource:{connected:true,health:'healthy',observedAt:new Date(now).toISOString()}};
  const {rerender}=render(<WorkspaceSidebar {...props} grouped={false}/>);
  expect(screen.getByRole('button',{name:'API sandbox io · Codex @ private: Working'})).toBeInTheDocument();
  expect(screen.getByRole('img',{name:'Working'}).querySelectorAll('i')).toHaveLength(9);
@@ -127,7 +127,8 @@ it('keeps one headless row in either grouping without Terminal controls',()=>{
  rerender(<WorkspaceSidebar {...props} sandboxes={[headless,interactive]} tabs={{[interactive.id]:[{...tab,session_id:interactive.id}]}} grouped={false} />);
  expect(document.querySelectorAll('.session-row')).toHaveLength(2);
  expect(screen.getAllByText('API')).toHaveLength(1);
- expect(screen.getAllByLabelText('Rename tab')).toHaveLength(1);
+ expect(screen.queryByRole('button',{name:/^Rename (session|tab)$/i})).not.toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Group by sandbox'})).toBeEnabled();
 });
 
 it("shows the selected terminal's recap without changing its title or model", () => {
@@ -153,7 +154,7 @@ it("prefers the immutable session description in interactive terminal headers", 
 
 it.each([false,true])("allows Force close while closing, cleanup unconfirmed=%s",(unconfirmed)=>{
  const force=vi.fn();
- const rename={name:"Tab" as const,busy:false,state:null,begin:vi.fn(),change:vi.fn(),cancel:vi.fn(),save:vi.fn(async()=>undefined)};
+ const rename={busy:false,state:null,begin:vi.fn(),change:vi.fn(),cancel:vi.fn(),save:vi.fn(async()=>undefined)};
  const stopping:TerminalResource={...tab,state:'stopping',...(unconfirmed?{cleanup_status:'unconfirmed' as const,end_reason:'termination_unconfirmed'}:{})};
  render(<TerminalHeader tab={stopping} sandbox={sandbox} repository="repo" now={Date.now()} rename={rename} closing onClose={vi.fn()} onForceClose={force}/>);
  expect(screen.getByRole('button',{name:unconfirmed?'Cleanup unconfirmed':'Closing…'})).toBeDisabled();

@@ -8,10 +8,14 @@ import (
 )
 
 func (s *resourceSampler) point(now time.Time) ComputeSample {
+	return s.samplePoint(now, nil)
+}
+
+func (s *resourceSampler) samplePoint(now time.Time, ranks *resourceRanks) ComputeSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sample := ComputeSample{Point: ComputePoint{At: now.UTC()}}
+	sample := ComputeSample{Point: ComputePoint{At: now.UTC()}, ranks: ranks}
 	if s.inventory.ObservedAt.IsZero() {
 		return sample
 	}
@@ -53,6 +57,9 @@ func (sample *ComputeSample) expectSandbox(id string) *SandboxCompute {
 
 func (sample *ComputeSample) observeContainer(entry *containerReading, row *SandboxCompute, now time.Time) {
 	cpuKnown, memoryKnown := freshMetric(entry.cpuAt, now), freshMetric(entry.memoryAt, now)
+	if sample.ranks != nil {
+		sample.ranks.add(entry, cpuKnown, memoryKnown)
+	}
 	if cpuKnown {
 		addMetric(&sample.Point.CPUPercent, sample.Point.CPUCoverage, entry.cpu, entry.cpuAt, now)
 	}

@@ -148,6 +148,17 @@ type ServiceProjection struct {
 	Image      string `json:"image"`
 	Connection string `json:"connection"`
 	State      string `json:"state"`
+	// StartFailure is why the service did not start with this sandbox, or
+	// at its last retry; it stays while a retry is recovering.
+	StartFailure *ServiceStartFailureProjection `json:"start_failure,omitempty"`
+}
+
+type ServiceStartFailureProjection struct {
+	Stage      string    `json:"stage"`
+	ReasonCode string    `json:"reason_code"`
+	ExitCode   *int      `json:"exit_code,omitempty"`
+	Message    string    `json:"message"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
 type ProvisioningProjection struct {
@@ -269,6 +280,12 @@ type EnvironmentProfileRepository interface {
 	EnvironmentProfile(context.Context, string, string) (environment.Profile, error)
 }
 
+type EnvironmentAdmissionRepository interface {
+	EnvironmentProfileForAdmission(context.Context, string, string) (environment.Profile, error)
+}
+
+type EnvironmentProfileProjector func(context.Context, []environment.Profile, time.Time) ([]environment.Profile, error)
+
 type Repository interface {
 	SessionByID(context.Context, string) (Record, error)
 	SessionByIdempotencyKey(context.Context, string) (Record, error)
@@ -293,8 +310,9 @@ type Provisioner interface {
 
 type WorkspacePlanner interface {
 	BuildPreparationPlan(context.Context, Record) (PreparationPlan, error)
-	// MaterializeWorkspace returns the Git access it granted.
-	MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error)
+	// MaterializeWorkspace returns the Git access it granted and the Git
+	// identity it wrote.
+	MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error)
 }
 
 type ImageResolver interface {
@@ -302,30 +320,30 @@ type ImageResolver interface {
 }
 
 type Service struct {
-	apiConnections         *apiconnections.Service
-	mutationCtx            context.Context
-	repository             Repository
-	runtime                appRuntime.SandboxRuntime
-	images                 ImageResolver
-	provisioner            Provisioner
-	now                    func() time.Time
-	logger                 *slog.Logger
-	operationDiagnostics   diagnostics.Window
-	lifecycle              LifecycleRepository
-	activity               ActivityRepository
-	runtimeActivityRepo    RuntimeActivityRepository
-	controllerMu           sync.RWMutex
-	controller             *Controller
-	agentReadiness         appRuntime.AgentLaunchReadiness
-	profiles               EnvironmentProfileRepository
-	workspaceBuildContract string
-	recapChanged           func(string)
+	apiConnections       *apiconnections.Service
+	mutationCtx          context.Context
+	repository           Repository
+	runtime              appRuntime.SandboxRuntime
+	images               ImageResolver
+	provisioner          Provisioner
+	now                  func() time.Time
+	logger               *slog.Logger
+	operationDiagnostics diagnostics.Window
+	lifecycle            LifecycleRepository
+	activity             ActivityRepository
+	runtimeActivityRepo  RuntimeActivityRepository
+	controllerMu         sync.RWMutex
+	controller           *Controller
+	agentReadiness       appRuntime.AgentLaunchReadiness
+	profiles             EnvironmentProfileRepository
+	projectProfiles      EnvironmentProfileProjector
+	recapChanged         func(string)
 }
 
-func (s *Service) SetEnvironmentProfiles(repository EnvironmentProfileRepository, buildContract ...string) {
+func (s *Service) SetEnvironmentProfiles(repository EnvironmentProfileRepository, projector ...EnvironmentProfileProjector) {
 	s.profiles = repository
-	if len(buildContract) > 0 {
-		s.workspaceBuildContract = buildContract[0]
+	if len(projector) > 0 {
+		s.projectProfiles = projector[0]
 	}
 }
 
@@ -470,11 +488,7 @@ func (s *Service) checkMutation() error {
 	return nil
 }
 
-func (s *Service) Create(ctx context.Context, request CreateRequest) (Record, error) {
-	return s.create(ctx, request, nil)
-}
-
-func (s *Service) create(ctx context.Context, request CreateRequest, candidate *environment.Profile) (_ Record, err error) {
+func (s *Service) Create(ctx context.Context, request CreateRequest) (_ Record, err error) {
 	ctx, releaseGuard := s.guardMutation(ctx)
 	defer releaseGuard()
 	request.RepositoryID = strings.TrimSpace(request.RepositoryID)
@@ -586,40 +600,36 @@ func (s *Service) create(ctx context.Context, request CreateRequest, candidate *
 	var selectedEnvironment *environment.Resolution
 	var apiConnectionIDs []string
 	{
+		if s.profiles == nil {
+			return Record{}, errors.New("environment profile repository is unavailable")
+		}
 		var profile environment.Profile
-		if candidate != nil {
-			profile = *candidate
+		if reader, ok := s.profiles.(EnvironmentAdmissionRepository); ok {
+			profile, err = reader.EnvironmentProfileForAdmission(ctx, request.OwnerID, request.ProfileID)
 		} else {
-			if s.profiles == nil {
-				return Record{}, errors.New("environment profile repository is unavailable")
-			}
-			var profileErr error
-			if reader, ok := s.profiles.(interface {
-				EnvironmentProfileForAdmission(context.Context, string, string) (environment.Profile, error)
-			}); ok {
-				profile, profileErr = reader.EnvironmentProfileForAdmission(ctx, request.OwnerID, request.ProfileID)
-			} else {
-				profile, profileErr = s.profiles.EnvironmentProfile(ctx, request.OwnerID, request.ProfileID)
-			}
-			if profileErr != nil {
-				return Record{}, profileErr
-			}
-			if profile.Revision != request.ProfileRevision {
-				return Record{}, environment.ErrProfileConflict
-			}
-			if !profile.ReadyForCreate(s.now()) {
-				return Record{}, &EnvironmentPreparationError{Profile: profile.PublicAt(s.now())}
-			}
+			profile, err = s.profiles.EnvironmentProfile(ctx, request.OwnerID, request.ProfileID)
 		}
-		if s.workspaceBuildContract != "" && profile.Ready.BuildContract != s.workspaceBuildContract {
-			profile.Ready = nil
-			profile.Status, profile.Failure = "failed", "Published environment requires preparation for the current runtime contract."
-			return Record{}, &EnvironmentPreparationError{Profile: profile.PublicAt(s.now())}
+		if err != nil {
+			return Record{}, err
 		}
-		if request.ReleaseID != "" && request.ReleaseID != profile.Ready.ReleaseID() {
+		if profile.Revision != request.ProfileRevision {
+			return Record{}, environment.ErrProfileConflict
+		}
+		_, ready := profile.Admit(now)
+		if ready == nil {
+			if s.projectProfiles != nil {
+				rows, err := s.projectProfiles(ctx, []environment.Profile{profile}, now)
+				if err != nil {
+					return Record{}, err
+				}
+				profile = rows[0]
+			}
+			return Record{}, &EnvironmentPreparationError{Profile: profile.PublicAt(now)}
+		}
+		if request.ReleaseID != "" && request.ReleaseID != ready.ReleaseID() {
 			return Record{}, environment.ErrReleaseConflict
 		}
-		frozen := *profile.Ready
+		frozen := *ready
 		verifier, ok := s.runtime.(appRuntime.LocalImageVerifier)
 		if !ok {
 			return Record{}, errors.New("local artifact verification is unavailable")
@@ -636,8 +646,9 @@ func (s *Service) create(ctx context.Context, request CreateRequest, candidate *
 			}
 			return Record{}, verifyErr
 		}
-		selectedEnvironment = &frozen
-		if candidate == nil && s.apiConnections != nil {
+		sessionEnvironment := frozen.FreezeForSession()
+		selectedEnvironment = &sessionEnvironment
+		if s.apiConnections != nil {
 			descriptions, e := s.apiConnections.Describe(ctx, profile.APIConnectionIDs)
 			if e != nil {
 				return Record{}, e
@@ -862,6 +873,13 @@ func (s *Service) Get(ctx context.Context, ownerID, id string) (Record, error) {
 	return publicRecord(record), nil
 }
 
+// serviceRetryOpen is a sandbox whose failed service its owner can retry
+// now: ready, with no deletion requested or running. A profile's start marks
+// come only from such sandboxes, because their notice points to that Retry.
+func serviceRetryOpen(record Record) bool {
+	return record.Status == StateReady && record.Lifecycle.PendingDelete == nil && record.Lifecycle.Delete == nil
+}
+
 func (s *Service) RetryService(ctx context.Context, ownerID, id, serviceID string) (Record, error) {
 	record, err := s.repository.SessionByID(ctx, id)
 	if err != nil {
@@ -870,7 +888,7 @@ func (s *Service) RetryService(ctx context.Context, ownerID, id, serviceID strin
 	if record.OwnerID != ownerID {
 		return Record{}, ErrNotFound
 	}
-	if record.Status != StateReady || record.Lifecycle.PendingDelete != nil || record.Lifecycle.Delete != nil {
+	if !serviceRetryOpen(record) {
 		return Record{}, ErrInvalidInput
 	}
 	controller, err := s.lifecycleController()
@@ -963,11 +981,24 @@ func publicRecord(record Record) Record {
 		settings := serviceConnectionSettings(record.Environment.Services)
 		for _, manifest := range record.Environment.Services {
 			state := "preparing"
+			var failure *ServiceStartFailureProjection
 			for _, step := range record.Lifecycle.Provision.Spec.ServiceSteps {
-				if step.ID == manifest.ID && step.Ready {
+				if step.ID != manifest.ID {
+					continue
+				}
+				switch {
+				case step.Ready:
 					state = step.Health
 					if state == "" {
 						state = "ready_at_start"
+					}
+				case failedAtStart(step):
+					// Never ready in this sandbox: degraded, or recovering
+					// while an explicit retry runs. The detail is absent
+					// after a rollback dropped it.
+					state = step.Health
+					if f := step.StartFailure; f != nil {
+						failure = &ServiceStartFailureProjection{Stage: f.Stage, ReasonCode: f.ReasonCode, ExitCode: cloneInt(f.ExitCode), Message: f.Message, ObservedAt: f.At}
 					}
 				}
 			}
@@ -975,7 +1006,7 @@ func publicRecord(record Record) Record {
 				state = "deleting"
 			}
 			key := map[string]string{"mongo": "MONGO_URL", "postgres": "DATABASE_URL", "redis": "REDIS_URL"}[manifest.ID]
-			record.Services = append(record.Services, ServiceProjection{ID: manifest.ID, Version: manifest.Version, Image: manifest.Image, Connection: settings[key], State: state})
+			record.Services = append(record.Services, ServiceProjection{ID: manifest.ID, Version: manifest.Version, Image: manifest.Image, Connection: settings[key], State: state, StartFailure: failure})
 		}
 	}
 	return record
@@ -1275,4 +1306,12 @@ func (s *Service) SetRuntimeExecutionObservation(ctx context.Context, record Rec
 		return errors.New("runtime activity observation is stale")
 	}
 	return nil
+}
+
+func cloneInt(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }

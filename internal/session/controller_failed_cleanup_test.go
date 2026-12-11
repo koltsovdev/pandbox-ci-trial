@@ -32,12 +32,12 @@ func (p failedMaterializationPlanner) BuildPreparationPlan(context.Context, Reco
 	return PreparationPlan{}, nil
 }
 
-func (p failedMaterializationPlanner) MaterializeWorkspace(_ context.Context, record Record, _ PreparationPlan) ([]GitAccess, error) {
+func (p failedMaterializationPlanner) MaterializeWorkspace(_ context.Context, record Record, _ PreparationPlan) (MaterializedWorkspace, error) {
 	workspace := workspaceIdentity(record)
 	workspace.RuntimeProtocol, workspace.RuntimeContract = record.RuntimeProtocol, record.RuntimeContract
 	workspace.Running = true
 	p.runtime.inspectSandbox = &workspace
-	return nil, fmt.Errorf("begin scoped file write: %w", &appRuntime.AgentError{
+	return MaterializedWorkspace{}, fmt.Errorf("begin scoped file write: %w", &appRuntime.AgentError{
 		Code: "file_operation_failed", Message: "PRIVATE_CANARY missing directory",
 	})
 }

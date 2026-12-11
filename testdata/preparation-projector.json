@@ -175,7 +175,6 @@
       "state": "admitted",
       "release_id": "5e412c00dad2749f0ac62f6cf02d8612bdd37f782dd3b17e466e37e4cc77e3d0",
       "preparation_id": "3d60ea6eaecd8a040fcc88685aba9bcba20fddff9bfc87c8a32c180b13f9369a",
-      "next_attempt_at": "2099-01-01T00:58:18.490467356Z",
       "metadata_fresh": true
     },
     "preparation": {
@@ -191,7 +190,6 @@
       "attempt": 1,
       "max_attempts": 3,
       "infrastructure_retries": 0,
-      "next_attempt_at": "2099-01-01T00:58:18.490467356Z",
       "retry_available_at": "2098-12-31T23:50:30Z",
       "reason_code": "workspace_claude_behavior_mismatch",
       "reason": "Claude 2.1.316: Claude artifact behavior could not be verified: resume changed identity",
