@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,6 +119,13 @@ func (s *testLinks) InsertTelegramLink(_ context.Context, link Link, seq uint64)
 	generation := "created-link"
 	s.generation.Store(&generation)
 	return nil
+}
+
+func (s *testLinks) InsertTelegramConnectedLink(ctx context.Context, link Link, seq uint64) (string, error) {
+	if err := s.InsertTelegramLink(ctx, link, seq); err != nil {
+		return "", err
+	}
+	return *s.generation.Load(), nil
 }
 
 func (s *testLinks) MoveTelegramLink(ctx context.Context, link Link, generation string, to int64) error {
@@ -245,6 +253,7 @@ func setupChatFixture(t *testing.T, events ...conversation.Event) *chatFixture {
 	w := &worker{owner: link.OwnerID, ctx: ctx, cancel: cancel, service: service, botPacer: delivery.NewPacer(time.Second/30, nil),
 		config: credentials.TelegramConfig{BotID: testBot, PrivacyOff: true}}
 	w.bound.Store(testOwner)
+	w.room(testGroup).freshGeneration = generation
 	fixture := &chatFixture{worker: w, links: links, source: source, groupStatus: "administrator", ownerStatus: "member"}
 	w.client = newClient(botToken)
 	w.client.http.Transport = roundTripFunc(fixture.request)
@@ -521,31 +530,130 @@ func agentText(seq uint64, text string) conversation.Event {
 	return conversation.Event{Seq: seq, Role: conversation.Primary, Type: conversation.EventAgentText, Data: map[string]any{"text": text}}
 }
 
-func TestTelegramUnconfirmedOutputRetriesAndPreservesOrder(t *testing.T) {
+func TestTelegramMarkedRecoverySettlesAfterOnePossiblyAcceptedPost(t *testing.T) {
+	for _, test := range []struct {
+		reason string
+		reply  func() (*http.Response, error)
+	}{
+		{"unconfirmed", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }},
+		{"payload_refused", func() (*http.Response, error) {
+			return botRefusal(http.StatusBadRequest, http.StatusBadRequest, "Bad Request: message is too long")
+		}},
+	} {
+		t.Run(test.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupChatFixture(t, agentText(1, "first private text"), agentText(2, "second"))
+				w := f.worker
+				r, link := w.room(testGroup), f.links.link
+				r.pacer = delivery.NewPacer(0, nil)
+				w.botPacer = delivery.NewPacer(0, nil)
+				var logs strings.Builder
+				w.service.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+				var attempts []time.Time
+				f.reply = func(input sendMessage) (*http.Response, error) {
+					if !strings.HasSuffix(input.Text, "first private text") {
+						return nil, nil
+					}
+					attempts = append(attempts, time.Now())
+					if f.links.seq.Load() != 0 {
+						t.Error("first event advanced before its marked attempt")
+					}
+					if len(attempts) == 1 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					if len(attempts) == 2 {
+						return test.reply()
+					}
+					return nil, nil
+				}
+				if err := w.followOutput(w.ctx, r, link); err != nil {
+					t.Fatal(err)
+				}
+				<-r.output.Reader.Done
+				if len(f.posted) != 3 || f.links.seq.Load() != 2 || len(attempts) != 2 ||
+					strings.HasPrefix(f.posted[0].Text, possibleDuplicatePrefix) ||
+					f.posted[1].Text != possibleDuplicatePrefix+f.posted[0].Text ||
+					!strings.HasSuffix(f.posted[2].Text, "second") || strings.HasPrefix(f.posted[2].Text, possibleDuplicatePrefix) ||
+					r.deliveryDelay.Load() != nil {
+					t.Fatalf("one marked repost did not drain the original order: %+v, seq %d", f.posted, f.links.seq.Load())
+				}
+				if attempts[1].Sub(attempts[0]) < time.Second {
+					t.Fatal("initial ambiguity did not back off before recovery")
+				}
+				if !strings.Contains(logs.String(), "event_seq=1 reason="+test.reason) || strings.Contains(logs.String(), "first private text") {
+					t.Fatalf("missing or unsafe recovery diagnostic: %s", logs.String())
+				}
+			})
+		})
+	}
+}
+
+func TestTelegramMultipartRecoveryAllowsOneMarkedPostPerPart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := setupChatFixture(t, agentText(1, "first"), agentText(2, "second"))
-		w := f.worker
-		r, link := w.room(testGroup), f.links.link
-		firstAttempts := 0
+		names := []string{"confirmed prefix", "second part", "third part", "untouched tail"}
+		f := setupChatFixture(t, agentText(1, multipartText(names...)), agentText(2, "following"))
+		var calls []string
 		f.reply = func(input sendMessage) (*http.Response, error) {
-			if strings.HasSuffix(input.Text, "\n\nfirst") {
-				firstAttempts++
-				if firstAttempts == 1 {
+			marked := strings.HasPrefix(input.Text, possibleDuplicatePrefix)
+			for _, part := range names {
+				if !strings.Contains(input.Text, part) {
+					continue
+				}
+				if marked {
+					calls = append(calls, "marked "+part)
+				} else {
+					calls = append(calls, part)
+				}
+				if part == "second part" || part == "third part" && !marked {
 					return nil, io.ErrUnexpectedEOF
 				}
+				return nil, nil
+			}
+			if strings.HasSuffix(input.Text, "following") {
+				calls = append(calls, "following")
 			}
 			return nil, nil
 		}
-		if err := w.followOutput(w.ctx, r, link); err != nil {
-			t.Fatal(err)
-		}
-		<-r.output.Reader.Done
-		if got := len(f.posted); got != 3 || f.links.seq.Load() != 2 || firstAttempts != 2 ||
-			!strings.HasSuffix(f.posted[1].Text, "first") || !strings.HasSuffix(f.posted[2].Text, "second") ||
-			r.deliveryDelay.Load() != nil {
-			t.Fatalf("retry did not drain the original order: %+v, seq %d", f.posted, f.links.seq.Load())
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		want := []string{"confirmed prefix", "second part", "marked second part", "third part", "marked third part", "untouched tail", "following"}
+		if f.links.seq.Load() != 2 || !slices.Equal(calls, want) || len(f.posted) != len(want) {
+			t.Fatalf("multipart recovery calls=%v cursor=%d, want %v and cursor 2", calls, f.links.seq.Load(), want)
 		}
 	})
+}
+
+func TestTelegramMultipartContinuesAfterFirstMarkedPostIsUnconfirmed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		names := []string{"first part", "second part", "third part"}
+		f := setupChatFixture(t, agentText(1, multipartText(names...)), agentText(2, "following"))
+		f.reply = func(input sendMessage) (*http.Response, error) {
+			if strings.Contains(input.Text, "first part") {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, nil
+		}
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		want := []string{"first part", "first part", "second part", "third part", "following"}
+		if f.links.seq.Load() != 2 || len(f.posted) != len(want) {
+			t.Fatalf("first marked ambiguity dropped untouched output: cursor=%d posts=%d, want cursor 2 and %d posts",
+				f.links.seq.Load(), len(f.posted), len(want))
+		}
+		for i, post := range f.posted {
+			if marked := strings.HasPrefix(post.Text, possibleDuplicatePrefix); !strings.Contains(post.Text, want[i]) || marked != (i == 1) {
+				t.Errorf("post %d did not deliver %q with the expected marker", i, want[i])
+			}
+		}
+	})
+}
+
+func multipartText(names ...string) string {
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = name + " " + strings.Repeat("x", 2500)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func TestTelegramUsesFreshCheckpointAfterPriorReaderStops(t *testing.T) {
@@ -573,6 +681,122 @@ func TestTelegramUsesFreshCheckpointAfterPriorReaderStops(t *testing.T) {
 		<-r.output.Reader.Done
 		if f.count("\n\nevent", testGroup) != 1 || r.deliveryDelay.Load() != nil {
 			t.Fatal("confirmed post was sent again despite its fresh checkpoint")
+		}
+	})
+}
+
+func TestTelegramRestartMarksOnlyTheUncheckpointedHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events := []conversation.Event{agentText(1, "first"), agentText(2, "second")}
+		first := setupChatFixture(t, events...)
+		entered := make(chan struct{})
+		first.links.interruptAdvance = func(ctx context.Context, seq uint64) error {
+			if seq != 1 {
+				t.Errorf("advanced the cursor to %d before confirming the head", seq)
+			}
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		first.worker.checkLinkedChat(testGroup)
+		<-entered
+		first.worker.cancel()
+		<-first.worker.room(testGroup).output.Reader.Done
+		if first.links.seq.Load() != 0 || len(first.posted) != 1 || strings.HasPrefix(first.posted[0].Text, possibleDuplicatePrefix) {
+			t.Fatalf("fresh link did not publish its first event normally: cursor=%d, posts=%+v", first.links.seq.Load(), first.posted)
+		}
+
+		restarted := setupChatFixture(t, events...)
+		restarted.worker.room(testGroup).freshGeneration = "another-generation"
+		first.links.interruptAdvance = nil
+		restarted.links, restarted.worker.service.deps.Links = first.links, first.links
+		restarted.worker.checkLinkedChat(testGroup)
+		<-restarted.worker.room(testGroup).output.Reader.Done
+		if restarted.links.seq.Load() != 2 || len(restarted.posted) != 2 ||
+			restarted.posted[0].Text != possibleDuplicatePrefix+first.posted[0].Text ||
+			strings.HasPrefix(restarted.posted[1].Text, possibleDuplicatePrefix) {
+			t.Fatalf("restart did not mark only the ambiguous head: cursor=%d, posts=%+v", restarted.links.seq.Load(), restarted.posted)
+		}
+	})
+}
+
+func TestTelegramRestartMarksEveryPartOfTheRetainedHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parts := []string{"first part", "second part", "third part", "fourth part"}
+		events := []conversation.Event{agentText(1, multipartText(parts...)), agentText(2, "following")}
+		first := setupChatFixture(t, events...)
+		first.reply = func(post sendMessage) (*http.Response, error) {
+			if strings.Contains(post.Text, parts[1]) {
+				// The provider accepted two posts before the worker went away.
+				first.worker.cancel()
+			}
+			return nil, nil
+		}
+		first.worker.checkLinkedChat(testGroup)
+		<-first.worker.room(testGroup).output.Reader.Done
+		if first.links.seq.Load() != 0 || len(first.posted) != 2 {
+			t.Fatalf("old worker did not stop after two posts before the event checkpoint: cursor=%d posts=%d",
+				first.links.seq.Load(), len(first.posted))
+		}
+		for i, post := range first.posted {
+			if !strings.Contains(post.Text, parts[i]) || strings.HasPrefix(post.Text, possibleDuplicatePrefix) {
+				t.Errorf("old worker posted the wrong part or marked a live post: index=%d", i)
+			}
+		}
+
+		restarted := setupChatFixture(t, events...)
+		restarted.worker.room(testGroup).freshGeneration = ""
+		restarted.links, restarted.worker.service.deps.Links = first.links, first.links
+		restarted.worker.checkLinkedChat(testGroup)
+		<-restarted.worker.room(testGroup).output.Reader.Done
+		if restarted.links.seq.Load() != 2 || len(restarted.posted) != len(parts)+1 {
+			t.Fatalf("restart did not post every retained part once and drain the next event: cursor=%d posts=%d",
+				restarted.links.seq.Load(), len(restarted.posted))
+		}
+		for i, part := range parts {
+			post := restarted.posted[i].Text
+			if !strings.Contains(post, part) || !strings.HasPrefix(post, possibleDuplicatePrefix) {
+				t.Errorf("retained part %d was out of order or missing its marker", i)
+			}
+		}
+		if next := restarted.posted[len(parts)].Text; !strings.HasSuffix(next, "following") || strings.HasPrefix(next, possibleDuplicatePrefix) {
+			t.Fatal("the following event was not posted normally")
+		}
+	})
+}
+
+type idleRestartSource struct {
+	*outputSource
+	publish <-chan struct{}
+}
+
+func (s idleRestartSource) Events(_ context.Context, _, _ string, after uint64, _ int) ([]conversation.Event, <-chan struct{}, conversation.Conversation, error) {
+	current := s.current
+	select {
+	case <-s.publish:
+		current.Status, current.EventSeq = conversation.StatusStopped, 1
+		if after == 0 {
+			return []conversation.Event{agentText(1, "later")}, nil, current, nil
+		}
+	default:
+	}
+	return nil, nil, current, nil
+}
+
+func TestTelegramIdleRestartDoesNotMarkLaterLiveOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupChatFixture(t)
+		f.source.current.Status = conversation.StatusActive
+		room := f.worker.room(testGroup)
+		room.freshGeneration = ""
+		publish := make(chan struct{})
+		f.worker.service.deps.Conversations = idleRestartSource{f.source, publish}
+		f.worker.checkLinkedChat(testGroup)
+		synctest.Wait()
+		close(publish)
+		<-room.output.Reader.Done
+		if f.links.seq.Load() != 1 || len(f.posted) != 1 || strings.HasPrefix(f.posted[0].Text, possibleDuplicatePrefix) {
+			t.Fatalf("idle restart marked later live output: cursor=%d, posts=%+v", f.links.seq.Load(), f.posted)
 		}
 	})
 }
@@ -613,8 +837,8 @@ func (roomNameTestSandbox) Get(_ context.Context, owner, id string) (session.Rec
 
 type unconfirmedRoomLink struct{ *testLinks }
 
-func (unconfirmedRoomLink) InsertTelegramLink(context.Context, Link, uint64) error {
-	return errors.New("link outcome unknown")
+func (unconfirmedRoomLink) InsertTelegramConnectedLink(context.Context, Link, uint64) (string, error) {
+	return "", errors.New("link outcome unknown")
 }
 
 func TestTelegramUnconfirmedCreateAndLinkNoticesUseTheSandboxName(t *testing.T) {
@@ -718,6 +942,9 @@ func TestTelegramNewTextStatusCancelAndClose(t *testing.T) {
 				}
 				if r.output.Reader == nil {
 					t.Fatal("final effort did not create and link the room")
+				}
+				if r.freshGeneration != *f.links.generation.Load() {
+					t.Fatal("fresh wizard link did not carry the inserted generation to output")
 				}
 				changed := [2]string{w.owner, "sandbox"}
 				if len(invalidations) != 1 || invalidations[0] != changed {

@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/koltsovdev/pandbox/internal/environment"
 	"math/rand/v2"
 	"strings"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
 var (
@@ -31,6 +32,7 @@ const (
 	CatalogChunkPages       = 5
 	CatalogHTTPTimeout      = 10 * time.Second
 	CatalogChunkTimeout     = 30 * time.Second
+	CatalogRequestBudget    = 10 * time.Minute
 	CatalogLease            = 45 * time.Second
 	CatalogObservationTTL   = time.Hour
 )
@@ -269,36 +271,16 @@ type CatalogDiscoverer interface {
 	DiscoverComponentChunk(context.Context, ComponentCatalog, time.Time) (CatalogChunk, error)
 }
 
-// A single policy is used by storage transitions. Readers, command retries and
-// worker restarts cannot move its persisted deadline or reset its counters.
-type CatalogRetryPolicy struct {
-	MaxFailures int64
-	Elapsed     time.Duration
-	Cooldown    time.Duration
-	Random      func() float64
+// UpstreamRetryDelay applies to consecutive failures of an external source.
+// The caller persists the due time so polling and restarts cannot move it.
+func UpstreamRetryDelay(failures int64, hint time.Duration) time.Duration {
+	return upstreamRetryDelay(failures, hint, rand.Float64())
 }
 
-func DefaultCatalogRetryPolicy() CatalogRetryPolicy {
-	return CatalogRetryPolicy{MaxFailures: 3, Elapsed: 10 * time.Minute, Cooldown: 5 * time.Second, Random: rand.Float64}
-}
-func (p CatalogRetryPolicy) Delay(failures int64, hint time.Duration) time.Duration {
-	if failures < 1 {
-		failures = 1
-	}
-	if failures > 6 {
-		failures = 6
-	}
-	delay := p.Cooldown * time.Duration(1<<uint(failures-1))
-	if p.Random != nil {
-		delay += time.Duration(float64(delay) / 4 * p.Random())
-	}
-	if delay > 5*time.Minute {
-		delay = 5 * time.Minute
-	}
-	if hint > delay {
-		delay = hint
-	}
-	return delay
+func upstreamRetryDelay(failures int64, hint time.Duration, jitter float64) time.Duration {
+	steps := [...]time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
+	delay := steps[max(1, min(failures, int64(len(steps))))-1]
+	return max(hint, min(time.Hour, delay+time.Duration(float64(delay)*0.1*jitter)))
 }
 
 func MergeComponentReleases(previous, incoming []ComponentRelease) ([]ComponentRelease, error) {
@@ -345,20 +327,23 @@ func ResolveComponentSelector(c ComponentCatalog, selector environment.Selector,
 			}
 		}
 	}
-	if c.ForSelector(selector).Refresh.Phase == CatalogFailed {
+	refresh := c.ForSelector(selector).Refresh
+	if refresh.Phase == CatalogFailed && (refresh.Failure == nil || !refresh.Failure.Retryable) {
 		return ComponentRelease{}, time.Time{}, errors.New("selected component version could not be resolved")
 	}
 	return ComponentRelease{}, time.Time{}, ErrCatalogPending
 }
 
-// ScheduledRefreshDue starts a new observation, never resumes a terminal request.
-// Only the worker may ask for refresh; shared durable CAS coalesces consumers.
-// Legacy records derive the schedule from the persisted failure time.
+// ScheduledRefreshDue recovers retryable failures parked by older workers.
+// Current transient failures stay in retry_wait and keep their generation.
 func (r CatalogRefresh) ScheduledRefreshDue(now time.Time) bool {
-	if r.Phase != CatalogFailed || r.Failure == nil || !r.Failure.Retryable || r.Continuation.Exact != "" {
+	if r.Phase != CatalogFailed || r.Failure == nil || !r.Failure.Retryable {
 		return false
 	}
-	at := r.Failure.OccurredAt.Add(max(CatalogObservationTTL, r.Failure.RetryAfter))
+	at := r.Failure.OccurredAt.Add(upstreamRetryDelay(r.Failures, r.Failure.RetryAfter, 0))
+	if r.NextAttemptAt != nil {
+		at = *r.NextAttemptAt
+	}
 	if r.ScheduledRefreshAt != nil {
 		at = *r.ScheduledRefreshAt
 	}

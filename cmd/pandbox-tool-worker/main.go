@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -14,11 +15,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/buildinfo"
 	"github.com/koltsovdev/pandbox/internal/config"
 	"github.com/koltsovdev/pandbox/internal/environmentprobe"
 	"github.com/koltsovdev/pandbox/internal/observability"
+	dockerRuntime "github.com/koltsovdev/pandbox/internal/runtime/docker"
 	"github.com/koltsovdev/pandbox/internal/storage"
 	"github.com/koltsovdev/pandbox/internal/store/mongodb"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -41,38 +42,9 @@ func mainExit() int {
 		}
 		return 0
 	}
-	if len(os.Args) == 3 && os.Args[1] == "local-artifact" {
-		probe, cancel := context.WithTimeout(ctx, 40*time.Second)
-		defer cancel()
-		labels, err := config.LoadResourceLabels(os.Getenv)
-		owner := strings.TrimSpace(os.Getenv("PANDBOX_DEPLOYMENT_OWNER"))
-		builder := newBuildxBuilder(owner, labels)
-		local := artifact.LocalImage{EngineID: os.Getenv("PANDBOX_LOCAL_ENGINE_ID"), ImageID: os.Getenv("PANDBOX_LOCAL_IMAGE"), Platform: firstPlatform()}
-		if err == nil && owner == "" {
-			err = errors.New("local artifact verification requires PANDBOX_DEPLOYMENT_OWNER")
-		}
-		if err == nil {
-			switch os.Args[2] {
-			case "verify":
-				if err = builder.InitializeManagedBuilder(probe); err == nil {
-					local, err = builder.LocalCanary(probe)
-				}
-			case "inspect":
-				err = builder.InspectLocalImage(probe, local)
-			case "cleanup":
-				err = builder.CleanupLocalCanary(probe, local)
-			default:
-				err = errors.New("unknown local artifact command")
-			}
-		}
-		if err == nil {
-			err = json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "ready", "image": local.ImageID, "local_image": local})
-		}
-		if err != nil {
-			slog.Error("local artifact verification failed", "error", err)
-			return 1
-		}
-		return 0
+	if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: pandbox-tool-worker [version --output=json | environment-probe check]")
+		return 2
 	}
 	cfg := observability.LoggingConfigFromEnv(os.Getenv, "tool_worker")
 	logger, exporter, err := observability.NewLogging(cfg, os.Stdout)
@@ -153,20 +125,28 @@ func run(ctx context.Context) error {
 	operationalIdentity := strings.Join([]string{os.Getenv("DOCKER_HOST"), os.Getenv("BUILDX_CONFIG"), os.Getenv("XDG_CACHE_HOME"), os.Getenv("TMPDIR")}, "\x00")
 	mise := tools.MiseAdapter{Command: tools.LocalMiseCommand{Binary: "/usr/local/bin/mise", CacheRoot: "/opt/pandbox/mise-cache"}}
 	builder := newBuildxBuilder(installationID, resourceLabels)
-	builderCtx, cancelBuilder := context.WithTimeout(ctx, 75*time.Second)
-	err = builder.InitializeManagedBuilder(builderCtx)
-	cancelBuilder()
-	if err != nil {
-		return err
-	}
 	engine, err := storage.NewDockerEngine()
 	if err != nil {
 		return err
 	}
 	collector := storage.Collector{Engine: engine, Builder: builder, Database: store, Inventory: store, InstallationID: installationID}
 	statistics := storage.StatisticsProbes{Engine: engine, InstallationID: installationID}
-	probeSocket := environmentprobe.SocketPath(os.Getenv)
-	worker, err := tools.NewWorker(store, []tools.ReleaseProvider{tools.NewCodexProvider(codexURL), tools.NewGitLabCLIProviderForPlatform(glabURL, platform)}, builder, tools.WorkerConfig{Storage: collector, StorageStabilization: tools.StorageStabilization, Statistics: statistics, Service: serviceConfig, OperationalIdentity: operationalIdentity, EnvironmentProbe: environmentprobe.Client(probeSocket), Mise: mise, ServiceImages: tools.ServiceImageResolver{DockerBinary: "docker"}, Browser: tools.PlaywrightBrowserAdapter{}, MaxQueued: config.ToolArtifactQueue})
+	imageRuntime, err := dockerRuntime.OpenWithMutationContext(ctx, installationID, slog.Default())
+	if err != nil {
+		return err
+	}
+	defer imageRuntime.Close()
+	// The installer mounts the operator's optional Docker configuration here;
+	// an empty directory, the default, means anonymous public pulls.
+	registryCredentials := dockerRuntime.RegistryCredentials{ConfigDir: os.Getenv("DOCKER_CONFIG")}
+	worker, err := tools.NewWorker(store, []tools.ReleaseProvider{tools.NewCodexProvider(codexURL), tools.NewGitLabCLIProviderForPlatform(glabURL, platform)}, builder, tools.WorkerConfig{
+		Storage: collector, StorageStabilization: tools.StorageStabilization, Statistics: statistics,
+		Service: serviceConfig, OperationalIdentity: operationalIdentity, Mise: mise,
+		UnitVolumes: true, ServiceImages: tools.ServiceImageResolver{EnsureImage: func(ctx context.Context, image, platform string) (string, error) {
+			return imageRuntime.EnsureImageWithCredentials(ctx, image, platform, registryCredentials)
+		}, EnsureCachedImage: imageRuntime.EnsureCachedImage},
+		Browser: tools.PlaywrightBrowserAdapter{}, MaxQueued: config.ToolArtifactQueue,
+	})
 	if err != nil {
 		return err
 	}
@@ -246,11 +226,4 @@ func refreshWorkerHeartbeat(ctx context.Context, path string, ready <-chan struc
 			writeWorkerHeartbeat(path, phase)
 		}
 	}
-}
-
-func firstPlatform() string {
-	if value := os.Getenv("PANDBOX_TOOL_PLATFORM"); value != "" {
-		return value
-	}
-	return "linux/" + runtime.GOARCH
 }

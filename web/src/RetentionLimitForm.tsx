@@ -1,21 +1,10 @@
 import { type ComponentPropsWithoutRef, type FormEventHandler, type ReactNode, useState } from "react";
 import { Button } from "./ui/Button";
 import { useDateTime } from "./ui/DateTime";
-import { formatNumber } from "./ui/formatNumber";
+import { binarySize, formatNumber } from "./ui/formatNumber";
 import { NumberField } from "./ui/NumberField";
 import { SettingsRow } from "./ui/SettingsRow";
 import { Tooltip } from "./ui/Tooltip";
-
-const binaryUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-
-function binarySize(bytes: number) {
-  let magnitude = 0;
-  while (bytes >= 1024 && magnitude < binaryUnits.length - 1) {
-    bytes /= 1024;
-    magnitude++;
-  }
-  return `${formatNumber(bytes)} ${binaryUnits[magnitude]}`;
-}
 
 function retentionUsage(used: number | undefined, limit: number | undefined) {
   if (used === undefined || limit === undefined || !Number.isFinite(used) || !Number.isFinite(limit) || used < 0 || limit <= 0) {

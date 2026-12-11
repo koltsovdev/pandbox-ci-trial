@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,22 +14,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/preparationlimits"
 )
-
-type localEngineInspector interface {
-	engineIdentity(context.Context) (artifact.LocalImage, error)
-}
-type artifactMaterializationRepository interface {
-	SaveArtifactMaterialization(context.Context, Artifact, *MaterializationAttempt) (bool, error)
-}
-type materializationSinkKey struct{}
-type materializationSink func(*MaterializationAttempt) error
-
-func recordMaterialization(ctx context.Context, a *MaterializationAttempt) error {
-	if sink, ok := ctx.Value(materializationSinkKey{}).(materializationSink); ok {
-		return sink(a)
-	}
-	return nil
-}
 
 type localEngineDetails struct {
 	artifact.LocalImage
@@ -234,358 +215,10 @@ func (b BuildxBuilder) inspectAttemptReference(ctx context.Context, a Artifact, 
 	return local, nil
 }
 
-// materializeLocal is the single exporter/result boundary used by both recipes.
-// Freeze the Engine's inspected ID, never derive it from a registry reference.
-// The containerd store identifies images by their target descriptor; the classic
-// store identifies them by config digest. Exporter metadata proves each explicitly.
-func (b BuildxBuilder) materializeLocal(ctx context.Context, recipe LocalMaterializationRecipe) (artifact.LocalImage, error) {
-	a, directory, recipeArgs := recipe.Artifact, recipe.Directory, recipe.Arguments
-	markMaterializerStep(ctx, probeEngine)
-	engine, err := b.inspectLocalEngine(ctx)
-	if err != nil {
-		return artifact.LocalImage{}, err
-	}
-	if engine.Platform != a.Platform {
-		return artifact.LocalImage{}, &ClassifiedError{Class: FailureConfiguration, Code: "artifact_platform_mismatch", Stage: "build_preflight", Message: "Artifact builds require the selected native Engine platform."}
-	}
-	attempt := a.Attempt
-	if attempt == nil {
-		attempt = &MaterializationAttempt{ID: buildAttemptIdentity(a), EngineID: engine.EngineID, Generation: a.Generation, Claimant: a.Claimant}
-		attempt.Locator = "pandbox-artifact:" + attempt.ID
-	}
-	if attempt.EngineID != engine.EngineID {
-		return artifact.LocalImage{}, errors.New("materialization attempt belongs to another Engine")
-	}
-	if attempt.Dispatched {
-		if attempt.Output != nil {
-			if err := b.importLocalOutput(ctx, a, attempt); err != nil {
-				return artifact.LocalImage{}, err
-			}
-		}
-		local, inspectErr := b.inspectAttempt(ctx, a, attempt)
-		if inspectErr != nil {
-			var failure *ClassifiedError
-			if errors.As(inspectErr, &failure) && (failure.Class == FailureIntegrity || failure.Class == FailureConfiguration) {
-				return artifact.LocalImage{}, inspectErr
-			}
-			drained, recoveryErr := b.drainMissingManagedOutput(ctx, a, attempt)
-			return artifact.LocalImage{}, &materializationPending{drained: drained, cause: errors.Join(inspectErr, recoveryErr)}
-		}
-		if attempt.Output != nil {
-			data, _ := json.Marshal(attempt.Output.Metadata)
-			if err := b.verifyLocalExporterMetadata(ctx, local, data); err != nil {
-				return artifact.LocalImage{}, err
-			}
-		}
-		attempt.Candidate = &local
-		if err := recordMaterialization(ctx, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-		if err := b.cleanupAttemptAliases(ctx, a, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-		if err := b.cleanupLocalOutputAlias(ctx, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-		if b.ManagedBuilder && attempt.Output == nil {
-			if err := b.cleanupManagedOutput(ctx, a, attempt); err != nil {
-				return artifact.LocalImage{}, err
-			}
-		}
-		return local, nil
-	}
-	markMaterializerStep(ctx, probeBinding)
-	binding, err := b.localInputTransport()
-	if err != nil {
-		return artifact.LocalImage{}, err
-	}
-	var builder, managedID string
-	var managed managedBuilder
-	var managedContainer *managedBuilderContainer
-	var exporter string
-	var exporterArgs []string
-	if b.ManagedBuilder && binding == nil {
-		m, current, unlock, err := b.lockManagedSolve(ctx)
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-		defer unlock()
-		builder, managedID, managed, managedContainer = m.name, current.ID, m, current
-		exporter = "docker"
-		exporterArgs, err = b.managedBuildArguments()
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-	} else {
-		builder, _, err = b.selectedLocalBuilder(ctx)
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-		exporterArgs, exporter, err = b.localBuildArguments(ctx, engine)
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-	}
-	args := []string{"buildx", "build", "--builder", builder}
-	if managedID != "" && len(recipe.Inputs) > 0 {
-		spool, err := managed.newSpool()
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-		defer os.RemoveAll(spool)
-		contextArgs := make([]string, 0, 2*len(recipe.Inputs))
-		for _, ref := range recipe.Inputs {
-			argument, err := b.localOCIContext(ctx, spool, ref, recipe.InputIDs[ref], engine.Platform)
-			if err != nil {
-				return artifact.LocalImage{}, err
-			}
-			contextArgs = append(contextArgs, "--build-context", argument)
-		}
-		if recipe.observeOCIInputs != nil {
-			recipe.observeOCIInputs(contextArgs)
-		}
-		args = append(args, contextArgs...)
-	} else if binding != nil {
-		contextArgs, err := b.LocalBuildContextArguments(ctx, recipe.Inputs...)
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-		args = append([]string{"buildx", "build"}, contextArgs...)
-	}
-	attempt.Dispatched = true
-	attempt.BuilderContainerID = managedID
-	// A lost persistence reply cannot authorize dispatch: the sink resolves its
-	// exact read-back or returns an error, preserving the same durable locator.
-	if err := recordMaterialization(ctx, attempt); err != nil {
-		return artifact.LocalImage{}, err
-	}
-	metadata := filepath.Join(directory, "local-image-metadata.json")
-	tag := attempt.Locator
-	if managedID != "" {
-		// Older workers also recover through Locator. The Engine must never
-		// expose an unchecked managed export under that recovery identity.
-		tag = managedOutputAlias(attempt)
-	}
-	if binding != nil {
-		if err := b.verifyCleanupAttempt(ctx, a, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-		tag = binding.Repository + ":" + attempt.ID
-	}
-	args = append(args, "--provenance=false", "--metadata-file", metadata, "-t", tag)
-	args = append(args, exporterArgs...)
-	args = append(args, recipeArgs...)
-	args = appendDockerLabels(args, b.ImageLabels)
-	for key, value := range map[string]string{"io.pandbox.artifact-owner": b.OwnerScope, "io.pandbox.artifact-attempt": attempt.ID, "io.pandbox.artifact-build-key": a.BuildKey, "io.pandbox.artifact-input": a.BuildInputDigest} {
-		args = append(args, "--label", key+"="+value)
-	}
-	args = append(args, directory)
-	markMaterializerStep(ctx, probeCanary)
-	started := time.Now()
-	sampler, solveCtx := beginBuilderCPU(ctx, managedContainer)
-	output, err := runBuildx(solveCtx, first(b.DockerBinary, "docker"), args)
-	elapsed := time.Since(started)
-	var confirmed *managedBuilderContainer
-	if sampler != nil {
-		sampler.mark(cpuLast)
-		defer func() { go sampler.report(a, attempt.ID, elapsed, confirmed) }()
-	}
-	if err != nil {
-		if completedBuildxSolveFailure(ctx, output, err) {
-			attempt.Finished = true
-			if saveErr := recordMaterialization(ctx, attempt); saveErr != nil {
-				return artifact.LocalImage{}, errors.Join(err, saveErr)
-			}
-		}
-		return artifact.LocalImage{}, err
-	}
-	attempt.Finished = true
-	// Only the container verified before dispatch can authorize promotion of
-	// this managed export into the canonical recovery locator.
-	markMaterializerStep(ctx, probeBinding)
-	var verifyErr error
-	if managedID != "" {
-		_, confirmed, verifyErr = b.currentManagedBuilder(ctx)
-		if verifyErr == nil && confirmed.ID != managedID {
-			verifyErr = errors.New("exact managed builder container changed")
-		}
-	} else {
-		_, _, verifyErr = b.selectedLocalBuilder(ctx)
-	}
-	if verifyErr != nil {
-		class := FailureInfrastructure
-		if managedID != "" {
-			class = FailureIntegrity
-		}
-		failure := &ClassifiedError{Class: class, Code: "local_builder_identity_changed", Stage: "materializing", Message: "The verified builder changed during materialization.", Err: verifyErr}
-		if saveErr := recordMaterialization(ctx, attempt); saveErr != nil {
-			return artifact.LocalImage{}, errors.Join(failure, saveErr)
-		}
-		return artifact.LocalImage{}, failure
-	}
-	markMaterializerStep(ctx, probeExporter)
-	data, err := os.ReadFile(metadata)
-	if err != nil {
-		return artifact.LocalImage{}, fmt.Errorf("read local exporter metadata: %w", err)
-	}
-	if binding != nil {
-		output, err := newMaterializationOutput(binding.Repository, data)
-		if err != nil {
-			return artifact.LocalImage{}, err
-		}
-		attempt.Output = output
-		if err := recordMaterialization(ctx, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-		markMaterializerStep(ctx, probeImport)
-		if err := b.importLocalOutput(ctx, a, attempt); err != nil {
-			return artifact.LocalImage{}, err
-		}
-	}
-	markMaterializerStep(ctx, probeInspect)
-	inspectAt := attempt.Locator
-	if managedID != "" {
-		inspectAt = tag
-	}
-	local, err := b.inspectAttemptReference(ctx, a, attempt, inspectAt)
-	if err != nil {
-		return local, err
-	}
-	markMaterializerStep(ctx, probeExporter)
-	if err := b.verifyLocalExporterMetadata(ctx, local, data); err != nil {
-		return local, err
-	}
-	if managedID != "" {
-		if err := b.publishManagedOutput(ctx, a, attempt, local); err != nil {
-			return artifact.LocalImage{}, err
-		}
-	}
-	attempt.Candidate = &local
-	if err := recordMaterialization(ctx, attempt); err != nil {
-		return local, err
-	}
-	if err := reportBuildProgress(ctx, "verifying"); err != nil {
-		return local, err
-	}
-	markMaterializerStep(ctx, probeVerify)
-	if err := b.InspectLocalImage(ctx, local); err != nil {
-		return local, err
-	}
-	markMaterializerStep(ctx, probeCleanup)
-	if err := b.cleanupLocalOutputAlias(ctx, attempt); err != nil {
-		return local, err
-	}
-	log.Printf("local materialization exporter=%s build_seconds=%.3f image=%s", exporter, time.Since(started).Seconds(), local.ImageID)
-	return local, nil
-}
-
-// A terminal Solve response and a normal client exit prove completion even
-// when the cause is retryable. A disconnected client or canceled RPC does not
-// establish that Engine-side work stopped, regardless of the retry class.
-func completedBuildxSolveFailure(ctx context.Context, output []byte, err error) bool {
-	var exit *exec.ExitError
-	if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		return false
-	}
-	message := strings.ToLower(string(output))
-	result := strings.LastIndex(message, "failed to solve:")
-	if result < 0 {
-		return false
-	}
-	// Inspect the final Solve error, not recipe output that may contain similar
-	// words. An EOF/timeout of an HTTP source is a completed dependency failure;
-	// an EOF/timeout of the Solve RPC itself leaves its outcome unknown.
-	message = strings.TrimSpace(message[result+len("failed to solve:"):])
-	for _, unknown := range []string{"unexpected eof", "eof", "context canceled", "context cancelled", "context deadline exceeded"} {
-		if strings.HasPrefix(message, unknown) {
-			return false
-		}
-	}
-	for _, unknown := range []string{"rpc error: code = unavailable", "rpc error: code = canceled", "rpc error: code = deadlineexceeded", "error reading from server", "error reading server preface", "failed to receive status", "transport is closing", "cannot connect to the docker daemon"} {
-		if strings.Contains(message, unknown) {
-			return false
-		}
-	}
-	return true
-}
-
-type localImageDescriptor struct {
-	Digest      string            `json:"digest"`
-	MediaType   string            `json:"mediaType"`
-	Annotations map[string]string `json:"annotations"`
-}
-
-type localExporterMetadata struct {
-	ConfigDigest   string                `json:"containerimage.config.digest"`
-	ManifestDigest string                `json:"containerimage.digest"`
-	Descriptor     *localImageDescriptor `json:"containerimage.descriptor"`
-}
-
-func localExporterIdentityError() error {
-	return &ClassifiedError{Class: FailureIntegrity, Code: "artifact_exporter_identity_mismatch", Stage: "materializing", Message: "The local Engine image does not match the exporter's config or target descriptor."}
-}
-
-func validateLocalExporterMetadata(local artifact.LocalImage, data []byte, observed *localImageDescriptor) error {
-	var result localExporterMetadata
-	if local.Validate() != nil || json.Unmarshal(data, &result) != nil {
-		return localExporterIdentityError()
-	}
-	// Some Engine image exporters return only the manifest descriptor. A
-	// config digest is mandatory for classic-store proof, but is neither the
-	// local identity nor a required metadata field for descriptor-store proof.
-	if result.ConfigDigest != "" {
-		config := local
-		config.ImageID = result.ConfigDigest
-		if config.Validate() != nil {
-			return localExporterIdentityError()
-		}
-		if local.ImageID == result.ConfigDigest {
-			return nil
-		}
-	}
-	// A manifest-shaped value alone never authorizes a local binding. Require
-	// the actual Engine descriptor and the exporter's descriptor to agree.
-	if observed == nil || result.Descriptor == nil || observed.Digest != local.ImageID || result.ManifestDigest != local.ImageID || result.Descriptor.Digest != local.ImageID || observed.MediaType != result.Descriptor.MediaType {
-		return localExporterIdentityError()
-	}
-	switch observed.MediaType {
-	case "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json":
-	default:
-		return localExporterIdentityError()
-	}
-	for _, descriptor := range []*localImageDescriptor{observed, result.Descriptor} {
-		if digest := descriptor.Annotations["config.digest"]; result.ConfigDigest != "" && digest != "" && digest != result.ConfigDigest {
-			return localExporterIdentityError()
-		}
-	}
-	return nil
-}
-
-func (b BuildxBuilder) verifyLocalExporterMetadata(ctx context.Context, local artifact.LocalImage, data []byte) error {
-	var result localExporterMetadata
-	if json.Unmarshal(data, &result) != nil {
-		return localExporterIdentityError()
-	}
-	if local.ImageID == result.ConfigDigest {
-		return validateLocalExporterMetadata(local, data, nil)
-	}
-	out, err := runOwnedInspection(ctx, exec.Command(first(b.DockerBinary, "docker"), "image", "inspect", "--format", "{{json .}}", local.ImageID))
-	if err != nil {
-		return classifyArtifactExecution(err, out, "materializing", ctx.Err())
-	}
-	var image struct {
-		Id         string
-		Descriptor *localImageDescriptor
-	}
-	if json.Unmarshal(out, &image) != nil || image.Id != local.ImageID {
-		return localExporterIdentityError()
-	}
-	if err := validateLocalExporterMetadata(local, data, image.Descriptor); err != nil {
-		// Only validated digests and known media types are diagnostic data. Never
-		// expose arbitrary exporter metadata, annotations, config or credentials.
-		return &ClassifiedError{Class: FailureIntegrity, Code: "artifact_exporter_identity_mismatch", Stage: "materializing", Message: fmt.Sprintf("Local exporter identity mismatch: engine=%s config=%s exporter=%s engine_descriptor=%s exporter_descriptor=%s.", safeLocalDigest(local.ImageID), safeLocalDigest(result.ConfigDigest), safeLocalDigest(result.ManifestDigest), safeLocalDescriptor(image.Descriptor), safeLocalDescriptor(result.Descriptor))}
-	}
-	return nil
+// VerifyLegacyArtifacts resolves one requested Engine read for a retained image.
+func (w *Worker) VerifyLegacyArtifacts(ctx context.Context) error {
+	_, err := w.verifyRequestedArtifact(ctx)
+	return err
 }
 
 func (w *Worker) verifyRequestedArtifact(ctx context.Context) (handled bool, resultErr error) {
@@ -598,7 +231,9 @@ func (w *Worker) verifyRequestedArtifact(ctx context.Context) (handled bool, res
 	if !ok {
 		return false, nil
 	}
-	verifier, ok := w.builder.(ArtifactVerifier)
+	verifier, ok := w.builder.(interface {
+		VerifyArtifact(context.Context, Artifact) error
+	})
 	if !ok {
 		return false, nil
 	}
@@ -608,9 +243,6 @@ func (w *Worker) verifyRequestedArtifact(ctx context.Context) (handled bool, res
 	a, found, err := repo.ArtifactVerificationCandidate(attemptCtx)
 	if err != nil || !found {
 		return found, err
-	}
-	if err := w.preparationStage(ctx, a, "verification", "verifying"); err != nil {
-		return true, err
 	}
 	operation = w.artifactOperation("verification_inspect", a)
 	var failure *Failure
@@ -646,38 +278,6 @@ func (w *Worker) verifyRequestedArtifact(ctx context.Context) (handled bool, res
 	return true, errors.Join(verificationErr, w.artifactOperation("verification_persist", a).failure(err))
 }
 
-// CleanupLocalCanary removes only this installation's unpublished smoke alias.
-// It does not force-remove the ID, so other aliases remain intact.
-func (b BuildxBuilder) CleanupLocalCanary(ctx context.Context, local artifact.LocalImage) error {
-	if err := b.InspectLocalImage(ctx, local); err != nil {
-		var failure *ClassifiedError
-		if errors.As(err, &failure) && failure.Code == "artifact_image_missing" {
-			return nil
-		}
-		return err
-	}
-	out, err := runOwnedInspection(ctx, exec.Command(first(b.DockerBinary, "docker"), "image", "inspect", "--format", "{{json .}}", local.ImageID))
-	if err != nil {
-		class, code, message := dependencyReason(probeInspect, classifyArtifactExecution(err, out, "artifact_cleanup", ctx.Err()))
-		return &ClassifiedError{Class: class, Code: code, Stage: "artifact_cleanup", Message: message}
-	}
-	var image struct {
-		RepoTags []string
-		Config   struct{ Labels map[string]string }
-	}
-	if json.Unmarshal(out, &image) != nil || image.Config.Labels["io.pandbox.artifact-owner"] != b.OwnerScope || image.Config.Labels["io.pandbox.artifact-build-key"] != localCanaryBuildKey(b.OwnerScope) {
-		return errors.New("local canary cleanup ownership mismatch")
-	}
-	expected := "pandbox-artifact:" + image.Config.Labels["io.pandbox.artifact-attempt"]
-	for _, tag := range image.RepoTags {
-		if tag == expected {
-			_, err = runOwnedCommand(ctx, exec.Command(first(b.DockerBinary, "docker"), "image", "rm", tag))
-			return err
-		}
-	}
-	return nil
-}
-
 func (b BuildxBuilder) cleanupUnpublishedAttempt(ctx context.Context, a Artifact) error {
 	if a.Attempt == nil {
 		return nil
@@ -686,24 +286,33 @@ func (b BuildxBuilder) cleanupUnpublishedAttempt(ctx context.Context, a Artifact
 		return errors.New("artifact cleanup cannot revoke a published or active candidate")
 	}
 	attempt := a.Attempt
-	unresolved := attemptOutcomeUnresolved(attempt)
 	now := time.Now()
-	if unresolved && !abandonedAttemptQuiet(a, now) {
-		if attempt.HasManagedDrainFence() {
-			failure := errors.New(ManagedCleanupDrainUnconfirmed)
-			if b.ManagedBuilder {
-				drained, _ := b.cleanupDrainedManagedAttempt(ctx, a, attempt)
-				if drained {
-					return nil
-				}
-				if a.CleanupAttempts+1 < ArtifactCleanupMaxAttempts {
-					// Reuse ordinary backoff without permitting an exhausted
-					// attempt to release its slot before the quiet fallback.
-					return &CleanupPendingError{Until: now, Err: failure}
-				}
+	// The old Solve is gone, but Docker may still receive its output. Preserve
+	// the quiet interval even though attempt.finished freed the build slot.
+	if a.CleanupFailure == ManagedSolveStopped && a.CleanupNextAttemptAt != nil && now.Before(*a.CleanupNextAttemptAt) {
+		return &CleanupPendingError{Until: *a.CleanupNextAttemptAt, Err: errManagedSolveStopped}
+	}
+	unresolved := attemptOutcomeUnresolved(attempt)
+	// The saved builder ID identifies managed dispatches across upgrades.
+	if unresolved && attempt.BuilderContainerID != "" {
+		if b.ManagedBuilder && attempt.HasManagedDrainFence() {
+			drained, err := b.cleanupDrainedManagedAttempt(ctx, a, attempt)
+			if drained {
+				return nil
 			}
-			return cleanupNotYetDue(a, failure)
+			if errors.Is(err, errManagedSolveStopped) {
+				return errManagedSolveStopped
+			}
 		}
+		// A date cannot prove the managed Solve stopped. Keep backing off
+		// with the same attempt while Docker cannot confirm its outcome.
+		until := now
+		if a.CleanupAttempts+1 >= ArtifactCleanupMaxAttempts && !abandonedAttemptQuiet(a, now) && !a.UpdatedAt.IsZero() {
+			until = a.UpdatedAt.Add(abandonedAttemptQuietPeriod)
+		}
+		return &CleanupPendingError{Until: until, Err: errors.New(ManagedCleanupDrainUnconfirmed)}
+	}
+	if unresolved && !abandonedAttemptQuiet(a, now) {
 		return cleanupNotYetDue(a, errors.New("interrupted build outcome remains uncertain; late image cleanup is pending"))
 	}
 	if err := b.verifyCleanupAttempt(ctx, a, attempt); err != nil {
@@ -882,66 +491,4 @@ func (b BuildxBuilder) cleanupAttemptAliases(ctx context.Context, a Artifact, at
 		}
 	}
 	return nil
-}
-
-func prepareMaterializationAttempt(ctx context.Context, builder localEngineInspector, a Artifact) (*MaterializationAttempt, error) {
-	engine, err := builder.engineIdentity(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if a.Attempt != nil {
-		if a.Attempt.EngineID != engine.EngineID {
-			return nil, &ClassifiedError{Class: FailureConfiguration, Code: "artifact_engine_mismatch", Stage: "materializing", Message: "The saved attempt belongs to another Engine."}
-		}
-		if !a.Attempt.Finished || a.Attempt.Candidate != nil || a.Attempt.Output != nil {
-			return a.Attempt, nil
-		}
-		// Only an acknowledged completed failure with an absent own locator can
-		// start another build. Unknown Docker reads preserve the previous attempt.
-		concrete, ok := builder.(BuildxBuilder)
-		if !ok {
-			return a.Attempt, nil
-		}
-		output, err := runOwnedCommand(ctx, exec.Command(first(concrete.DockerBinary, "docker"), "image", "inspect", a.Attempt.Locator))
-		if err == nil {
-			return a.Attempt, nil
-		}
-		missing := strings.Contains(strings.ToLower(string(output)), "no such image") || strings.Contains(strings.ToLower(string(output)), "not found")
-		if !missing {
-			return nil, classifyArtifactExecution(err, output, "materializing", ctx.Err())
-		}
-		if concrete.ManagedBuilder {
-			if err := concrete.cleanupManagedOutput(ctx, a, a.Attempt); err != nil {
-				return nil, err
-			}
-		}
-	}
-	id := sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%d", a.BuildKey, a.Claimant, a.Generation)))
-	return &MaterializationAttempt{ID: id, Locator: "pandbox-artifact:" + id, EngineID: engine.EngineID, Generation: a.Generation, Claimant: a.Claimant}, nil
-}
-func localMaterializerFailure(code string) bool {
-	switch code {
-	case "artifact_storage_full", "artifact_operation_denied", "artifact_engine_mismatch", "engine_unavailable", "engine_identity_missing", "builder_inspect_unavailable", "local_materializer_probe_unknown":
-		return true
-	}
-	return false
-}
-
-func safeLocalDigest(value string) string {
-	if (artifact.LocalImage{EngineID: "diagnostic", Platform: "linux/amd64", ImageID: value}).Validate() != nil {
-		return "missing-or-invalid"
-	}
-	return value
-}
-
-func safeLocalDescriptor(descriptor *localImageDescriptor) string {
-	if descriptor == nil {
-		return "missing"
-	}
-	media := "unsupported"
-	switch descriptor.MediaType {
-	case "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json":
-		media = descriptor.MediaType
-	}
-	return safeLocalDigest(descriptor.Digest) + ":" + media
 }
