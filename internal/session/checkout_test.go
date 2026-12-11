@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
@@ -16,8 +18,8 @@ func (checkoutTestPlanner) BuildPreparationPlan(_ context.Context, record Record
 	return PreparationPlan{RepositoryID: record.RepositoryID, RepositoryPath: "team/repo"}, nil
 }
 
-func (checkoutTestPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error) {
-	return []GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}}, nil
+func (checkoutTestPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error) {
+	return MaterializedWorkspace{GitAccess: []GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}}, GitIdentity: &GitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}}, nil
 }
 
 func TestCreateWithoutCheckoutPublishesContextAndReplays(t *testing.T) {
@@ -62,7 +64,8 @@ func TestCreateWithoutCheckoutPublishesContextAndReplays(t *testing.T) {
 	}
 	var data appRuntime.EnvironmentContext
 	if err = json.Unmarshal([]byte(runtime.contexts[runtime.contextRevision]), &data); err != nil || !stored.IsReadyForWork() ||
-		data.Workspace != "/workspace" || data.SetupMode != "not_applicable" || len(data.GitAccess) != 1 || data.GitAccess[0].Host != "gitlab.example" {
+		data.Workspace != "/workspace" || data.SetupMode != "not_applicable" || len(data.GitAccess) != 1 || data.GitAccess[0].Host != "gitlab.example" ||
+		data.GitIdentity == nil || *data.GitIdentity != (appRuntime.ContextGitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}) {
 		t.Fatalf("identity-only workspace context: %+v ready=%t err=%v", data, stored.IsReadyForWork(), err)
 	}
 	if runtime.starts != 0 {
@@ -81,6 +84,74 @@ func TestCreateWithoutCheckoutPublishesContextAndReplays(t *testing.T) {
 		change(&different)
 		if _, err = service.Create(ctx, different); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("a changed request reused an accepted key: %v", err)
+		}
+	}
+}
+
+// receiptRuntime finished the workspace initializer and serves its receipt.
+type receiptRuntime struct {
+	admissionTestRuntime
+	receipt string
+}
+
+func (r *receiptRuntime) ReadFile(_ context.Context, _ appRuntime.Sandbox, name string, _ int64) ([]byte, error) {
+	if name != "/workspace/repo/.git/pandbox-provisioning.json" {
+		return nil, errors.New("unexpected file " + name)
+	}
+	return []byte(r.receipt), nil
+}
+
+func TestRecordShowsRepositoryPageAndCheckoutFromPreparation(t *testing.T) {
+	commit := "3f9c2a1b7e0d4c5a6b8f9e0d1c2b3a4f5e6d7c8b"
+	lifecycle := NewLifecycle("checkout", time.Now().UTC())
+	lifecycle.Provision.Step = StepVerifyPreparation
+	lifecycle.Provision.Spec.Preparation = PreparationPlan{
+		RepositoryID: "42", RepositoryPath: "team/repo", RepositoryWebURL: "https://gitlab.example/team/repo",
+		CloneURL: "https://gitlab.example/team/repo.git", DefaultBranch: "main",
+		OperationID: "prepare-checkout", ExecutionID: "pandbox-init-checkout", SpecFingerprint: "spec", TargetIncarnation: "incarnation",
+	}
+	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
+	repository.records["checkout"] = Record{ID: "checkout", OwnerID: "owner", ContainerID: "workspace", RepositoryID: "42", Status: StateProvisioning, Lifecycle: lifecycle}
+	// Sandboxes without a repository, or prepared without a recorded clone,
+	// show none of the three.
+	repository.records["empty"] = Record{ID: "empty", OwnerID: "owner", Status: StateReady, Lifecycle: NewLifecycle("empty", time.Now().UTC())}
+	unrecorded := NewLifecycle("unrecorded", time.Now().UTC())
+	unrecorded.Provision.Spec.Preparation = PreparationPlan{RepositoryID: "42", ResultConfirmed: true}
+	repository.records["unrecorded"] = Record{ID: "unrecorded", OwnerID: "owner", RepositoryID: "42", Status: StateReady, Lifecycle: unrecorded}
+	runtime := &receiptRuntime{receipt: `{"version":1,"operation_id":"prepare-checkout","spec_fingerprint":"spec","clone_url":"https://gitlab.example/team/repo.git","branch":"main","commit":"` + commit + `"}`}
+	runtime.reply = map[string]any{"type": "execution.subscribe.result", "execution": map[string]any{"id": "pandbox-init-checkout", "status": "succeeded", "exit_code": 0}}
+	runtime.onSend = func(value any) { runtime.reply["request_id"] = value.(map[string]any)["request_id"] }
+	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
+	controller, _ := service.lifecycleController()
+	defer controller.Close()
+	preparing := repository.records["checkout"]
+	preparing.Lifecycle.OwnerGeneration = controller.generation
+	repository.records["checkout"] = preparing
+
+	shown := func(id string) map[string]any {
+		t.Helper()
+		record, err := service.Get(t.Context(), "owner", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, _ := json.Marshal(record)
+		var fields map[string]any
+		_ = json.Unmarshal(encoded, &fields)
+		return map[string]any{"repository_web_url": fields["repository_web_url"], "checkout_branch": fields["checkout_branch"], "checkout_commit": fields["checkout_commit"]}
+	}
+	// Before the clone is confirmed the branch is known, the commit is not.
+	if got, want := shown("checkout"), map[string]any{"repository_web_url": "https://gitlab.example/team/repo", "checkout_branch": "main", "checkout_commit": nil}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("preparing record = %v, want %v", got, want)
+	}
+	if err := controller.verifyPreparation(repository.records["checkout"]); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := shown("checkout"), map[string]any{"repository_web_url": "https://gitlab.example/team/repo", "checkout_branch": "main", "checkout_commit": commit}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("prepared record = %v, want %v", got, want)
+	}
+	for _, id := range []string{"empty", "unrecorded"} {
+		if got, want := shown(id), map[string]any{"repository_web_url": nil, "checkout_branch": nil, "checkout_commit": nil}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s record = %v, want %v", id, got, want)
 		}
 	}
 }

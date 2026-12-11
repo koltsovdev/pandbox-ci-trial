@@ -17,7 +17,7 @@ import (
 
 const endedToolColor = "#8a8a8a"
 
-func (s *eventSender) closeOrphanTools(ctx context.Context, event conversation.Event) eventResult {
+func (s *eventSender) closeOrphanTools(ctx context.Context, event conversation.Event, mode eventOutputMode) eventResult {
 	if len(s.toolPosts) == 0 || !event.Role.Valid() {
 		return nil
 	}
@@ -39,7 +39,12 @@ func (s *eventSender) closeOrphanTools(ctx context.Context, event conversation.E
 		if key.Generation <= 0 || key.Generation > through {
 			continue
 		}
-		part := s.finishOrphanTool(ctx, s.toolPosts[key])
+		var part partResult
+		if mode == outputFiltered {
+			part = s.finishToolEditOnly(ctx, s.toolPosts[key], endedToolColor, "ended without an outcome")
+		} else {
+			part = s.finishOrphanTool(ctx, s.toolPosts[key], mode == outputWithNotices)
+		}
 		result = append(result, part)
 		if !result.settled() {
 			break
@@ -49,25 +54,40 @@ func (s *eventSender) closeOrphanTools(ctx context.Context, event conversation.E
 	return result
 }
 
-func (s *eventSender) finishOrphanTool(ctx context.Context, tool *toolCardPost) partResult {
-	tool.clock.stop()
-	p := s.toolPostAppearance(tool.post, endedToolColor, "ended without an outcome")
-	result := s.editReplayPost(ctx, p.ID, p, func(ctx context.Context, update post) error {
-		return s.editToolCard(ctx, tool, update)
-	})
-	if result.outcome != deliveryRefused {
-		return result
-	}
-	if errors.Is(result.err, statusError(http.StatusNotFound)) ||
-		(errors.Is(result.err, statusError(http.StatusForbidden)) && s.postMissing(ctx, p.ID)) {
-		return partResult{outcome: deliveryIgnored} // the original card was deleted
-	}
-	if hasPostError(result.err, http.StatusBadRequest, postEditTimeLimitError) {
+func (s *eventSender) finishOrphanTool(ctx context.Context, tool *toolCardPost, allowNotice bool) partResult {
+	result := s.finishVisibleTool(ctx, tool, endedToolColor, "ended without an outcome")
+	if result.outcome == deliveryRefused && hasPostError(result.err, http.StatusBadRequest, postEditTimeLimitError) {
+		if !allowNotice {
+			return partResult{outcome: deliveryIgnored}
+		}
 		card := newOutputCard("Delivery notice", "#E67E22")
 		card.Text = fmt.Sprintf("An update from the agent could not be delivered: Mattermost rejected it (HTTP 400, %s). Delivery continues.", postEditTimeLimitError)
 		notice := post{RootID: tool.RootID, Props: map[string]any{"attachments": []outputCard{card}}}
-		result = s.createPost(replayPart(ctx, "orphan-notice/"+p.ID), notice, s.write, true)
+		result = s.createPost(replayPart(ctx, "orphan-notice/"+tool.ID), notice, s.write, true)
 		result.permanent = false // a failed notice cannot settle the orphan update
+	}
+	return result
+}
+
+func (s *eventSender) finishToolEditOnly(ctx context.Context, tool *toolCardPost, color, footer string) partResult {
+	tool.clock.stop()
+	if !tool.clock.order.TryLock() {
+		return partResult{outcome: deliveryIgnored}
+	}
+	defer tool.clock.order.Unlock()
+	return s.editVisiblePostOnce(ctx, tool.ID, s.toolPostAppearance(tool.post, color, footer))
+}
+
+// Finish an existing card without adding output or creating a replacement.
+func (s *eventSender) finishVisibleTool(ctx context.Context, tool *toolCardPost, color, footer string) partResult {
+	tool.clock.stop()
+	p := s.toolPostAppearance(tool.post, color, footer)
+	result := s.editReplayPost(ctx, p.ID, p, func(ctx context.Context, update post) error {
+		return s.editToolCard(ctx, tool, update)
+	})
+	if result.outcome == deliveryRefused && (errors.Is(result.err, statusError(http.StatusNotFound)) ||
+		(errors.Is(result.err, statusError(http.StatusForbidden)) && s.postMissing(ctx, p.ID))) {
+		return partResult{outcome: deliveryIgnored}
 	}
 	return result
 }

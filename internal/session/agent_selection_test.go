@@ -20,7 +20,7 @@ func TestHeadlessCreateFreezesInitialSelectionAndMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	selection := AgentSelection{Kind: "codex", Model: "gpt-6.1-sol", Effort: "high"}
-	request := CreateRequest{OwnerID: "owner", ProfileID: environment.DefaultProfileID, ProfileRevision: 1, IdempotencyKey: "headless", LaunchMode: LaunchHeadless, AgentSelection: &selection}
+	request := CreateRequest{OwnerID: "owner", ProfileID: environment.DefaultProfileID, ProfileRevision: 1, IdempotencyKey: "headless", LaunchMode: LaunchHeadless, AgentSelection: &selection, CreationOrigin: CreationOriginWeb}
 	accepted, err := service.Create(context.Background(), request)
 	if err != nil || !accepted.IsHeadless() || accepted.InitialTerminal != nil || accepted.AgentSelectionRevision != 1 || *accepted.AgentSelection != selection {
 		t.Fatalf("accepted=%+v err=%v", accepted, err)
@@ -29,8 +29,9 @@ func TestHeadlessCreateFreezesInitialSelectionAndMode(t *testing.T) {
 	changed := AgentSelection{Kind: "codex", Model: "gpt-6-luna", Effort: "low"}
 	stored.AgentSelection, stored.AgentSelectionRevision = &changed, 2
 	repo.records[stored.ID] = stored
+	request.CreationOrigin = CreationOriginAPI
 	retried, err := service.Create(context.Background(), request)
-	if err != nil || retried.ID != accepted.ID || *retried.AgentSelection != changed || retried.RequestFingerprint != accepted.RequestFingerprint || runtime.creates != 1 {
+	if err != nil || retried.ID != accepted.ID || retried.CreationOrigin != CreationOriginWeb || *retried.AgentSelection != changed || retried.RequestFingerprint != accepted.RequestFingerprint || runtime.creates != 1 {
 		t.Fatalf("replay=%+v err=%v creates=%d", retried, err, runtime.creates)
 	}
 	request.AgentSelection = &changed

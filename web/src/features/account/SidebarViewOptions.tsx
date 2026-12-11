@@ -1,4 +1,4 @@
-import { IconChevronDown } from "@tabler/icons-react";
+import { ChevronDownIcon } from "../../WorkspaceIcons";
 import { OptionsPopover } from "../../ui/OptionsPopover";
 import { RadioChoices } from "../../ui/RadioChoices";
 import { Switch } from "../../ui/Switch";
@@ -18,7 +18,7 @@ export function SidebarViewOptions({ settings }: { settings: ReturnType<typeof u
   const { view, available, error, save } = settings;
   return <OptionsPopover label="Session view" className="sidebar-view-options" panelClassName="sidebar-view-panel"
     align="start" trigger={{ variant: "secondary", className: "sidebar-view-trigger", children: <>
-      Sessions <IconChevronDown aria-hidden="true" />
+      Sessions <ChevronDownIcon aria-hidden="true" />
     </> }}>
     <label className="sidebar-repository-option">
       Group by repository

@@ -19,7 +19,6 @@ func TestUnreadableStartAnswerKeepsTheProcess(t *testing.T) {
 	execution := h.executionOf(Primary)
 	m, _ := h.send("k1", Primary, "first")
 	h.eventually("sending", func() bool { return h.message(m.ID).State == MessageSending })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	rpc := h.stored().Inbox[0].Send.RPCID
 	h.executions.push(execution, "stdout", fmt.Sprintf(`{"id":%d,"result":{"turn":{}}}`+"\n", rpc))
 	h.eventually("unknown", func() bool { return h.message(m.ID).State == MessageUnknown })
@@ -27,7 +26,7 @@ func TestUnreadableStartAnswerKeepsTheProcess(t *testing.T) {
 		if restart {
 			h.restart()
 		}
-		h.tick(time.Minute)
+		h.tick(idleTimeout + time.Second)
 		if h.idleEnding(Primary) || !slices.Contains(h.snapshot().Snapshot().Participants[0].Busy, BusyTurn) {
 			t.Fatalf("restart=%v: idle ending %v, busy %v", restart, h.idleEnding(Primary), h.snapshot().Snapshot().Participants[0].Busy)
 		}
@@ -55,10 +54,9 @@ func TestUnreadableNoticeStartAnswerKeepsTheProcess(t *testing.T) {
 		r.sendNotices(Primary)
 	})
 	rpc := h.requestOf(execution, "turn/start")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	h.executions.push(execution, "stdout", fmt.Sprintf(`{"id":%d,"result":{"turn":{"id":""}}}`+"\n", rpc))
 	h.eventually("notice settled", func() bool { return len(h.storedParticipant(Primary).Notices) == 0 })
-	h.tick(time.Minute)
+	h.tick(idleTimeout + time.Second)
 	if h.idleEnding(Primary) || !slices.Contains(h.snapshot().Snapshot().Participants[0].Busy, BusyTurn) {
 		t.Fatalf("idle ending %v, busy %v", h.idleEnding(Primary), h.snapshot().Snapshot().Participants[0].Busy)
 	}
@@ -127,8 +125,7 @@ func TestAGivenUpHandedNoticeStartKeepsTheProcess(t *testing.T) {
 	h.eventually("given up", func() bool {
 		return !slices.ContainsFunc(h.storedParticipant(Primary).Notices, func(n OpenNotice) bool { return n.ID == "notice-1" })
 	})
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.tick(time.Minute)
+	h.tick(idleTimeout + time.Second)
 	if h.idleEnding(Primary) || !h.storedParticipant(Primary).StartUnknown {
 		t.Fatalf("idle ending %v, start unknown %v", h.idleEnding(Primary), h.storedParticipant(Primary).StartUnknown)
 	}
@@ -151,8 +148,7 @@ func TestAmbiguousNoticeStartWriteKeepsTheProcess(t *testing.T) {
 		h.housekeep(1)
 		return h.storedParticipant(Primary).StartUnknown
 	})
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.tick(time.Minute)
+	h.tick(idleTimeout + time.Second)
 	if h.idleEnding(Primary) {
 		t.Fatal("stopped idle")
 	}

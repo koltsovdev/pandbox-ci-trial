@@ -257,7 +257,7 @@ func (c *statusCard) render(ctx context.Context, mode credentials.ChannelHeaderM
 			defer end()
 			ctx = request
 		}
-		if err := ctx.Err(); err != nil {
+		if err := p.checkWrite(ctx); err != nil {
 			return err
 		}
 		if c.id == 0 {
@@ -332,7 +332,7 @@ func canPinStatus(chatID int64, member chatMember) bool {
 func (p *roomPresence) bestEffortUnpin(ctx context.Context, id int64) error {
 	write, cancel := context.WithTimeout(ctx, presenceTimeout)
 	defer cancel()
-	return p.write(write, func(ctx context.Context, member chatMember) error {
+	return p.writeCleanup(write, func(ctx context.Context, member chatMember) error {
 		if canPinStatus(p.room.id, member) {
 			err := p.worker.client.unpinStatusMessage(ctx, statusMessageAddress{p.room.id, id})
 			var rate delivery.RateLimited

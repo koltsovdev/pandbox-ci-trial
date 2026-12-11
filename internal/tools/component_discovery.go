@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,37 @@ import (
 
 	godigest "github.com/opencontainers/go-digest"
 )
+
+// Docker Hub serves anonymous tag history only up to this offset. Later pages
+// answer 401/403 with this message, so the newest window is the whole history
+// it will publish.
+const (
+	dockerHubCatalogSource          = "docker-hub-v1"
+	dockerHubTagPageSize            = 100
+	dockerHubAnonymousOffsetLimit   = 1000
+	dockerHubCeilingPage            = dockerHubAnonymousOffsetLimit/dockerHubTagPageSize + 1
+	dockerHubPaginationLimitMessage = "pagination offset too large"
+)
+
+// Catalog failure vocabulary shared by the HTTP adapters.
+const (
+	catalogStageDiscovery     = "discovery"
+	catalogCodeUpstreamDenied = "upstream_denied"
+	// catalogDenialBodyLimit bounds a 401/403 body kept for an adapter's own
+	// classification. It is never logged or stored.
+	catalogDenialBodyLimit = 4 << 10
+)
+
+// dockerHubCeilingDenialMigration matches the permanent failure that workers
+// before the ceiling rule recorded when Docker Hub refused the anonymous page
+// past offset 1000. Such a catalog is due again and its resumed scan now ends
+// at the ceiling. Current workers never record it. Remove this migration once
+// every installation runs a worker with the ceiling rule and each affected
+// catalog has refreshed once.
+func dockerHubCeilingDenialMigration(f CatalogFailure) bool {
+	return f.Provider == dockerHubCatalogSource && f.Stage == catalogStageDiscovery && f.Code == catalogCodeUpstreamDenied &&
+		(f.HTTPStatus == http.StatusUnauthorized || f.HTTPStatus == http.StatusForbidden) && f.Page >= dockerHubCeilingPage
+}
 
 // A chunk publishes at most one page. The next-page cursor and accumulated
 // compact releases are committed together, so another claimant can resume it.
@@ -59,11 +91,31 @@ func (r ServiceImageResolver) DiscoverComponentChunk(ctx context.Context, c Comp
 	continuation.LatestAlias = &current
 	continuation.AliasObservedAt = now
 	out.Continuation = continuation
+	scan := serviceScan{client: r.Client, base: base, key: c.Key, alias: current, now: now}
+	verify := func() error {
+		latest, reset, err := scan.verifyLatest(ctx, continuation)
+		if reset {
+			out.Continuation = CatalogContinuation{Visited: []string{}, Releases: []ComponentRelease{}}
+		}
+		if latest != nil {
+			out.Latest = latest
+		}
+		return err
+	}
+	// A Latest this generation already verified for the unchanged alias stays
+	// published, so later chunks fetch only their page.
+	verified := verifiedThisGeneration(c, current, now)
 	if !continuation.ScanComplete {
-
+		// Verify the alias from releases already collected before the next page,
+		// so a failed later page cannot withhold an already provable Latest.
+		if verified == nil {
+			if err := verify(); err != nil {
+				return out, err
+			}
+		}
 		path := continuation.Next
 		if path == "" {
-			path = base + "?page_size=100&page=1&ordering=last_updated"
+			path = base + "?page_size=" + strconv.Itoa(dockerHubTagPageSize) + "&page=1&ordering=last_updated"
 		}
 		if continuation.Page >= CatalogMaxPages {
 			return out, metadataError(c.Key, continuation.Page, "catalog_incomplete", false)
@@ -87,57 +139,49 @@ func (r ServiceImageResolver) DiscoverComponentChunk(ctx context.Context, c Comp
 			Results []dockerHubTag `json:"results"`
 			Next    string         `json:"next"`
 		}
-		if err := catalogJSON(ctx, r.Client, path, c.Key, continuation.Page+1, 8<<20, &page); err != nil {
+		var denial []byte
+		err = catalogJSONDenial(ctx, r.Client, path, c.Key, continuation.Page+1, 8<<20, &page, &denial)
+		limited := err != nil && dockerHubHistoryLimit(err, parsed, continuation.Page, denial)
+		if err != nil && !limited {
 			return out, err
 		}
-		releases := []ComponentRelease{}
-		for _, tag := range page.Results {
-			if !fullServiceVersion(c.Key.ID, tag.Name) {
-				continue
+		if limited {
+			// The anonymous history ends here: finish with the pages already
+			// collected. Exact pins outside it still resolve by a single-tag fetch.
+			continuation.HistoryLimited, continuation.ScanComplete = true, true
+			out.Continuation = continuation
+		} else {
+			releases := []ComponentRelease{}
+			for _, tag := range page.Results {
+				if !fullServiceVersion(c.Key.ID, tag.Name) {
+					continue
+				}
+				if release, ok := serviceCatalogRelease(tag, c.Key); ok {
+					releases = append(releases, release)
+				}
 			}
-			if release, ok := serviceCatalogRelease(tag, c.Key); ok {
-				releases = append(releases, release)
+			accumulated, err := MergeComponentReleases(continuation.Releases, releases)
+			if err != nil {
+				return out, metadataError(c.Key, continuation.Page+1, "catalog_incomplete", false)
 			}
+			continuation.Releases = accumulated
+			continuation.Visited = append(continuation.Visited, path)
+			continuation.Page++
+			continuation.Next = page.Next
+			continuation.ScanComplete = page.Next == ""
+			out.Releases = releases
+			out.Continuation = continuation
 		}
-		accumulated, err := MergeComponentReleases(continuation.Releases, releases)
-		if err != nil {
-			return out, metadataError(c.Key, continuation.Page+1, "catalog_incomplete", false)
-		}
-		continuation.Releases = accumulated
-		continuation.Visited = append(continuation.Visited, path)
-		continuation.Page++
-		continuation.Next = page.Next
-		out.Releases = releases
-		out.Continuation = continuation
-		continuation.ScanComplete = page.Next == ""
-		out.Continuation = continuation
 	}
-	// Full numeric tags are verified again before publishing the alias. The
-	// durable ScanComplete checkpoint resumes this check without fetching page1.
-	for _, release := range continuation.Releases {
-		if release.IndexDigest != current.IndexDigest || release.PlatformDigest != current.PlatformDigest {
-			continue
-		}
-		var exact dockerHubTag
-		if err := catalogJSON(ctx, r.Client, base+"/"+url.PathEscape(release.Version), c.Key, continuation.Page, 8<<20, &exact); err != nil {
+	// Full numeric tags are verified before publishing the alias. The durable
+	// ScanComplete checkpoint resumes this check without fetching page1.
+	if out.Latest == nil && verified != nil && continuation.ScanComplete {
+		out.Latest = verified
+	}
+	if out.Latest == nil && verified == nil {
+		if err := verify(); err != nil {
 			return out, err
 		}
-		verified, valid := serviceCatalogRelease(exact, c.Key)
-		if !valid || verified.Version != release.Version || verified.IndexDigest != current.IndexDigest || verified.PlatformDigest != current.PlatformDigest {
-			out.Continuation = CatalogContinuation{Visited: []string{}, Releases: []ComponentRelease{}}
-			return out, metadataError(c.Key, continuation.Page, "catalog_alias_changed", true)
-		}
-		var rechecked dockerHubTag
-		if err := catalogJSON(ctx, r.Client, base+"/latest", c.Key, continuation.Page, 8<<20, &rechecked); err != nil {
-			return out, err
-		}
-		checked, valid := serviceCatalogRelease(rechecked, c.Key)
-		if !valid || checked.IndexDigest != current.IndexDigest || checked.PlatformDigest != current.PlatformDigest {
-			out.Continuation = CatalogContinuation{Visited: []string{}, Releases: []ComponentRelease{}}
-			return out, metadataError(c.Key, continuation.Page, "catalog_alias_changed", true)
-		}
-		out.Latest = &ComponentLatest{Release: release, ObservedAt: now, ValidUntil: now.Add(CatalogObservationTTL)}
-		break
 	}
 	if continuation.ScanComplete {
 		if out.Latest == nil {
@@ -146,6 +190,78 @@ func (r ServiceImageResolver) DiscoverComponentChunk(ctx context.Context, c Comp
 		out.Complete = true
 	}
 	return out, nil
+}
+
+// serviceScan is one chunk's view of a Docker Hub repository: where its tags
+// live and the alias digests just observed.
+type serviceScan struct {
+	client *http.Client
+	base   string
+	key    ComponentCatalogKey
+	alias  ComponentRelease
+	now    time.Time
+}
+
+// verifyLatest returns the alias as Latest when a collected full version has
+// the same digests and both that tag and the alias still agree. reset reports
+// that the alias moved, so the traversal must start again.
+func (s serviceScan) verifyLatest(ctx context.Context, continuation CatalogContinuation) (latest *ComponentLatest, reset bool, err error) {
+	for _, release := range continuation.Releases {
+		if release.IndexDigest != s.alias.IndexDigest || release.PlatformDigest != s.alias.PlatformDigest {
+			continue
+		}
+		var exact dockerHubTag
+		if err := catalogJSON(ctx, s.client, s.base+"/"+url.PathEscape(release.Version), s.key, continuation.Page, 8<<20, &exact); err != nil {
+			return nil, false, err
+		}
+		verified, valid := serviceCatalogRelease(exact, s.key)
+		if !valid || verified.Version != release.Version || verified.IndexDigest != s.alias.IndexDigest || verified.PlatformDigest != s.alias.PlatformDigest {
+			return nil, true, metadataError(s.key, continuation.Page, "catalog_alias_changed", true)
+		}
+		var rechecked dockerHubTag
+		if err := catalogJSON(ctx, s.client, s.base+"/latest", s.key, continuation.Page, 8<<20, &rechecked); err != nil {
+			return nil, false, err
+		}
+		checked, valid := serviceCatalogRelease(rechecked, s.key)
+		if !valid || checked.IndexDigest != s.alias.IndexDigest || checked.PlatformDigest != s.alias.PlatformDigest {
+			return nil, true, metadataError(s.key, continuation.Page, "catalog_alias_changed", true)
+		}
+		return &ComponentLatest{Release: release, ObservedAt: s.now, ValidUntil: s.now.Add(CatalogObservationTTL)}, false, nil
+	}
+	return nil, false, nil
+}
+
+// verifiedThisGeneration returns the published Latest when this refresh
+// generation verified it for the alias digests just observed and it is valid.
+func verifiedThisGeneration(c ComponentCatalog, alias ComponentRelease, now time.Time) *ComponentLatest {
+	latest := c.Latest
+	if latest == nil || c.Refresh.StartedAt.IsZero() || latest.ObservedAt.Before(c.Refresh.StartedAt) || !now.Before(latest.ValidUntil) ||
+		latest.Release.IndexDigest != alias.IndexDigest || latest.Release.PlatformDigest != alias.PlatformDigest {
+		return nil
+	}
+	return latest
+}
+
+// dockerHubHistoryLimit recognizes the anonymous pagination ceiling. It needs a
+// denied later page past the ceiling offset or Docker Hub's own limit message
+// in the bounded denial body; a denied first page, alias or exact tag stays
+// upstream_denied.
+func dockerHubHistoryLimit(err error, page *url.URL, fetched int, denial []byte) bool {
+	var denied *ProviderError
+	if fetched < 1 || !errors.As(err, &denied) || denied.Failure.HTTPStatus != http.StatusUnauthorized && denied.Failure.HTTPStatus != http.StatusForbidden {
+		return false
+	}
+	query := page.Query()
+	number, numberErr := strconv.Atoi(query.Get("page"))
+	size, sizeErr := strconv.Atoi(query.Get("page_size"))
+	if numberErr == nil && sizeErr == nil && number > 1 && size > 0 {
+		// Both factors are clamped to the limit, so the product cannot overflow.
+		limit := dockerHubAnonymousOffsetLimit
+		if min(number-1, limit)*min(size, limit) >= limit {
+			return true
+		}
+	}
+	return bytes.Contains(bytes.ToLower(denial), []byte(dockerHubPaginationLimitMessage))
 }
 
 func fullServiceVersion(id, version string) bool {
@@ -208,9 +324,15 @@ func (a PlaywrightBrowserAdapter) DiscoverComponentChunk(ctx context.Context, c 
 }
 
 func metadataError(key ComponentCatalogKey, page int, code string, retryable bool) error {
-	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Stage: "discovery", Page: page, Code: code, Retryable: retryable, Message: "Versions could not be refreshed. Saved versions remain available."}, Err: errors.New(code)}
+	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Stage: catalogStageDiscovery, Page: page, Code: code, Retryable: retryable, Message: "Versions could not be refreshed. Saved versions remain available."}, Err: errors.New(code)}
 }
-func catalogJSON(ctx context.Context, client *http.Client, path string, key ComponentCatalogKey, page int, maxBytes int64, target any) (resultErr error) {
+func catalogJSON(ctx context.Context, client *http.Client, path string, key ComponentCatalogKey, page int, maxBytes int64, target any) error {
+	return catalogJSONDenial(ctx, client, path, key, page, maxBytes, target, nil)
+}
+
+// catalogJSONDenial is catalogJSON that also hands a 401/403 body, bounded by
+// catalogDenialBodyLimit, to the adapter for its own classification.
+func catalogJSONDenial(ctx context.Context, client *http.Client, path string, key ComponentCatalogKey, page int, maxBytes int64, target any, denial *[]byte) (resultErr error) {
 	requestCtx, cancel := context.WithTimeout(ctx, CatalogHTTPTimeout)
 	defer cancel()
 	observation := newCatalogRequestObservation(requestCtx, path, key, page)
@@ -234,6 +356,9 @@ func catalogJSON(ctx context.Context, client *http.Client, path string, key Comp
 	observation.diagnostic.HTTPStatus = response.StatusCode
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if denial != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+			*denial, _ = io.ReadAll(io.LimitReader(response.Body, catalogDenialBodyLimit))
+		}
 		return catalogHTTPFailure(response, key, page)
 	}
 	observation.reading = true
@@ -256,19 +381,23 @@ func catalogHTTPFailure(response *http.Response, key ComponentCatalogKey, page i
 	code := "upstream_unavailable"
 	retry := status >= 500
 	switch status {
-	case 401, 403:
-		code = "upstream_denied"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		code = catalogCodeUpstreamDenied
 	case 429:
 		code = "upstream_rate_limited"
 		retry = true
 	case 404:
 		code = "invalid_metadata"
 	}
-	delay := time.Duration(0)
-	if seconds, err := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
-		delay = time.Duration(seconds) * time.Second
-	} else if date, err := http.ParseTime(response.Header.Get("Retry-After")); err == nil {
-		delay = time.Until(date)
+	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Code: code, Stage: catalogStageDiscovery, Page: page, HTTPStatus: status, Retryable: retry, RetryAfter: retryAfter(response.Header.Get("Retry-After"), time.Now()), Message: "The version provider rejected the refresh. Saved versions remain available."}, Err: fmt.Errorf("HTTP %d", status)}
+}
+
+func retryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
 	}
-	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Code: code, Stage: "discovery", Page: page, HTTPStatus: status, Retryable: retry, RetryAfter: delay, Message: "The version provider rejected the refresh. Saved versions remain available."}, Err: fmt.Errorf("HTTP %d", status)}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
 }

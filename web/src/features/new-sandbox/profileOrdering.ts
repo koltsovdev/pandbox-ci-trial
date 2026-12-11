@@ -24,3 +24,11 @@ export function mergeProfileProjection(next: EnvironmentProfile, previous: Envir
  const assignments = (next.api_connections_revision ?? 0) >= (previous.api_connections_revision ?? 0) ? next : previous;
  return {...projected,api_connection_ids:assignments.api_connection_ids,api_connections_revision:assignments.api_connections_revision};
 }
+
+// Default is the system profile: it leads every profile list, and the user's
+// profiles follow by name.
+export function profileListOrder(profiles: EnvironmentProfile[]): EnvironmentProfile[] {
+  return [...profiles].sort((a, b) => Number(b.id === "default") - Number(a.id === "default")
+    || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
+    || a.id.localeCompare(b.id));
+}

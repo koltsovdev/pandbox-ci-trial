@@ -10,6 +10,7 @@ import { SettingsGroup } from "../../ui/SettingsGroup";
 import { Switch } from "../../ui/Switch";
 import { SettingsRow } from "../../ui/SettingsRow";
 import { AgentOutputSection } from "./AgentOutputSection";
+import { ChatMessageFilter } from "./ChatMessageFilter";
 import { BindingCodeAnnouncement, OwnerBindingCode, OwnerBindingInstructions } from "./OwnerBindingCode";
 import { ServiceConnection, type ConnectionStatus } from "./ServiceConnection";
 import { useTelegramSettings } from "./useTelegramSettings";
@@ -177,6 +178,10 @@ function TelegramConnected({ form, settings }: { form: Form; settings: NonNullab
         {form.operation === "status-card" && <p role="status">Saving pinned status card setting…</p>}
         {form.error?.source === "status-card" && <p role="alert">{form.error.text}</p>}
       </section>
+      <ChatMessageFilter disabledSources={settings.presentation?.disabled_message_sources}
+        busy={busy} saving={form.operation === "message-filter"}
+        error={form.error?.source === "message-filter" ? form.error.text : undefined}
+        onChange={disabled_message_sources => void form.savePresentation({ disabled_message_sources })} />
       <AgentOutputSection>
         <SettingsGroup>
           <SettingsRow label="Thinking details" labelFor={thinkingID}

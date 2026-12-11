@@ -12,11 +12,11 @@ import (
 // Retry the same body and key until Pandbox settles the admission or the
 // binding ends. A later refusal can settle an unknown attempt only when
 // it proves that the conversation's stored key did not accept the input.
-func (w *worker) sendRoomInput(r *room, target commandTarget, request conversation.SendRequest, title string) error {
+func (w *worker) sendRoomInput(parent context.Context, r *room, target commandTarget, request conversation.SendRequest, title string) error {
 	var hadUnknown, toldRetry bool
-	for delay := time.Second; w.ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
+	for delay := time.Second; parent.Err() == nil; delay = min(delay*2, 30*time.Second) {
 		waitFor := delay
-		ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
+		ctx, cancel := context.WithTimeout(parent, inboundTimeout)
 		err := w.checkCommandTarget(ctx, r, target)
 		if errors.Is(err, errRoomAccessDenied) {
 			cancel()
@@ -58,11 +58,11 @@ func (w *worker) sendRoomInput(r *room, target commandTarget, request conversati
 		} else {
 			cancel()
 		}
-		if !wait(w.ctx, waitFor) {
+		if !wait(parent, waitFor) {
 			break
 		}
 	}
-	return w.ctx.Err()
+	return parent.Err()
 }
 
 func (w *worker) confirmStoppedInput(ctx context.Context, request conversation.SendRequest, refusal error) (error, bool) {
