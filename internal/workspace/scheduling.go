@@ -3,6 +3,9 @@ package workspace
 import (
 	"sync"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
 // InvalidateConversations wakes browsers watching this sandbox after a
@@ -175,11 +178,35 @@ func (m *Manager) readActivityMarksLocked(marks map[string]map[string]struct{}) 
 }
 
 func preparationActive(snapshot Snapshot) bool {
-	if q := snapshot.Preparation; q != nil && (q.ActiveCount+q.QueuedCount+q.RetryCount > 0) {
+	q := snapshot.Preparation
+	if q != nil && (q.ActiveCount+q.QueuedCount+q.RetryCount > 0) {
+		return true
+	}
+	// Unknown changes only once the live Worker observes the image; while it
+	// is unavailable, nothing can change and the profiles stay quiet.
+	live := q != nil && q.WorkerState == "ready"
+	if q != nil && serviceImagesChanging(q.ServiceImages, live) {
 		return true
 	}
 	for _, p := range snapshot.EnvironmentProfiles {
-		if p.Status != "ready" && p.Status != "failed" {
+		if p.Status != "ready" && p.Status != "failed" || serviceImagesChanging(p.ServiceImages, live) {
+			return true
+		}
+	}
+	return false
+}
+
+// A Ready profile can still show a service image downloading or waiting to
+// retry. Keep its display fresh until each image is available or blocked.
+func serviceImagesChanging(images []environment.ServiceImageStatus, workerLive bool) bool {
+	for _, image := range images {
+		switch image.State {
+		case tools.ServiceImageAvailable, tools.ServiceImageBlocked:
+		case tools.ServiceImageUnknown:
+			if workerLive {
+				return true
+			}
+		default:
 			return true
 		}
 	}

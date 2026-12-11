@@ -1,28 +1,19 @@
 package environmentprobe
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"syscall"
 	"time"
-
-	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
-const (
-	rpcPath   = "/confirm-environment"
-	readyPath = "/ready"
-)
+const readyPath = "/ready"
 
-// Listen starts the private confirmation RPC under the installation lease.
-func Listen(ctx context.Context, socket string, manager *Manager, logger *slog.Logger) (func(), error) {
+// Listen starts the private readiness endpoint for saved updaters under the installation lease.
+func Listen(ctx context.Context, socket string, logger *slog.Logger) (func(), error) {
 	if info, err := os.Lstat(socket); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
 			return nil, errors.New("environment confirmation socket path is occupied")
@@ -51,24 +42,13 @@ func Listen(ctx context.Context, socket string, manager *Manager, logger *slog.L
 	mux.HandleFunc("GET "+readyPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("POST "+rpcPath, func(w http.ResponseWriter, r *http.Request) {
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		decoder.DisallowUnknownFields()
-		var req environment.ProbeRequest
-		if err := decoder.Decode(&req); err != nil || decoder.Decode(new(any)) != io.EOF {
-			http.Error(w, "invalid request", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(manager.Confirm(r.Context(), req))
-	})
 	server := &http.Server{
 		Handler: mux, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("Environment confirmation listener failed", "error", err)
+			logger.Error("Environment readiness listener failed", "error", err)
 		}
 	}()
 	return func() { _ = server.Close() }, nil
@@ -82,37 +62,4 @@ func unixClient(socket string) *http.Client {
 			return dial.DialContext(ctx, "unix", socket)
 		},
 	}}
-}
-
-func Client(socket string) func(context.Context, environment.ProbeRequest) (environment.ProbeResult, error) {
-	client := unixClient(socket)
-	return func(ctx context.Context, req environment.ProbeRequest) (environment.ProbeResult, error) {
-		body, err := json.Marshal(req)
-		if err != nil {
-			return environment.ProbeResult{}, err
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://manager"+rpcPath, bytes.NewReader(body))
-		if err != nil {
-			return environment.ProbeResult{}, err
-		}
-		request.Header.Set("Content-Type", "application/json")
-		response, err := client.Do(request)
-		if err != nil {
-			var networkError *net.OpError
-			if errors.As(err, &networkError) && networkError.Op == "dial" && ctx.Err() == nil &&
-				(networkError.Timeout() || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
-				result := unavailable()
-				result.Retryable = true // No request reached the Manager.
-				return result, nil
-			}
-			return environment.ProbeResult{}, err
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			return environment.ProbeResult{}, errors.New("environment confirmation RPC was rejected")
-		}
-		var result environment.ProbeResult
-		err = json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&result)
-		return result, err
-	}
 }

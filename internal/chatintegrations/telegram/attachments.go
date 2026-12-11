@@ -79,7 +79,7 @@ func (m message) attachment() (attachment, error) {
 	case m.Document != nil:
 		a = m.Document.attachment(m.ID, "file")
 	case m.Voice != nil:
-		a = m.Voice.attachment(m.ID, "voice.ogg")
+		a = m.Voice.attachment(m.ID, voiceFileName)
 	case m.Video != nil:
 		a = m.Video.attachment(m.ID, "video.mp4")
 	case m.VideoNote != nil:

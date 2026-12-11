@@ -5,7 +5,7 @@ import { useProtectedRead } from "../auth/useProtectedRead";
 
 const POLL_MS = 2000;
 const STATUS_CARD_POLL_MS = 15000;
-type Operation = "save" | "status-card" | "presentation" | "code" | "disconnect" | "retry-polling";
+type Operation = "save" | "status-card" | "presentation" | "message-filter" | "code" | "disconnect" | "retry-polling";
 type ErrorSource = Operation | "read";
 type IssuedCode = ChatBindingCode & { botID: string };
 
@@ -118,7 +118,7 @@ export function useTelegramSettings(open: boolean) {
       const next = await api.saveTelegramSettings({ status_card_mode: mode });
       setSettings(current => ({ ...next, presentation: next.presentation ?? current?.presentation }));
     }),
-    savePresentation: (patch: Partial<ChatPresentation>) => run("presentation", async () => {
+    savePresentation: (patch: Partial<ChatPresentation>) => run(patch.disabled_message_sources === undefined ? "presentation" : "message-filter", async () => {
       const presentation = await api.saveTelegramPresentation(patch);
       setSettings(current => current ? { ...current, presentation } : current);
     }),

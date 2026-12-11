@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/observability"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -32,6 +33,7 @@ type Service struct {
 	logger     *slog.Logger
 	now        func() time.Time
 	saved      chan struct{}
+	lastUsage  managerUsage
 }
 
 type Runtime interface {
@@ -86,12 +88,17 @@ func (s *Service) record(ctx context.Context, sample ComputeSample, duration tim
 		return err
 	}
 	point := sample.Point
+	if sample.ranks != nil {
+		s.logSample(ctx, sample, duration)
+	}
 	err := s.repository.InsertStatisticsCompute(ctx, sample, false)
 	if err != nil && (sample.Point.CollectorShutdown || ctx.Err() != nil) {
 		return err
 	}
 	if err == nil {
-		s.logSample(ctx, sample, duration)
+		if sample.ranks == nil {
+			s.logSample(ctx, sample, duration)
+		}
 		select {
 		case s.saved <- struct{}{}:
 		default:
@@ -136,6 +143,15 @@ func (s *Service) logSample(ctx context.Context, sample ComputeSample, duration 
 	if point.CollectorShutdown {
 		attrs = append(attrs, slog.Bool("collector_shutdown", true))
 	}
+	if sample.ranks != nil {
+		ctx = observability.WithGELFTransportDiagnostics(ctx)
+		attrs = sample.ranks.logAttrs(attrs, point.At)
+		attrs = append(attrs, slog.Uint64("manager_generation", point.ManagerGeneration))
+		if !point.InventoryAt.IsZero() {
+			attrs = append(attrs, slog.Time("inventory_observed_at", point.InventoryAt))
+		}
+		attrs = append(attrs, slog.Time("export_requested_at", time.Now().UTC()))
+	}
 	s.logger.LogAttrs(ctx, slog.LevelInfo, "Engine resources sampled", attrs...)
 }
 
@@ -173,6 +189,7 @@ func (s *Service) RunCollector(ctx context.Context, interval time.Duration, gene
 		interval = time.Minute
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	s.lastUsage = readManagerUsage()
 	samplerDone := make(chan struct{})
 	go func() {
 		defer close(samplerDone)
@@ -210,7 +227,14 @@ func (s *Service) collectPeriodic(ctx context.Context, generation uint64) {
 	started := time.Now()
 	collectCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	s.recordCollectorPoint(collectCtx, s.collectorPoint(generation), started)
+	ranks := resourceRanks{started: started}
+	sample := s.sampler.samplePoint(s.now(), &ranks)
+	sample.Point.ManagerGeneration = generation
+	usage := readManagerUsage()
+	ranks.manager = usage.deltaAttrs(s.lastUsage)
+	s.lastUsage = usage
+	ranks.completed = time.Now()
+	s.recordCollectorPoint(collectCtx, sample, started)
 }
 
 func (s *Service) collectStartup(ctx context.Context, generation uint64, deadline time.Time) bool {

@@ -48,6 +48,7 @@ func (r *Runtime) DiscoverResources(ctx context.Context) (appRuntime.ResourceInv
 		if item.Labels[managedLabel] == "true" && item.Labels[installationLabel] == r.installationID {
 			entry.SessionID = item.Labels[sessionLabel]
 		}
+		entry.Kind = r.resourceContainerKind(item.Labels, item.Image, entry.SessionID)
 		if lower, upper := runningAgeBounds(item.Status); upper > 0 {
 			entry.EarliestStart = listedAt.Add(-upper)
 			entry.LatestStart = listedAt.Add(-lower)
@@ -56,6 +57,28 @@ func (r *Runtime) DiscoverResources(ctx context.Context) (appRuntime.ResourceInv
 		inventory.Containers = append(inventory.Containers, entry)
 	}
 	return inventory, nil
+}
+
+func (r *Runtime) resourceContainerKind(labels map[string]string, image, sessionID string) appRuntime.ResourceContainerKind {
+	if sessionID != "" {
+		return appRuntime.ResourceSandbox
+	}
+	if r.deploymentOwner != "" && labels["io.pandbox.install.managed"] == "true" &&
+		labels["io.pandbox.install.project"] == r.deploymentOwner && labels["com.docker.compose.project"] == r.deploymentOwner {
+		switch labels["com.docker.compose.service"] {
+		case "pandbox":
+			return appRuntime.ResourceManager
+		case "mongo":
+			return appRuntime.ResourceMongo
+		}
+	}
+	if labels["io.pandbox.buildkit.owner"] != "" || strings.HasPrefix(image, "moby/buildkit:") || strings.HasPrefix(image, "moby/buildkit@") {
+		return appRuntime.ResourceBuildKit
+	}
+	if strings.HasPrefix(image, "mongo:") || strings.HasPrefix(image, "mongo@") {
+		return appRuntime.ResourceMongo
+	}
+	return ""
 }
 
 // The bounded event read identifies same-ID starts using the Engine clock.

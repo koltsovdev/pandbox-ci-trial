@@ -37,7 +37,7 @@ func measuredDiskUsage(o *observation, a *attribution, store string) *DiskUsage 
 	}
 	totals["images"] = imageTotal
 	usage := &DiskUsage{Parts: []DiskUsagePart{}, PreparedImages: prepared}
-	for _, id := range []string{"sandbox_data", "build_cache", "prepared_images", "images", "database", "other"} {
+	for _, id := range []string{"sandbox_data", "tool_units", "build_cache", "prepared_images", "images", "database", "other"} {
 		if size := totals[id]; size > 0 {
 			usage.Parts = append(usage.Parts, DiskUsagePart{ID: id, Bytes: size})
 		}
@@ -67,7 +67,7 @@ func diskUsageCategory(category string) string {
 	switch category {
 	case CategorySandboxes:
 		return "sandbox_data"
-	case CategoryBuildCache, CategoryDatabase:
+	case CategoryToolUnits, CategoryBuildCache, CategoryDatabase:
 		return category
 	default:
 		return "other"
