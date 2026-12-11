@@ -108,6 +108,11 @@ func applySessionConversation(value *Session, read sessionConversationRead) {
 		value.SessionMode = SessionModeSolo
 		value.SessionIntegration = chatintegrations.IntegrationAPI
 	}
+	// The link lookup uses API for an unlinked conversation. Only the frozen
+	// creation origin can confirm that an unlinked sandbox was created by API.
+	if value.SessionIntegration == chatintegrations.IntegrationAPI && value.creationOrigin != session.CreationOriginAPI {
+		value.SessionIntegration = chatintegrations.IntegrationNone
+	}
 	if read.err == nil {
 		if metadata.Work != nil {
 			value.ConversationActivity = &ConversationActivity{Working: &metadata.Work.Working}

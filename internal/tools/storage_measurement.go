@@ -240,7 +240,7 @@ func (b BuildxBuilder) BuilderBinding(ctx context.Context) (storage.BuilderBindi
 	if container.State.Running {
 		err = b.verifyRunningManagedBuilder(ctx, m, container, engine.SwapLimit)
 	} else {
-		err = b.verifyManagedVolume(ctx, m, false)
+		err = b.verifyManagedVolume(ctx, m)
 	}
 	if err != nil {
 		return storage.BuilderBinding{}, err
