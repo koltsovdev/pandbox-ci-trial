@@ -13,6 +13,8 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
+	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/installation"
 )
 
 type threadWrite struct {
@@ -478,4 +480,144 @@ func TestMattermostThreadRouteCacheKeepsRecentRoots(t *testing.T) {
 	if got := cache.role("1"); got != conversation.Primary {
 		t.Fatalf("a forgotten slot kept the old role: %q", got)
 	}
+}
+
+func TestMattermostMessageFilterFinishesVisibleToolAndAdvancesCheckpoint(t *testing.T) {
+	for _, filter := range []bool{false, true} {
+		name := "all visible"
+		if filter {
+			name = "mid-turn hide Peer and Tool calls"
+		}
+		t.Run(name, func(t *testing.T) {
+			writes := make(chan threadWrite, 24)
+			var w *worker
+			var mu sync.Mutex
+			saved := make(map[string]post)
+			server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if req.Method == http.MethodGet {
+					id := strings.TrimPrefix(req.URL.Path, "/api/v4/posts/")
+					if p, found := saved[id]; found {
+						_ = json.NewEncoder(out).Encode(p)
+						return
+					}
+					t.Errorf("unexpected history request: %s", req.URL.Path)
+					out.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				var p post
+				if json.NewDecoder(req.Body).Decode(&p) != nil {
+					out.WriteHeader(http.StatusBadRequest)
+					t.Error("unexpected request:", req.Method, req.URL.Path)
+					return
+				}
+				if req.Method == http.MethodPost {
+					p.ID = fmt.Sprintf("post-%d", len(saved)+1)
+					p.UserID = "bot"
+					saved[p.ID] = p
+				}
+				writes <- threadWrite{post: p, path: req.URL.Path}
+				if filter && strings.HasSuffix(p.Message, "Filtering starts here.") {
+					w.presentation.Store(&installation.ChatPresentation{DisabledMessageSources: installation.ChatMessagePeer | installation.ChatMessageTools})
+				}
+				if strings.HasSuffix(p.Message, "Back to all messages.") {
+					w.presentation.Store(&installation.ChatPresentation{})
+				}
+				_ = json.NewEncoder(out).Encode(p)
+			}))
+			defer server.Close()
+			w = &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{}), identityResult: identitySupported,
+				config: credentials.MattermostConfig{BotID: "bot"}}
+			sender := testEventSender(w, "channel")
+			sender.generation = "link"
+			replay := filterReplaySink(&sender, &replayWrites{receipts: map[deliveryWriteKey]*postReceipt{}, threadRoots: map[deliveryWriteKey]replayThread{}})
+			events := []conversation.Event{
+				threadText(conversation.Primary, "Build started."),
+				threadTool(conversation.Primary, "visible", "started"),
+				threadText(conversation.Primary, "Filtering starts here."),
+				threadTool(conversation.Primary, "visible", "completed"),
+				threadTool(conversation.Primary, "hidden", "started"),
+				threadTool(conversation.Primary, "hidden", "completed"),
+				{Type: conversation.EventAgentReasoning, Role: conversation.Peer, Data: map[string]any{"text": "Checking the details."}},
+				threadText(conversation.Peer, "The peer checked the result."),
+				threadText(conversation.Primary, "Back to all messages."),
+				threadText(conversation.Peer, "The peer confirmed the result."),
+			}
+			events[3].Data["output"] = "This completion output is filtered."
+			for i := range events {
+				events[i].Seq = uint64(i + 1)
+				events[i].Agent = "codex"
+			}
+			source := &restartConversations{current: conversation.Conversation{ID: "room", Status: conversation.StatusStopped, EventSeq: uint64(len(events)),
+				Participants: []conversation.Participant{{Role: conversation.Primary}, {Role: conversation.Peer}}}, events: events}
+			store := &replayLinkStore{link: Link{ChannelID: "channel", ConversationID: "room"}, cursor: delivery.Checkpoint{Generation: "link", Seeded: true}}
+			reader := delivery.Reader{ConversationID: "room", Source: source, Checkpoints: roomCheckpoints{store: store, link: store.link}, Sink: replay}
+			for range 2 {
+				if err := reader.Run(t.Context(), store.cursor); err != nil || store.cursor.Seq != uint64(len(events)) {
+					t.Fatalf("checkpoint=%+v, error=%v", store.cursor, err)
+				}
+			}
+			var creates, edits []string
+			var thinkingRoot, fallbackRoot, replyRoot string
+			for len(writes) > 0 {
+				p := <-writes
+				display := p.Message
+				if p.Props["attachments"] != nil {
+					card := decodeBudgetTestCard(t, p.post)
+					display = card.Title
+					if card.Footer != "" {
+						display += " · " + card.Footer
+					}
+					if len(card.Fields) != 0 && strings.Contains(fmt.Sprint(card.Fields), "completion output") && filter {
+						t.Fatalf("filtered tool output reached existing card: %+v", card)
+					}
+				}
+				t.Logf("%s %q", p.path, display)
+				if strings.HasSuffix(p.path, "/patch") {
+					edits = append(edits, display)
+				} else {
+					creates = append(creates, display)
+				}
+				switch {
+				case strings.Contains(display, "Thinking"):
+					thinkingRoot = p.ID
+				case strings.Contains(display, "Working…"):
+					fallbackRoot = p.ID
+				case strings.Contains(display, "The peer confirmed the result."):
+					replyRoot = p.RootID
+				}
+			}
+			expectedRoot := thinkingRoot
+			if filter {
+				expectedRoot = fallbackRoot
+			}
+			if replyRoot == "" || replyRoot != expectedRoot {
+				t.Fatalf("visible Peer reply used %q, expected root %q", replyRoot, expectedRoot)
+			}
+			if len(edits) == 0 || filter && (len(edits) != 1 || !strings.HasSuffix(edits[0], "Finished")) {
+				t.Fatalf("existing running card was not finished in place: %q", edits)
+			}
+			rendered := strings.Join(creates, "\n")
+			for _, visible := range []string{"Build started.", "Filtering starts here.", "Back to all messages.", "The peer confirmed the result."} {
+				if strings.Count(rendered, visible) != 1 {
+					t.Fatalf("%q was lost or replayed: %q", visible, creates)
+				}
+			}
+			for _, content := range []string{"The peer checked the result.", "Thinking"} {
+				if strings.Contains(rendered, content) == filter {
+					t.Fatalf("wrong visibility for %q: %q", content, creates)
+				}
+			}
+			if count := strings.Count(rendered, "🔧 Read"); count != 2 && !filter || count != 1 && filter {
+				t.Fatalf("hidden tool produced a new post: %q", creates)
+			}
+		})
+	}
+}
+
+func filterReplaySink(sender *eventSender, writes *replayWrites) replaySink {
+	return replaySink{eventSender: sender, writes: writes, key: deliveryWriteKey{
+		link: Link{ChannelID: "channel", ConversationID: "room"}, generation: "link", botID: "bot",
+	}}
 }

@@ -115,7 +115,7 @@ func checkSandboxMessengerAuditReplay(t *testing.T) {
 	repo := newMemoryRepository()
 	var logs bytes.Buffer
 	makeRunner := func(unsent []Event) *runner {
-		service := NewService(repo, repo, nil, nil, nil)
+		service := NewService(repo, nil, nil, nil)
 		service.SetAuditRecorder(observability.NewRecorder(slog.New(slog.NewJSONHandler(&logs, nil)), "installation"))
 		t.Cleanup(service.Close)
 		return &runner{service: service, conv: Conversation{ID: conversationID}, unsent: slices.Clone(unsent)}

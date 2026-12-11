@@ -28,6 +28,7 @@ type toolClock struct {
 	mark    atomic.Pointer[string]
 	order   sync.Mutex
 	shown   string // guarded by order
+	warning providerWarning
 }
 
 func newToolClock(event conversation.Event, mark string) *toolClock {
@@ -104,7 +105,7 @@ func toolStillRunning(current conversation.Conversation, key toolCardKey, starte
 
 func (s *eventSender) paintToolClock(tool *toolCardPost, now time.Time) {
 	clock := tool.clock
-	if s.pacer == nil || s.checkLink == nil || s.busy.Load() || !clock.ticking.Load() || !clock.order.TryLock() {
+	if s.pacer == nil || s.checkLink == nil || s.busy.Load() || s.recovery.deliveryBlocked() || !clock.ticking.Load() || !clock.order.TryLock() {
 		return
 	}
 	defer clock.order.Unlock()
@@ -120,7 +121,7 @@ func (s *eventSender) paintToolClock(tool *toolCardPost, now time.Time) {
 	defer cancel()
 	var attempted bool
 	err := s.pacer.Attempt(ctx, s.checkLink, func(ctx context.Context) error {
-		if !clock.ticking.Load() || s.busy.Load() {
+		if !clock.ticking.Load() || s.busy.Load() || s.recovery.deliveryBlocked() {
 			return nil
 		}
 		attempted = true
@@ -128,7 +129,8 @@ func (s *eventSender) paintToolClock(tool *toolCardPost, now time.Time) {
 	})
 	if err == nil && attempted {
 		clock.shown = footer
+		clock.warning = providerWarning{}
 	} else if err != nil && s.toolClockCtx.Err() == nil {
-		s.worker.service.deps.Logger.Warn("could not update Mattermost tool clock", "error", err)
+		clock.warning.log(s.worker.service.deps.Logger, "could not update Mattermost tool clock", s.channelID, "edit_tool_clock", err)
 	}
 }

@@ -98,6 +98,34 @@ func TestLoggingActualGELFAndLocalFields(t *testing.T) {
 	}
 }
 
+func TestGELFTransportDiagnosticsStampUDPAtWrite(t *testing.T) {
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	logger, exporter, err := NewLogging(LoggingConfig{Address: receiver.LocalAddr().String()}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+
+	logger.Info("Unmarked record", "top_cpu_count", 1)
+	if event := receiveGELF(t, receiver); event["_exported_at"] != nil {
+		t.Fatalf("unmarked UDP event was stamped: %v", event["_exported_at"])
+	}
+
+	start := time.Now()
+	ctx := WithGELFTransportDiagnostics(t.Context())
+	logger.InfoContext(ctx, "Marked record")
+	event := receiveGELF(t, receiver)
+	stamp, _ := event["_exported_at"].(string)
+	exportedAt, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil || exportedAt.Before(start) || exportedAt.After(time.Now()) {
+		t.Fatalf("UDP export timestamp = %q, want time of write", stamp)
+	}
+}
+
 func TestLoggingDebugCatalogEventReachesJSONAndGELF(t *testing.T) {
 	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

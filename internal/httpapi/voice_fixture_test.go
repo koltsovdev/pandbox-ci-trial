@@ -56,6 +56,7 @@ type voiceFixture struct {
 	keys     *voiceKeys
 	logs     *bytes.Buffer
 	upstream *httptest.Server
+	slots    *openai.Admission
 }
 
 func newVoiceFixture(t *testing.T, upstream http.HandlerFunc) *voiceFixture {
@@ -72,9 +73,10 @@ func newVoiceFixture(t *testing.T, upstream http.HandlerFunc) *voiceFixture {
 	keys := &voiceKeys{values: map[string][]byte{}}
 	logs := &bytes.Buffer{}
 	mux := http.NewServeMux()
-	voiceAPI{auth: authAPI{service: ownerAuth, publicOrigin: voiceOrigin}, credentials: keys, openai: openai.NewClient(server.URL), slots: newVoiceSlots(maxGlobalVoiceJobs)}.register(mux)
+	slots := openai.NewAdmission(openai.MaxConcurrentTranscriptions)
+	voiceAPI{auth: authAPI{service: ownerAuth, publicOrigin: voiceOrigin}, credentials: keys, openai: openai.NewClient(server.URL), slots: slots}.register(mux)
 	logger := slog.New(slog.NewJSONHandler(&lockedWriter{w: logs}, nil))
-	return &voiceFixture{t: t, handler: requestLogging(logger, mux), keys: keys, logs: logs, upstream: server}
+	return &voiceFixture{t: t, handler: requestLogging(logger, mux), keys: keys, logs: logs, upstream: server, slots: slots}
 }
 
 type lockedWriter struct {
@@ -136,13 +138,19 @@ func webmPart(data string) audioPart {
 
 func errorCode(t *testing.T, response *httptest.ResponseRecorder) string {
 	t.Helper()
+	code, _ := apiError(response)
+	return code
+}
+
+func apiError(response *httptest.ResponseRecorder) (code, message string) {
 	var body struct {
 		Error struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(response.Body.Bytes(), &body)
-	return body.Error.Code
+	return body.Error.Code, body.Error.Message
 }
 
 func postVoice(ctx context.Context, url string) (*http.Response, error) {

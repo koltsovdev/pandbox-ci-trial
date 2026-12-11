@@ -174,9 +174,9 @@ func TestTelegramPlanOnlyRepeatsAnUnconfirmedCreate(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				item := conversation.PlanItem{Text: "step", Status: conversation.PlanPending}
 				f := setupChatFixture(t, planEvent(1, conversation.Primary, "turn", item), planEvent(2, conversation.Primary, "turn", item))
-				wantPosts := 1
+				wantPosts, wantMarked := 1, 0
 				if createAmbiguous {
-					wantPosts = 2
+					wantPosts, wantMarked = 2, 1
 					f.reply = func(post sendMessage) (*http.Response, error) {
 						if strings.Contains(post.Text, "Plan\n\n") && f.count("Plan\n\n", testGroup) == 1 {
 							return nil, errors.New("lost create acknowledgement")
@@ -195,12 +195,34 @@ func TestTelegramPlanOnlyRepeatsAnUnconfirmedCreate(t *testing.T) {
 				f.worker.checkLinkedChat(testGroup)
 				<-f.worker.room(testGroup).output.Reader.Done
 				if f.links.seq.Load() != 2 || f.count("Plan\n\n", testGroup) != wantPosts ||
+					f.count(possibleDuplicatePrefix, testGroup) != wantMarked ||
 					f.worker.room(testGroup).deliveryDelay.Load() != nil {
 					t.Fatalf("ambiguous %s produced wrong checkpoint or duplicate Plan: seq %d", name, f.links.seq.Load())
 				}
 			})
 		})
 	}
+}
+
+func TestTelegramPlanAfterAnUnconfirmedMarkedCreateStartsNormally(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := conversation.PlanItem{Text: "original step", Status: conversation.PlanPending}
+		second := conversation.PlanItem{Text: "following step", Status: conversation.PlanInProgress}
+		f := setupChatFixture(t, planEvent(1, conversation.Primary, "turn", first), planEvent(2, conversation.Primary, "turn", second))
+		f.reply = func(post sendMessage) (*http.Response, error) {
+			if strings.Contains(post.Text, first.Text) {
+				return nil, errors.New("lost plan acknowledgement")
+			}
+			return nil, nil
+		}
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		if f.links.seq.Load() != 2 || len(f.posted) != 3 ||
+			!strings.HasPrefix(f.posted[1].Text, possibleDuplicatePrefix) ||
+			strings.HasPrefix(f.posted[2].Text, possibleDuplicatePrefix) || !strings.Contains(f.posted[2].Text, second.Text) {
+			t.Fatalf("new plan inherited the prior event's marker: cursor=%d posts=%+v", f.links.seq.Load(), f.posted)
+		}
+	})
 }
 
 func TestTelegramPlanHistoryGapAndLinkGeneration(t *testing.T) {

@@ -37,6 +37,7 @@ var (
 	ErrPreparationCapacity = errors.New("tool preparation capacity exhausted")
 	ErrBuilderUnavailable  = errors.New("tool builder is unavailable")
 	ErrRetryConflict       = errors.New("tool retry intent conflicts with the persisted operation")
+	ErrLegacyImageRetry    = errors.New("legacy tool images are no longer built; retry preparation from the profile")
 	ErrWorkerOwnership     = errors.New("tool worker no longer owns durable state")
 )
 
@@ -52,19 +53,20 @@ const (
 	FailureCompatibility  FailureClass = "compatibility"
 )
 
-// Failure is deliberately safe to persist and expose through authenticated
-// diagnostics. Details are bounded and must never contain command lines,
-// environment variables, credentials, or raw build logs.
+// Failure exposes a classified cause through authenticated diagnostics.
+// Bounded process details are retained only in the installation database.
 type Failure struct {
-	Class      FailureClass `bson:"class" json:"class"`
-	Code       string       `bson:"code" json:"code"`
-	Stage      string       `bson:"stage" json:"stage"`
-	Message    string       `bson:"message" json:"message"`
-	OccurredAt time.Time    `bson:"occurred_at" json:"occurred_at"`
-	AttemptID  string       `bson:"attempt_id,omitempty" json:"attempt_id,omitempty"`
-	Generation int64        `bson:"generation,omitempty" json:"generation,omitempty"`
-	ExitCode   *int         `bson:"exit_code,omitempty" json:"exit_code,omitempty"`
-	Details    string       `bson:"details,omitempty" json:"details,omitempty"`
+	Class      FailureClass  `bson:"class" json:"class"`
+	Code       string        `bson:"code" json:"code"`
+	Stage      string        `bson:"stage" json:"stage"`
+	Message    string        `bson:"message" json:"message"`
+	OccurredAt time.Time     `bson:"occurred_at" json:"occurred_at"`
+	AttemptID  string        `bson:"attempt_id,omitempty" json:"attempt_id,omitempty"`
+	Generation int64         `bson:"generation,omitempty" json:"generation,omitempty"`
+	ExitCode   *int          `bson:"exit_code,omitempty" json:"exit_code,omitempty"`
+	Details    string        `bson:"details,omitempty" json:"-"`
+	Source     string        `bson:"source,omitempty" json:"source,omitempty"`
+	RetryAfter time.Duration `bson:"retry_after,omitempty" json:"-"`
 }
 
 type RetryReceipt struct {
@@ -352,6 +354,8 @@ type ServiceConfig struct {
 	Platform       string
 	RecipeRevision string
 	MaxQueued      int
+	// DefaultPins replaces the pins embedded in this build; nil uses them.
+	DefaultPins func() (DefaultPins, error)
 }
 
 type Service struct {
@@ -392,67 +396,6 @@ func (s *Service) Resolve([]string, []session.Tool) (string, []session.Tool, err
 	return "", nil, errors.New("durable tool selection requires request context")
 }
 
-// ReadyForRole chooses an immutable artifact by behavioral evidence for an
-// internal role. It is intentionally separate from the user-facing latest
-// alias: a long-lived auth owner may use another verified release and is not
-// restarted when the upstream latest value changes.
-//
-// The returned Ref is the exact generation the caller must store as its root
-// and confirm with ConfirmArtifactUse before it uses the image.
-func (s *Service) ReadyForRole(ctx context.Context, tool, role string) (artifact.LocalImage, artifact.Ref, error) {
-	tool = normalizeTool(tool)
-	if tool != "codex" || role != "auth-owner" {
-		return artifact.LocalImage{}, artifact.Ref{}, session.ErrInvalidInput
-	}
-	bundle, found, err := selectRoleArtifact(ctx, s.repository, s.config, tool, role, false)
-	if err != nil {
-		return artifact.LocalImage{}, artifact.Ref{}, ErrCatalogUnavailable
-	}
-	if !found {
-		return artifact.LocalImage{}, artifact.Ref{}, fmt.Errorf("%w: no Codex artifact has verified %s capability", session.ErrToolUnavailable, role)
-	}
-	ref := artifact.Ref{BuildKey: bundle.BuildKey, Generation: bundle.Generation, LocalImage: bundle.LocalImage}
-	return artifact.LocalImage{EngineID: bundle.LocalImage.EngineID, ImageID: s.config.BaseImage, Platform: s.config.Platform}, ref, nil
-}
-
-// roleArtifactRepository is the part of the catalog that selects a role
-// artifact.
-type roleArtifactRepository interface {
-	SearchReleases(context.Context, string, string, int, int) ([]Release, bool, error)
-	Artifact(context.Context, string) (Artifact, error)
-}
-
-// selectRoleArtifact is the selection rule of ReadyForRole: the first ready
-// artifact, in catalog search order, whose behavioral evidence verifies role.
-// Retention keeps the same artifact as a root. With strict set, a failed
-// artifact read is an error instead of a skipped release.
-func selectRoleArtifact(ctx context.Context, repository roleArtifactRepository, config ServiceConfig, tool, role string, strict bool) (Artifact, bool, error) {
-	for page := 1; ; page++ {
-		releases, more, err := repository.SearchReleases(ctx, tool, "", page, 100)
-		if err != nil {
-			return Artifact{}, false, err
-		}
-		for _, release := range releases {
-			if release.Unavailable != "" {
-				continue
-			}
-			bundle, err := repository.Artifact(ctx, BuildKey(release, config))
-			if err != nil {
-				if strict && !errors.Is(err, session.ErrToolUnavailable) {
-					return Artifact{}, false, err
-				}
-				continue
-			}
-			if bundle.Status == ArtifactReady && artifactSupportsRole(bundle, role) {
-				return bundle, true, nil
-			}
-		}
-		if !more {
-			return Artifact{}, false, nil
-		}
-	}
-}
-
 // artifactConfirmRepository is implemented by the durable artifact store.
 type artifactConfirmRepository interface {
 	ConfirmArtifact(context.Context, artifact.Ref) (ConfirmOutcome, error)
@@ -472,6 +415,36 @@ func (s *Service) ConfirmArtifactUse(ctx context.Context, ref artifact.Ref) (boo
 		return false, err
 	}
 	return outcome == ArtifactConfirmed || outcome == ArtifactUnmanaged, nil
+}
+
+func (s *Service) ReadyMountedCodex(ctx context.Context) (artifact.LocalImage, *artifact.ToolUnit, error) {
+	repo, ok := s.repository.(interface {
+		ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error)
+	})
+	if !ok {
+		return artifact.LocalImage{}, nil, ErrCatalogUnavailable
+	}
+	return repo.ReadyMountedCodex(ctx)
+}
+
+func (s *Service) ConfirmToolUnitUse(ctx context.Context, units []artifact.ToolUnit) (bool, error) {
+	repo, ok := s.repository.(interface {
+		ConfirmToolUnitUse(context.Context, []artifact.ToolUnit) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("tool unit confirmation is unavailable")
+	}
+	return repo.ConfirmToolUnitUse(ctx, units)
+}
+
+func (s *Service) RecordToolUnitLoss(ctx context.Context, unit artifact.ToolUnit) error {
+	repo, ok := s.repository.(interface {
+		RecordToolUnitLoss(context.Context, artifact.ToolUnit) error
+	})
+	if !ok {
+		return errors.New("tool unit recovery is unavailable")
+	}
+	return repo.RecordToolUnitLoss(ctx, unit)
 }
 
 // ArtifactForLocalImage finds the managed artifact that currently names local.
