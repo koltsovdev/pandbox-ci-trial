@@ -184,7 +184,7 @@ func (r *runner) archive() {
 func (r *runner) settleInbox() {
 	for _, role := range r.conv.Roles() {
 		if entry := r.sending(role); entry != nil {
-			r.endSending(role, entry.Send.Generation, "process_stopped")
+			r.endSending(role, entry.Send.Generation, ReasonProcessStopped)
 		}
 		r.failAccepted(role, "conversation_stopped")
 	}
