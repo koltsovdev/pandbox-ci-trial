@@ -290,8 +290,8 @@ func runLifecycleCrashWorker(t *testing.T) {
 type crashWorkspacePlanner struct{}
 
 func (crashWorkspacePlanner) Prepare(context.Context, session.Record) error { return nil }
-func (crashWorkspacePlanner) MaterializeWorkspace(context.Context, session.Record, session.PreparationPlan) ([]session.GitAccess, error) {
-	return nil, nil
+func (crashWorkspacePlanner) MaterializeWorkspace(context.Context, session.Record, session.PreparationPlan) (session.MaterializedWorkspace, error) {
+	return session.MaterializedWorkspace{}, nil
 }
 func (crashWorkspacePlanner) BuildPreparationPlan(_ context.Context, record session.Record) (session.PreparationPlan, error) {
 	if record.RepositoryID == "" {

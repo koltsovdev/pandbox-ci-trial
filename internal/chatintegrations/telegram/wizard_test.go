@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
@@ -53,7 +54,8 @@ func setupWizardFixture(t *testing.T, w *worker) environment.Profile {
 	imageID := "sha256:" + strings.Repeat("a", 64)
 	profile := environment.Profile{ID: "profile", Name: "Ready profile", Revision: 4, Ready: &environment.Resolution{
 		Platform: platform, WorkspaceImage: imageID, LocalImage: artifact.LocalImage{EngineID: "engine", Platform: platform, ImageID: imageID},
-		Tools: []environment.Tool{{ID: "codex"}, {ID: "claude"}},
+		BuildContract: environment.LegacyWorkspaceBuildContract,
+		Tools:         []environment.Tool{{ID: "codex"}, {ID: "claude"}},
 	}}
 	profile.Ready.WorkspaceBuildKey, profile.Ready.EnvironmentFingerprint, _ = profile.Ready.Identity()
 	profile.PublishedDefinition = profile.Definition.PublicationDefinition()
@@ -254,6 +256,58 @@ type wizardProfileCatalog []environment.Profile
 
 func (p wizardProfileCatalog) ListEnvironmentProfiles(context.Context, string) ([]environment.Profile, error) {
 	return p, nil
+}
+
+func TestTelegramPickerUsesThePublishedUnitRelease(t *testing.T) {
+	for _, withLegacy := range []bool{false, true} {
+		name := "unit only"
+		if withLegacy {
+			name = "different legacy release retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupChatFixture(t)
+				f.links.link = Link{}
+				w := f.worker
+				profile := setupWizardFixture(t, w)
+				base := profile.Ready.LocalImage
+				verification := artifact.ToolUnitVerification{Base: base, Runtime: "fixture", Policy: "fixture"}
+				unit := artifact.ToolUnit{QueueKey: strings.Repeat("b", 64), InstallKey: strings.Repeat("c", 64), EngineID: base.EngineID,
+					AttemptID: "claude-attempt", Volume: "pandbox-fixture-claude", ManifestSHA256: strings.Repeat("d", 64),
+					Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"claude"}}}
+				unit.Verification = verification.Key(unit.InstallKey)
+				release := &environment.Resolution{LocalImage: base, WorkspaceImage: base.ImageID, Platform: base.Platform,
+					Tools: []environment.Tool{{ID: "claude"}}, Composition: &environment.ToolComposition{
+						Definition: profile.Definition.PublicationDefinition(), Verification: verification, Keys: []string{unit.QueueKey}, Units: []artifact.ToolUnit{unit}}}
+				var err error
+				release.WorkspaceBuildKey, release.EnvironmentFingerprint, err = release.Identity()
+				if err != nil {
+					t.Fatal(err)
+				}
+				profile.UnitReady = release
+				profile.Ready.Tools = []environment.Tool{{ID: "codex"}}
+				profile.Ready.WorkspaceBuildKey, profile.Ready.EnvironmentFingerprint, err = profile.Ready.Identity()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !withLegacy {
+					profile.Ready = nil
+				}
+				w.service.deps.Profiles = wizardProfileCatalog{profile}
+				wizardCommand(w, testOwner, 1, "new")
+				r := w.room(testOwner)
+				for _, label := range []string{"Next", profile.Name, "No repository"} {
+					wizardTap(t, w, r, label)
+				}
+				claude, _ := agents.Lookup(agents.Claude)
+				codex, _ := agents.Lookup(agents.Codex)
+				if !hasWizardButton(r, claude.Label+" · "+claude.Models[0].Label) ||
+					hasWizardButton(r, codex.Label+" · "+codex.Models[0].Label) {
+					t.Fatalf("wizard offered models from the wrong release: %s", r.wizard.text)
+				}
+			})
+		})
+	}
 }
 
 func TestTelegramWizardStartOverAndRetry(t *testing.T) {

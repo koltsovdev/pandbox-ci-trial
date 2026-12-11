@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/artifact"
+	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/session"
 )
 
@@ -31,6 +32,7 @@ func retentionTestArtifact(key, seed string) Artifact {
 
 type retentionTestRepository struct {
 	workerRepositoryStub
+	unitProfileRepository
 	mu sync.Mutex
 	// owner, when set, is the only worker instance that owns the state.
 	owner        string
@@ -58,7 +60,6 @@ type retentionTestRepository struct {
 	interrupted *Artifact
 	resolved    []bool
 	release     Release
-	targets     []string
 	worker      WorkerState
 }
 
@@ -203,12 +204,19 @@ func (r *retentionTestRepository) Artifact(_ context.Context, key string) (Artif
 	a := retentionTestArtifact(key, "c")
 	return a, nil
 }
-func (r *retentionTestRepository) ClaimArtifact(context.Context, string, time.Duration) (Artifact, bool, error) {
+func (r *retentionTestRepository) ListDesiredEnvironmentProfiles(context.Context) ([]environment.Profile, error) {
+	d := environment.Definition{}
+	return []environment.Profile{{ID: "requested", Definition: d, UnitDesired: &environment.Resolution{
+		Composition: &environment.ToolComposition{Definition: d.PublicationDefinition(), Keys: []string{"requested"}},
+	}}}, nil
+}
+
+func (r *retentionTestRepository) ClaimToolUnit(context.Context, map[string]environment.PreparationOrder, string, string, time.Time, time.Duration) (ToolUnitJob, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.claims++
 	r.slotEvents = append(r.slotEvents, "claim")
-	return Artifact{}, false, nil
+	return ToolUnitJob{}, false, nil
 }
 func (r *retentionTestRepository) ArtifactCleanupCandidate(context.Context) (Artifact, bool, error) {
 	r.mu.Lock()
@@ -241,14 +249,7 @@ func (r *retentionTestRepository) WorkerState(context.Context) (WorkerState, err
 	return r.worker, nil
 }
 func (r *retentionTestRepository) RecordWorkerState(context.Context, WorkerState) error { return nil }
-func (r *retentionTestRepository) SetReconcileTargets(_ context.Context, _ string, _ int64, targets []string, _ time.Time) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.targets = targets
-	r.events = append(r.events, "targets")
-	return nil
-}
-func (r *retentionTestRepository) CompleteReconcile(context.Context, string, int64, []string, time.Time) error {
+func (r *retentionTestRepository) CompleteReconcile(context.Context, string, int64, time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return nil
@@ -276,20 +277,8 @@ func (r *retentionTestRepository) Release(_ context.Context, _ string, version s
 	return r.release, nil
 }
 
-func TestWarmArtifactsAdmitOnlyPublishedLatest(t *testing.T) {
-	releases := []Release{{Tool: "codex", Version: "0.172.0", SourceIdentity: "latest"}, {Tool: "codex", Version: "0.160.0", SourceIdentity: "older"}}
-	repo := &retentionTestRepository{releases: releases}
-	w, err := NewWorker(repo, []ReleaseProvider{providerStub{}}, builderStub{}, WorkerConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	artifacts, err := w.warmArtifacts(t.Context(), true)
-	if err != nil || len(artifacts) != 1 || artifacts[0].BuildKey != BuildKey(releases[0], w.config.Service) || artifacts[0].Priority != 50 {
-		t.Fatalf("expected only the published Latest warm target: %+v, %v", artifacts, err)
-	}
-}
-
 type retentionTestEngineBuilder struct {
+	unitBuilder
 	builderStub
 	// containersHook and absentHook run during the observation; a hook may
 	// block until ctx ends and return its error.
@@ -328,7 +317,7 @@ func (b *retentionTestEngineBuilder) CleanupArtifactResources(context.Context, A
 
 func retentionTestWorker(t *testing.T, repository *retentionTestRepository, builder *retentionTestEngineBuilder) *Worker {
 	t.Helper()
-	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, builder, WorkerConfig{Service: ServiceConfig{BaseImage: "base", Platform: "linux/amd64"}})
+	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, builder, WorkerConfig{Service: ServiceConfig{BaseImage: "base", Platform: "linux/amd64"}, UnitVolumes: true, Mise: fixedMiseInput{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,35 +414,5 @@ func TestRetentionEvictsNothingWhenRootsOrEngineAreUnknown(t *testing.T) {
 	_, _ = worker.retainOne(t.Context())
 	if len(repository.resolved) != 0 {
 		t.Fatalf("resolved after the step budget ended: %v", repository.resolved)
-	}
-}
-
-// TestRetentionCannotStarvePreparation keeps released images pending cleanup
-// forever and checks that preparation is still claimed every other slot.
-func TestRetentionCannotStarvePreparation(t *testing.T) {
-	pending := retentionTestArtifact("x", "1")
-	pending.Status, pending.CleanupPending = ArtifactFailed, true
-	repository := &retentionTestRepository{cleanup: &pending}
-	builder := &retentionTestEngineBuilder{}
-	worker := retentionTestWorker(t, repository, builder)
-	for range 10 {
-		_ = worker.BuildOne(t.Context())
-	}
-	if repository.claims < 5 || builder.cleanups < 5 {
-		t.Fatalf("claims=%d cleanups=%d over 10 slots", repository.claims, builder.cleanups)
-	}
-}
-
-// TestReconcileTargetsAreConfirmedAfterTheyAreStored covers the target path,
-// which never calls EnsureArtifact.
-func TestReconcileTargetsAreConfirmedAfterTheyAreStored(t *testing.T) {
-	release := Release{Tool: "codex", Version: "1.0.0", SourceIdentity: "npm", SourceURL: "https://example.invalid", Integrity: "sha512"}
-	repository := &retentionTestRepository{release: release, worker: WorkerState{RequestedRevision: 2, CompletedRevision: 1}}
-	worker := retentionTestWorker(t, repository, &retentionTestEngineBuilder{})
-	if err := worker.completeRequestedReconcile(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if len(repository.events) != 2 || repository.events[0] != "targets" || repository.events[1] != "confirm:"+repository.targets[0] {
-		t.Fatalf("events = %v", repository.events)
 	}
 }

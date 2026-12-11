@@ -83,6 +83,7 @@ func TestMattermostToolClockCompletesAfterAnInFlightTick(t *testing.T) {
 	w := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{})}
 	sender := testEventSender(w, "channel")
 	sender.toolClockCtx = t.Context()
+	sender.recovery = &outputRecovery{}
 	sender.placement.SetAnchor(conversation.Primary, "primary-anchor")
 	current := noticePair()
 	current.Status = conversation.StatusActive
@@ -94,6 +95,12 @@ func TestMattermostToolClockCompletesAfterAnInFlightTick(t *testing.T) {
 	}
 	original := inboundReceive(t, writes)
 	tool := sender.toolPosts[sender.toolPostKeys(conversation.Primary)[0]]
+	sender.recovery.blocked.Store(&blockedOutput{seq: event.Seq + 1})
+	sender.paintToolClock(tool, started.Add(120*time.Second))
+	if len(tickRequested) != 0 {
+		t.Fatal("clock sent a decoration while output was blocked")
+	}
+	sender.recovery.blocked.Store(nil)
 	tickDone := make(chan struct{}, 1)
 	go func() {
 		sender.paintToolClock(tool, started.Add(125*time.Second))

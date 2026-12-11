@@ -1,6 +1,5 @@
-.app-shell .tab-name-editor, .app-shell .header-title-editor { display: flex; min-width: 0; flex: 1; align-items: center; gap: .45rem; flex-wrap: wrap; }
-.app-shell .tab-name-input, .app-shell .header-title-input { min-width: 0; border: 1px solid var(--color-control); border-radius: .4rem; color: var(--color-text); background: var(--color-input); }
-.app-shell .tab-name-input { width: 100%; flex: 1; padding: .38rem .45rem; font-size: .78rem; }
+.app-shell .header-title-editor { display: flex; min-width: 0; flex: 1; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.app-shell .header-title-input { min-width: 0; border: 1px solid var(--color-control); border-radius: .4rem; color: var(--color-text); background: var(--color-input); }
 .app-shell .header-title-input { width: min(34rem, 100%); padding: .5rem .65rem; font-size: clamp(1.15rem, 2.2vw, 1.85rem); font-weight: 750; }
 .app-shell .inline-save { display: grid; width: 1.7rem; height: 1.7rem; flex: 0 0 1.7rem; place-items: center; padding: 0; color: var(--color-on-accent); background: var(--color-accent); }
 

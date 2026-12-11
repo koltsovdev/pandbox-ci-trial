@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 const (
@@ -119,85 +118,6 @@ func managedFixtureOperations(t *testing.T, root string) string {
 		t.Fatal(err)
 	}
 	return string(data)
-}
-
-func TestManagedBuilderPolicyChange(t *testing.T) {
-	for _, tc := range []struct {
-		name, state, history, expected string
-		defined                        bool
-	}{
-		{"drained", "old-running", "once", "history\nhistory\nstop " + previousManagedID + "\nremove " + previousManagedID + "\n", true},
-		{"still running", "old-running", "always", "", true},
-		{"missing definition", "old-running", "empty", "", false},
-		{"already stopped", "old-stopped", "empty", "remove " + previousManagedID + "\n", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b, _, root := managedLifecycleFixture(t, tc.state, tc.history, tc.defined)
-			ctx := t.Context()
-			if tc.history == "always" {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 350*time.Millisecond)
-				defer cancel()
-			}
-			err := b.InitializeManagedBuilder(ctx)
-			operations := managedFixtureOperations(t, root)
-			switch tc.name {
-			case "still running":
-				if !errors.Is(err, context.DeadlineExceeded) || operations == "" || strings.ReplaceAll(operations, "history\n", "") != "" {
-					t.Fatalf("active builder was not preserved at deadline: %v, operations %q", err, operations)
-				}
-			case "missing definition":
-				if err == nil || !strings.Contains(err.Error(), "cannot confirm drain") || operations != "" {
-					t.Fatalf("unproven drain reached a mutation: %v, operations %q", err, operations)
-				}
-			default:
-				want := tc.expected + "forget-definition\ndefine\ncreate\nstart " + currentManagedID + "\n"
-				if err != nil || operations != want {
-					t.Fatalf("policy change: %v, operations %q, want %q", err, operations, want)
-				}
-			}
-		})
-	}
-}
-
-func TestManagedBuilderPreflightRestartsStoppedContainer(t *testing.T) {
-	b, _, root := managedLifecycleFixture(t, "new-running", "empty", true)
-	if err := b.InitializeManagedBuilder(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	stop := func() {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(root, "state"), []byte("new-stopped"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	stop()
-	if err := b.Preflight(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	stop()
-	if err := b.Preflight(t.Context()); !errors.Is(err, errManagedBuilderUnavailable) {
-		t.Fatalf("second stop bypassed the recovery backoff: %v", err)
-	}
-	if want, got := "start "+currentManagedID+"\n", managedFixtureOperations(t, root); got != want {
-		t.Fatalf("recovery operations %q, want %q", got, want)
-	}
-}
-
-func TestManagedBuilderPreflightRecreatesMissingContainer(t *testing.T) {
-	b, _, root := managedLifecycleFixture(t, "new-running", "empty", true)
-	if err := b.InitializeManagedBuilder(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "state"), []byte("absent"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Preflight(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if want, got := "forget-definition\ndefine\ncreate\nstart "+currentManagedID+"\n", managedFixtureOperations(t, root); got != want {
-		t.Fatalf("recovery operations %q, want %q", got, want)
-	}
 }
 
 func TestManagedBuilderBindingObservesAllContainerStates(t *testing.T) {

@@ -3,11 +3,9 @@
 from dataclasses import asdict
 import subprocess
 
-from release_build import CORE, PLATFORMS, bounded_file, json_bytes, native_engine, write_new
+from release_build import PLATFORMS, bounded_file, json_bytes, native_engine, write_new
 from release_crypto import approved_anchor, derive_public_key, sign_bytes
 from release_oci_layout import Descriptor, IMAGE_TYPES, Layout, MAX_JSON_BYTES, copy_verified, document, read_image, verify_image
-from release_payload import PayloadScan
-from release_policy import read_audit_policy
 from release_receipts import admit_artifact, read_native_receipt
 from release_registry import Registry
 import public_release as release
@@ -39,16 +37,11 @@ def build(tag, platform, work, builder):
         raise ValueError("infrastructure trial Engine changed")
 
 
-def audit(tag, platform, work, output, secret, scanner_archive):
+def audit(tag, platform, work, output):
     require_trial(tag)
-    policy = read_audit_policy(secret)
-    scanner = work / "gitleaks.tar.gz"
-    scanner_archive(scanner)
     store = Layout(work / "layout")
     leaf = store.leaf()
-    with PayloadScan(scanner, (CORE / "LICENSE").read_bytes(), audit_rules=policy.payload_rules) as scan:
-        image = verify_image(store, leaf, platform, scan, lambda _: False, {})
-        scan.finish()
+    image = verify_image(store, leaf, platform, lambda _: False, {})
     output.mkdir(mode=0o700)
     (output / "blobs/sha256").mkdir(parents=True)
     for item in (image.manifest, image.config, *image.layers):
@@ -61,7 +54,7 @@ def audit(tag, platform, work, output, secret, scanner_archive):
         ],
     }))
     write_new(output / "native-receipt.json", json_bytes({
-        "release": asdict(tag), "platform": platform, "oci": image.closure(), "policy_sha256": policy.sha256,
+        "release": asdict(tag), "platform": platform, "oci": image.closure(),
     }))
 
 

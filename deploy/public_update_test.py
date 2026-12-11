@@ -280,7 +280,7 @@ class PublicCutoverTest(unittest.TestCase):
         operation.begin = Mock(side_effect=lambda *_: setattr(operation, 'intent', self.intent))
         with patch('public_update.published_images'), patch('public_update.record_release', return_value=self.graph_b), \
              patch('public_update.preserve_bundle'), patch.object(updater, 'verify_compose'), \
-             patch.object(updater, 'prepare_buildkit_image'), patch.object(updater, 'probe_preflight'):
+             patch.object(updater, 'probe_preflight'):
             with self.assertRaises(TypeError):
                 operation.update(self.graph_b['version'])
         operation.return_without_write.assert_called_once_with()

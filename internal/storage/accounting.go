@@ -40,7 +40,7 @@ func (s *Snapshot) Accounting() *DiskAccounting {
 			images = category.Bytes != nil || s.Engine.ImageStore == ImageStoreContainerd && s.Images.LayersBytes != nil
 		case CategoryBuildCache:
 			cache = category.Bytes != nil
-		case CategoryDatabase, CategoryLogs:
+		case CategoryToolUnits, CategoryDatabase, CategoryLogs:
 			// These also depend on other sources. Keep their individual states.
 		default:
 			continue
