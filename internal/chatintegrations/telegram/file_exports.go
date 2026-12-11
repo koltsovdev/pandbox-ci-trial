@@ -46,6 +46,11 @@ type fileRefusal struct {
 	text string
 }
 
+type filePublication struct {
+	seq  uint64
+	part textPart
+}
+
 func (s *Service) fileWorker(ownerID string) *worker {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,17 +137,48 @@ func (s *outputSink) sendFileExport(ctx context.Context, current conversation.Co
 	if size > session.MaxUploadBytes {
 		return fileExportResult(errFileExportSize)
 	}
+	pending := &s.activity().file
+	if pending.seq != event.Seq {
+		*pending = filePublication{seq: event.Seq}
+	}
+	if pending.part.terminal() {
+		return pending.part.result
+	}
 	author := s.worker.outputAuthorLine(current, event)
-	caption := fitText(author.prefix()+"Shared a file.", fileCaptionLimit)
-	err := s.room.pacer.WritePrepared(ctx, func(ctx context.Context) (delivery.PreparedWrite, error) {
-		return s.prepareFileExport(ctx, *ref, name, caption, size, author.entities(), event.Role)
-	})
-	return fileExportResult(s.worker.observeChatMigration(s.room.id, err))
+	entities := author.entities()
+	caption := fitText(author.prefix()+"Shared a file.", fileCaptionLimit-len(possibleDuplicatePrefix))
+	marked := pending.part.state == textPartUncertain || s.isRetainedHead(event.Seq)
+	if marked {
+		caption = possibleDuplicatePrefix + caption
+		entities = shiftDuplicateEntities(entities)
+	}
+	prepare := func(preparation context.Context) (delivery.PreparedWrite, error) {
+		return s.prepareFileExport(preparation, ctx, *ref, name, caption, size, entities, event.Role)
+	}
+	write := s.room.pacer.WritePrepared
+	preparation := ctx
+	if marked {
+		var cancel context.CancelFunc
+		preparation, cancel = context.WithTimeout(ctx, filePreparationTime+requestTimeout)
+		defer cancel()
+		write = s.room.pacer.AttemptPrepared
+	}
+	err := write(preparation, prepare)
+	result := fileExportResult(s.worker.observeChatMigration(s.room.id, err))
+	if errors.Is(result.Err, conversation.ErrChatFileGone) {
+		// The exact export cannot be retried. Keep the existing visible
+		// missing-file notice, including after a lost provider reply.
+		return result
+	}
+	if !result.Permanent || errors.Is(result.Err, errDocumentPayloadRefused) {
+		result = s.finishMarkedCreate(event.Seq, marked, result)
+	}
+	return pending.part.observe(result, true)
 }
 
-func (s *outputSink) prepareFileExport(ctx context.Context, ref conversation.FileExportRef, name, caption string, size int64, entities []agentTextEntity, role conversation.Role) (delivery.PreparedWrite, error) {
+func (s *outputSink) prepareFileExport(preparation, dispatch context.Context, ref conversation.FileExportRef, name, caption string, size int64, entities []agentTextEntity, role conversation.Role) (delivery.PreparedWrite, error) {
 	var write delivery.PreparedWrite
-	prepare, cancel := context.WithTimeout(ctx, filePreparationTime)
+	prepare, cancel := context.WithTimeout(preparation, filePreparationTime)
 	defer cancel()
 	if err := s.fileAuthority(prepare); err != nil {
 		return write, err
@@ -165,8 +201,8 @@ func (s *outputSink) prepareFileExport(ctx context.Context, ref conversation.Fil
 		return write, errFileReadTemporary
 	}
 	write.Send = func() error {
-		return s.worker.botPacer.Attempt(ctx, s.fileAuthority, func(ctx context.Context) error {
-			posted, err := s.worker.client.sendDocument(ctx, s.room.id, name, caption, data, entities...)
+		return s.worker.botPacer.Attempt(preparation, s.fileAuthority, func(context.Context) error {
+			posted, err := s.worker.client.sendDocument(dispatch, s.room.id, name, caption, data, entities...)
 			if err == nil {
 				s.rememberAgentPost(posted.ID, role)
 			}

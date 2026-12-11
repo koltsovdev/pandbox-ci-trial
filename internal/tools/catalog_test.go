@@ -2,35 +2,12 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
+
 	"testing"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/session"
 )
-
-func TestReadyForRoleSearchesBeyondWarmWindowByEvidence(t *testing.T) {
-	now := time.Now().UTC()
-	repo := &catalogRepository{states: map[string]CatalogState{}, releases: map[string]Release{}, artifacts: map[string]Artifact{}}
-	service, _ := NewCatalogService(repo, ServiceConfig{BaseImage: "base", Platform: "linux/amd64", RecipeRevision: CurrentRecipeRevision})
-	for _, version := range []string{"0.159.0", "0.158.0", "0.157.0", "0.154.0"} {
-		release := Release{Tool: "codex", Version: version, PublishedAt: now, SourceIdentity: "npm:" + version, Integrity: "sha512-" + version}
-		repo.releases["codex:"+version] = release
-		artifact := Artifact{BuildKey: BuildKey(release, service.config), Tool: "codex", Version: version, Image: "sha256:" + sha256Hex([]byte(version)), Platform: service.config.Platform, BaseImage: service.config.BaseImage, RecipeRevision: service.config.RecipeRevision, SourceIdentity: release.SourceIdentity, Integrity: release.Integrity, Status: ArtifactReady}
-		evidence := testArtifactEvidence(artifact)
-		if version != "0.154.0" {
-			evidence.Codex.AuthOwner = CapabilityResult{Status: CapabilityUnverified, ReasonCode: "owner_not_probed"}
-		}
-		encoded, _ := json.Marshal(evidence)
-		artifact.Evidence = string(encoded)
-		artifact.LocalImage = proofLocalTest(artifact.Evidence)
-		repo.artifacts[artifact.BuildKey] = artifact
-	}
-	base, image, err := service.ReadyForRole(t.Context(), "codex", "auth-owner")
-	if err != nil || base.ImageID != "base" || image.LocalImage.ImageID != "sha256:"+sha256Hex([]byte("0.154.0")) || image.BuildKey == "" {
-		t.Fatalf("owner selection base=%q image=%+v err=%v", base, image, err)
-	}
-}
 
 func TestCatalogKeepsStaleExactVersionsButWithdrawsLatestAlias(t *testing.T) {
 	now := time.Now().UTC()

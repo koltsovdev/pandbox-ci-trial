@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,12 @@ type outputRecovery struct {
 type blockedOutput struct {
 	seq   uint64
 	class string
+}
+
+const deliveryProofAttempts = 2
+
+func (r *outputRecovery) deliveryBlocked() bool {
+	return r != nil && r.blocked.Load() != nil
 }
 
 type outputAccessEpisode struct {
@@ -153,10 +160,64 @@ func (r *outputRecovery) recordBlocked(w *worker, blocked *delivery.Blocked) {
 	if previous == nil || previous.seq != blocked.Seq {
 		r.logged = make(map[string]bool)
 	}
-	if !r.logged[class] {
-		r.logged[class] = true
+	operation, reason, status := providerFailure(blocked.Err)
+	if operation == "" {
+		operation = "deliver_event"
+		if blocked.Outcome == delivery.Delivered {
+			operation = "save_checkpoint"
+		}
+	}
+	episode := class + "/" + operation + "/" + reason
+	if !r.logged[episode] {
+		r.logged[episode] = true
 		w.service.deps.Logger.Warn("Mattermost output is waiting to deliver a conversation event",
-			"channel", r.link.ChannelID, "event_seq", blocked.Seq, "class", class)
+			"channel", r.link.ChannelID, "event_seq", blocked.Seq, "class", class,
+			"operation", operation, "reason_code", reason, "http_status", status)
+	}
+}
+
+type providerWarning struct {
+	operation string
+	reason    string
+	status    int
+}
+
+func (w *providerWarning) log(logger *slog.Logger, message, channel, fallbackOperation string, err error) {
+	operation, reason, status := providerFailure(err)
+	if operation == "" {
+		operation = fallbackOperation
+	}
+	state := providerWarning{operation, reason, status}
+	if state == *w {
+		return
+	}
+	*w = state
+	logger.Warn(message, "channel_id", channel, "operation", operation, "reason_code", reason, "http_status", status)
+}
+
+func providerFailure(err error) (operation, reason string, status int) {
+	var call operationError
+	var proof postProofUnavailable
+	var httpStatus statusError
+	switch {
+	case errors.As(err, &call):
+		operation = call.operation
+	case errors.As(err, &proof):
+		operation = "read_channel_posts"
+	}
+	switch {
+	case errors.As(err, &httpStatus):
+		return operation, "http_status", int(httpStatus)
+	case errors.Is(err, errRequestTimeout) || errors.Is(err, context.DeadlineExceeded):
+		return operation, "timeout", 0
+	case errors.Is(err, errTransport):
+		return operation, "transport", 0
+	case errors.Is(err, errResponse) || errors.Is(err, errInputPage):
+		return operation, "response_read", 0
+	case errors.Is(err, errDeliveryProofWindow):
+		return operation, "incomplete_history", 0
+	default:
+		return operation, "unavailable", 0
 	}
 }
 
@@ -249,6 +310,15 @@ func (w *worker) runOutput(ctx context.Context, replay delivery.Reader, checkpoi
 		}
 		if blocked.Seq != failedSeq {
 			failedSeq, failures = blocked.Seq, 0
+		}
+		var proof postProofUnavailable
+		if blocked.Seq == recovery.writes.seq && !recovery.writes.markedRecovery && errors.As(blocked.Err, &proof) {
+			recovery.writes.proofFailures++
+			if recovery.writes.proofFailures >= deliveryProofAttempts || errors.Is(proof, errDeliveryProofWindow) {
+				recovery.writes.markedRecovery = true
+				w.service.deps.Logger.Warn("Mattermost will retry unproven output with a possible duplicate mark",
+					"channel", recovery.link.ChannelID, "event_seq", blocked.Seq)
+			}
 		}
 		recovery.recordBlocked(w, blocked)
 		failures = min(failures+1, 6)
