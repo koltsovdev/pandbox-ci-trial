@@ -1,8 +1,14 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { VoiceController } from "./voiceController";
+import type { VoiceSnapshot } from "./voiceTypes";
 
-export function useVoiceSnapshot(controller: VoiceController) {
-  return useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+const noVoiceSnapshot = () => undefined;
+const noVoiceSubscription = () => () => {};
+
+export function useVoiceSnapshot(controller: VoiceController): VoiceSnapshot;
+export function useVoiceSnapshot(controller?: VoiceController): VoiceSnapshot | undefined;
+export function useVoiceSnapshot(controller?: VoiceController) {
+  return useSyncExternalStore(controller?.subscribe ?? noVoiceSubscription, controller?.getSnapshot ?? noVoiceSnapshot);
 }
 
 function elapsedLabel(milliseconds: number) {

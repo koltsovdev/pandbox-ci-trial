@@ -2,12 +2,8 @@ package docker
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/containerd/errdefs"
@@ -76,7 +72,21 @@ type imagePullEngine interface {
 	ImagePull(context.Context, string, client.ImagePullOptions) (client.ImagePullResponse, error)
 }
 
-func (r *Runtime) EnsureImage(ctx context.Context, image, platform string) (value string, err error) {
+// EnsureImage pulls anonymously on a cache miss.
+func (r *Runtime) EnsureImage(ctx context.Context, image, platform string) (string, error) {
+	return r.ensureImage(ctx, image, platform, true, RegistryCredentials{})
+}
+
+// EnsureImageWithCredentials uses the given credentials only on a cache miss.
+func (r *Runtime) EnsureImageWithCredentials(ctx context.Context, image, platform string, credentials RegistryCredentials) (string, error) {
+	return r.ensureImage(ctx, image, platform, true, credentials)
+}
+
+func (r *Runtime) EnsureCachedImage(ctx context.Context, image, platform string) (string, error) {
+	return r.ensureImage(ctx, image, platform, false, RegistryCredentials{})
+}
+
+func (r *Runtime) ensureImage(ctx context.Context, image, platform string, allowPull bool, credentials RegistryCredentials) (value string, err error) {
 	ctx, wrap := providerAttempt(ctx)
 	defer func() { err = wrap(err) }()
 	if err := r.checkMutation(ctx); err != nil {
@@ -96,17 +106,20 @@ func (r *Runtime) EnsureImage(ctx context.Context, image, platform string) (valu
 	}
 	if result, inspectErr := r.inspectRunnableImage(ctx, image); inspectErr == nil && result.ID != "" {
 		if result.Os != parts[0] || result.Architecture != parts[1] {
-			return "", fmt.Errorf("cached image platform differs from frozen environment: %w", errdefs.ErrInvalidArgument)
+			return "", fmt.Errorf("%w: %w", appRuntime.ErrCachedImagePlatform, errdefs.ErrInvalidArgument)
 		}
 		return result.ID, nil
 	} else if inspectErr != nil && !errdefs.IsNotFound(inspectErr) {
 		return "", inspectErr
 	}
+	if !allowPull {
+		return "", &appRuntime.ProvisioningFault{Reason: appRuntime.ServiceImagePrefetchMissing}
+	}
 	puller, ok := r.engine.(imagePullEngine)
 	if !ok {
 		return "", errors.New("docker image pull is unavailable")
 	}
-	authorization, err := registryAuthForImage(named)
+	authorization, err := credentials.authorization(named)
 	if err != nil {
 		return "", err
 	}
@@ -129,46 +142,4 @@ func (r *Runtime) EnsureImage(ctx context.Context, image, platform string) (valu
 		return "", fmt.Errorf("pulled image identity or platform could not be verified: %w", errdefs.ErrInvalidArgument)
 	}
 	return result.ID, nil
-}
-
-func registryAuthForImage(named reference.Named) (string, error) {
-	configDirectory := strings.TrimSpace(os.Getenv("DOCKER_CONFIG"))
-	if configDirectory == "" {
-		return "", nil
-	}
-	encoded, err := os.ReadFile(filepath.Join(configDirectory, "config.json"))
-	if err != nil {
-		return "", fmt.Errorf("read managed registry credentials: %w", err)
-	}
-	var config struct {
-		Auths map[string]json.RawMessage `json:"auths"`
-	}
-	if err := json.Unmarshal(encoded, &config); err != nil {
-		return "", errors.New("managed registry credentials are invalid")
-	}
-	host := reference.Domain(named)
-	var credentials json.RawMessage
-	for key, value := range config.Auths {
-		trimmed := strings.TrimPrefix(strings.TrimPrefix(key, "https://"), "http://")
-		if strings.TrimSuffix(trimmed, "/v1/") == host || strings.TrimSuffix(trimmed, "/") == host {
-			credentials = value
-			break
-		}
-	}
-	if len(credentials) == 0 {
-		if host == "docker.io" {
-			return "", nil
-		}
-		return "", fmt.Errorf("managed registry credentials do not cover %s", host)
-	}
-	var auth map[string]any
-	if err := json.Unmarshal(credentials, &auth); err != nil {
-		return "", errors.New("managed registry credential entry is invalid")
-	}
-	auth["serveraddress"] = host
-	serialized, err := json.Marshal(auth)
-	if err != nil {
-		return "", err
-	}
-	return base64.URLEncoding.EncodeToString(serialized), nil
 }

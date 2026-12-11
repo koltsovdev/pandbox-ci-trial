@@ -7,7 +7,7 @@ export const VOICE_PRIVACY_NOTE = "Audio is sent to OpenAI with your API key.";
 
 export type VoiceAvailability =
   | { enabled: true; mimeType: string; reason: "" }
-  | { enabled: false; mimeType: ""; reason: string };
+  | { enabled: false; mimeType: ""; reason: string; needsSetup?: true };
 
 type Environment = {
   isSecureContext: boolean;
@@ -30,7 +30,7 @@ export function voiceAvailability(
 ): VoiceAvailability {
   // Without a key the button stays inactive and never asks for the microphone.
   if (!openaiConnected)
-    return { enabled: false, mimeType: "", reason: "Connect OpenAI in Settings to use voice input" };
+    return { enabled: false, mimeType: "", reason: "Connect OpenAI in Settings to use voice input", needsSetup: true };
   if (!environment.isSecureContext)
     return { enabled: false, mimeType: "", reason: "Voice input needs HTTPS" };
   const supported = environment.MediaRecorder?.isTypeSupported;

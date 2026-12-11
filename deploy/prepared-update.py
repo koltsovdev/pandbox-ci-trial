@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 import time
 
-from release import ReleaseExpectation, BUILDKIT_IMAGE, COMPONENTS, atomic_json, assets, digest, manifest, verify
+from release import ReleaseExpectation, COMPONENTS, atomic_json, assets, digest, manifest, verify
 from coordination import deployment_lease, exclusive_lease_held, state_root
 from desktop_binds import (DESKTOP_SOCKET_ALIAS, DOCKER_SOCKET, SocketAliasProof, canonical_source, desktop_source,
                            local_desktop, normalize_worker_binds)
@@ -782,16 +782,6 @@ def release_images(engine, value, installation=None, producer=None, *, prefer_lo
     return images
 
 
-def prepare_buildkit_image(engine, platform):
-    try:
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    except CommandFailure:
-        engine.call(['pull', '--platform', platform, BUILDKIT_IMAGE], timeout=60)
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    if item['Os'] + '/' + item['Architecture'] != platform or BUILDKIT_IMAGE not in item.get('RepoDigests', []):
-        raise Refusal('pinned BuildKit platform or digest mismatch')
-
-
 def baseline_release(engine, installation, settings, root):
     inventory = observe(engine, installation)
     values = environment(inventory['pandbox'])
@@ -1482,11 +1472,6 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
         verify_running(engine, installation, settings, desired, probe_volume=probe_volume)
         return 'already_current'
     candidate_deadline = engine.deadline - ROLLBACK_SECONDS
-    require_cutover_time(candidate_deadline)
-    # Prefetch before the smoke while the old release is still running.
-    # The rollback reserve stays out of reach even on a cold pull.
-    with bounded_deadline(engine, candidate_deadline):
-        prepare_buildkit_image(engine, installation['platform'])
     require_cutover_time(candidate_deadline)
     # The old release is still running. Give preflight a separate, bounded
     # window, then ensure that the whole rollback reserve still fits.

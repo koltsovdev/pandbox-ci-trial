@@ -1,0 +1,19 @@
+.ui-drop-overlay {
+  position: absolute;
+  inset: .5rem;
+  z-index: 5;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: .55rem;
+  padding: 1rem;
+  border: 2px dashed var(--color-accent);
+  border-radius: .75rem;
+  color: var(--color-text);
+  background: color-mix(in srgb, var(--color-accent) 15%, color-mix(in srgb, var(--color-input) 70%, transparent));
+  font-size: 1.1rem;
+  font-weight: 750;
+  text-align: center;
+  pointer-events: none;
+}
+.ui-drop-overlay > svg { width: 2rem; height: 2rem; color: var(--color-accent); }

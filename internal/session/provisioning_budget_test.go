@@ -380,8 +380,11 @@ func TestProvisioningPartialServicesCleanupWithoutWorkspace(t *testing.T) {
 		t.Fatal("finished cleanup overwrote the original terminal outcome")
 	}
 }
+
+// An unready service has its own bound. Past it, that service alone is
+// settled as failed, still not Ready, and the sandbox goes on.
 func TestProvisioningHealthHasIndependentDeadline(t *testing.T) {
-	c, repo, r, now := budgetFixture(t)
+	c, _, r, now := budgetFixture(t)
 	r.ready = false
 	record, _ := c.DriveAccepted(context.Background(), "budget")
 	if record.Lifecycle.Provision.Step != StepObserveService {
@@ -391,13 +394,18 @@ func TestProvisioningHealthHasIndependentDeadline(t *testing.T) {
 		*now = now.Add(2 * time.Second)
 		record, _ = c.DriveAccepted(context.Background(), "budget")
 	}
-	if record.Status != StateProvisioning {
+	if record.Status != StateProvisioning || record.Lifecycle.Provision.Step != StepObserveService {
 		t.Fatal("pending reads charged as mutations")
 	}
 	*now = record.Lifecycle.Provision.StepStartedAt.Add(2 * time.Minute)
 	record, _ = c.DriveAccepted(context.Background(), "budget")
-	if record.Status != StateFailed || record.Lifecycle.Retry.Reason != "service_health_timeout" || repo.records["budget"].ContainerID != "" {
-		t.Fatal("health wait is unbounded")
+	step := record.Lifecycle.Provision.Spec.ServiceSteps[0]
+	if record.Status == StateFailed || step.Ready || step.Health != "degraded" || step.StartFailure == nil ||
+		step.StartFailure.Stage != ServiceNotReady || step.StartFailure.ReasonCode != "service_health_timeout" {
+		t.Fatalf("health bound: status=%s step=%+v failure=%+v", record.Status, step, step.StartFailure)
+	}
+	if serviceStartStep(record.Lifecycle.Provision.Step) {
+		t.Fatalf("provisioning stayed on the service: %s", record.Lifecycle.Provision.Step)
 	}
 }
 func TestProvisioningUnknownCleanupHoldsNamespace(t *testing.T) {
