@@ -192,8 +192,27 @@ func TestProfilePreparationFailureCarriesSafeMiseFacts(t *testing.T) {
 	}
 }
 
+func TestProfileLockFailureLogsHTTPStatusWithoutCommandOutput(t *testing.T) {
+	command := LocalMiseCommand{Binary: writeMiseFixture(t, t.TempDir(),
+		"#!/bin/sh\nprintf 'HTTP status 429 https://example.invalid/?token=raw-stderr-sentinel\n' >&2\nexit 1\n", 0o700)}
+	_, err := command.Lock(t.Context(), []byte("[tools]\n\"core:python\" = \"3.15.2\"\n"), "linux/arm64")
+	attrs := profilePreparationFailureLogAttrs(err)
+	facts := map[string]any{}
+	for i := 0; i+1 < len(attrs); i += 2 {
+		facts[attrs[i].(string)] = attrs[i+1]
+	}
+	for key, want := range map[string]any{"mise_stage": "lock", "mise_failure_kind": miseFailureUpstream, "http_status": 429, "exit_code": 1} {
+		if facts[key] != want {
+			t.Fatalf("lock failure fact %q = %v, want %v", key, facts[key], want)
+		}
+	}
+	if logged := fmt.Sprint(err, attrs); strings.Contains(logged, "raw-stderr-sentinel") || strings.Contains(logged, "example.invalid") {
+		t.Fatalf("profile failure diagnostics included command output: %s", logged)
+	}
+}
+
 func TestUnsupportedPythonProfileFailureLogsOnlySelectionFacts(t *testing.T) {
-	err := &ClassifiedError{Class: FailureConfiguration, Code: "tool_version_unsupported", Stage: "freezing_inputs", Message: "The selected Python version is not available for this workspace platform.", Err: &MiseCommandError{Stage: "lock", Backend: "core:python", Kind: miseFailureUnsupported, Version: "3.13.0", TargetPlatform: "linux/amd64", Err: errors.New("raw upstream response")}}
+	err := &ClassifiedError{Class: FailureConfiguration, Code: "tool_version_unsupported", Stage: "freezing_inputs", Message: "The selected Python version is not available for this workspace platform.", Err: &MiseCommandError{Stage: "lock", Backend: "core:python", Kind: miseFailureUnsupported, Version: "3.13.0", TargetPlatform: "linux/amd64", LockIssue: "checksum_missing", Err: errors.New("raw upstream response")}}
 	attrs := profilePreparationFailureLogAttrs(err)
 	facts := map[string]any{}
 	for i := 0; i+1 < len(attrs); i += 2 {
@@ -202,7 +221,7 @@ func TestUnsupportedPythonProfileFailureLogsOnlySelectionFacts(t *testing.T) {
 			facts[key] = attrs[i+1]
 		}
 	}
-	for key, want := range map[string]any{"error_code": "tool_version_unsupported", "backend": "core:python", "mise_stage": "lock", "selected_version": "3.13.0", "target_platform": "linux/amd64"} {
+	for key, want := range map[string]any{"error_code": "tool_version_unsupported", "backend": "core:python", "mise_stage": "lock", "selected_version": "3.13.0", "target_platform": "linux/amd64", "mise_failure_kind": miseFailureUnsupported, "mise_lock_issue": "checksum_missing"} {
 		if facts[key] != want {
 			t.Fatalf("safe selection fact %q = %v, want %v; all=%v", key, facts[key], want, facts)
 		}

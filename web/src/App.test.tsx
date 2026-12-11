@@ -116,6 +116,29 @@ it("expires process samples by wall-clock time without inventing zeroes", () => 
   ).toEqual([]);
 });
 
+it("keeps 30 second PID samples continuous and gaps missed samples and runtime changes", () => {
+  const start = Date.parse("2026-09-15T12:00:00Z");
+  const sample = (seconds: number, current: number, incarnation = "runtime-a") => ({
+    sandbox_id: "sandbox",
+    container_id: "container",
+    runtime_incarnation: incarnation,
+    observed_at: new Date(start + seconds * 1_000).toISOString(),
+    pids_current: current,
+    pids_max: 512,
+    pids_unlimited: false,
+  });
+  const chart = pidChartData([
+    sample(0, 10),
+    sample(30, 20),
+    sample(60, 30),
+    sample(120, 40),
+    sample(150, 50, "runtime-b"),
+  ]);
+  expect(chart.map(({ time, Processes }) => [(time - start) / 1_000, Processes])).toEqual([
+    [0, 10], [30, 20], [60, 30], [90, null], [120, 40], [135, null], [150, 50],
+  ]);
+});
+
 function showMFASettings() {
   const manage = screen.getByText("Manage", { exact: true });
   if (!manage.closest("details")?.open) fireEvent.click(manage);
@@ -1327,6 +1350,52 @@ describe("App sandbox and tab UX", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("replays the same headless creation after a lost reply and reload", async () => {
+    const requests: { key: string | null; body: BodyInit | null | undefined }[] = [];
+    const sandboxes = new Map<string, { session_id: string; id: string }>();
+    const session = { id: "bbbbbbbbbbbbbbbbbbbbbbbb", title: "Recovered API session", status: "ready", launch_mode: "headless",
+      capabilities: ["codex"], created_at: new Date().toISOString() };
+    const kind = { kind: "codex", model: "gpt-fixture", effort: "low" };
+    vi.stubGlobal("fetch", authenticatedFetch(async (path, init) => {
+      if (path === "/api/v1/integrations") return jsonResponse({ integrations: { gitlab: false, codex_connection: {
+        can_launch: true, state: "connected", generation: "fixture", revision: 1, fresh_for_ms: 120_000,
+      } } });
+      if (path === "/v1/agents") return jsonResponse({ agents: { codex: { can_launch: true, label: "Codex",
+        models: [{ id: kind.model, label: "Fixture", supports_effort: true }], efforts: [{ id: kind.effort, label: "Low" }] } } });
+      if (path === "/v1/conversations" && init?.method === "POST") {
+        const key = new Headers(init.headers).get("Idempotency-Key");
+        requests.push({ key, body: init.body });
+        if (!key) throw new Error("Missing key");
+        if (!sandboxes.has(key)) {
+          sandboxes.set(key, { session_id: session.id, id: "conversation" });
+          throw new TypeError("Accepted response was lost");
+        }
+        return jsonResponse({ conversation: sandboxes.get(key) }, 202);
+      }
+      if (path === `/v1/sessions/${session.id}`) return jsonResponse({ session });
+      if (path === `/v1/sessions/${session.id}/conversations`) return jsonResponse({ current: null, conversations: [] });
+    }));
+    const beforeReload = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New session/ }));
+    const dialog = await screen.findByRole("dialog", { name: "New sandbox" });
+    expect(await within(dialog).findByRole("combobox", { name: "Model" })).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create sandbox" }));
+    await screen.findByText("Checking creation status…");
+    expect(loadPending("owner")).toMatchObject({ key: requests[0].key, headless: kind, requestDispatched: true });
+    beforeReload.unmount();
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: session.title })).toBeVisible();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(JSON.parse(String(requests[0].body))).toMatchObject({
+      profile_id: "default", participants: [{ role: "primary", agent: kind }],
+    });
+    expect(vi.mocked(fetch).mock.calls.filter(([path, init]) => path === "/v1/sessions" && init?.method === "POST")).toHaveLength(0);
+    expect(sandboxes.size).toBe(1);
+    expect(loadPending("owner")).toBeNull();
+  });
+
   it("correlates workspace acceptance before the POST reply with local cancellation", async () => {
     const events: any[] = [];
     let submission: any;
@@ -1619,8 +1688,8 @@ describe("App sandbox and tab UX", () => {
       ]),
     );
     render(<App />);
-    expect(await screen.findByRole("button", { name: /Codex/ })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /Codex/ }));
+    const nav = within(await screen.findByRole("navigation", { name: "Sessions" }));
+    fireEvent.click(await nav.findByRole("button", { name: /Codex/ }));
     expect(await screen.findByLabelText("Codex terminal")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /^Terminal: Open$/ }));
     expect(await screen.findByLabelText("Terminal terminal")).toBeVisible();
@@ -1843,14 +1912,15 @@ describe("App sandbox and tab UX", () => {
       }),
     );
     render(<App />);
+    const sessions = within(await screen.findByRole("navigation", { name: "Sessions" }));
     // Text waits: each role query walks 50 more Tab buttons on every
     // attempt. Role and name are asserted once the Tab exists.
-    await screen.findByText("Live terminal");
-    expect(screen.getByRole("button", { name: /Live terminal/ })).toBeVisible();
+    await sessions.findByText("Live terminal");
+    expect(sessions.getByRole("button", { name: /Live terminal/ })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Group by sandbox" }));
     fireEvent.click(screen.getByRole("button", { name: "Load more tabs" }));
-    await screen.findByText("Older terminal");
-    expect(screen.getByRole("button", { name: /Older terminal/ })).toBeVisible();
+    await sessions.findByText("Older terminal");
+    expect(sessions.getByRole("button", { name: /Older terminal/ })).toBeVisible();
   });
 
   it("treats a legacy null Tab collection as empty without hiding healthy Sandboxes", async () => {
@@ -2724,7 +2794,8 @@ it.each(["stopping", "blocked", "stopped"])(
     }
     if (stage === "stopped") expect(screen.getByText(/Containers are stopped and data is preserved/)).toBeVisible();
     expect(screen.queryByText("terminal", { exact: true })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Delete sandbox" }));
+    fireEvent.click(screen.getByRole("heading", { level: 1 }).querySelector('button')!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete sandbox" }));
     const dialog = await screen.findByRole("dialog", { name: "Delete sandbox?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(requests.some(item => item.startsWith("DELETE ") || item.includes("/close-check"))).toBe(false);

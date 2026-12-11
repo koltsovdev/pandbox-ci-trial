@@ -1,6 +1,7 @@
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
 import { VoiceController, type VoiceTarget } from "./voiceController";
+import type { VoiceDependencies } from "./voiceTypes";
 
 export class FakeTrack {
   stopped = false;
@@ -25,7 +26,11 @@ export class FakeRecorder {
   }
 }
 
-export function harness(options: { transcribe?: (audio: Blob) => Promise<{ text: string }>; startFails?: boolean } = {}) {
+export function harness(options: {
+  transcribe?: (audio: Blob) => Promise<{ text: string }>;
+  startFails?: boolean;
+  openLevel?: VoiceDependencies["openLevel"];
+} = {}) {
   const recorders: FakeRecorder[] = [];
   const streams: FakeTrack[][] = [];
   let grant: (stream: MediaStream) => void = () => {};
@@ -40,6 +45,7 @@ export function harness(options: { transcribe?: (audio: Blob) => Promise<{ text:
       recorders.push(recorder);
       return recorder as unknown as MediaRecorder;
     },
+    openLevel: options.openLevel,
     transcribe,
     now: () => 1_000,
   });

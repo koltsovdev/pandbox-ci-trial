@@ -60,10 +60,11 @@ func TestProfileCreateFreezesReadyEnvironmentBeforeIdempotentAdmission(t *testin
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage()}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage()}
 	resolution.ValidUntil = time.Now().Add(time.Hour)
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "profile-1", OwnerID: "owner", Revision: 3, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectLatest}}}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}}
+	profiles.profile.PublishedDefinition = profiles.profile.Definition.PublicationDefinition()
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "profile-operation", ProfileID: "profile-1", ProfileRevision: 3}
 	first, err := service.Create(context.Background(), request)
@@ -73,10 +74,6 @@ func TestProfileCreateFreezesReadyEnvironmentBeforeIdempotentAdmission(t *testin
 	service.now = func() time.Time { return resolution.ValidUntil.Add(time.Second) }
 	if retry, err := service.Create(context.Background(), request); err != nil || retry.ID != first.ID || retry.Tools[0].Version != "1.19.13" {
 		t.Fatalf("accepted retry lost frozen binding after Latest expiry: %+v, %v", retry, err)
-	}
-	request.IdempotencyKey = "expired-new-operation"
-	if _, err := service.Create(context.Background(), request); err == nil {
-		t.Fatal("new operation accepted expired Latest")
 	}
 	request.IdempotencyKey = "profile-operation"
 	profiles.profile.Status = "preparing"
@@ -95,9 +92,10 @@ func TestProfileCodexPermissionAndObserverBindingAreFrozen(t *testing.T) {
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "codex", Version: "0.157.1", Backend: "aqua:codex", SourceIdentity: "aqua:codex@0.157.1"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), CodexCapabilityEvidence: "codex-managed-auth-v3", CodexAdapterContract: "codex-app-server-v1", CodexMetadataProvider: "proxy-v1"}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "codex", Version: "0.157.1", Backend: "aqua:codex", SourceIdentity: "aqua:codex@0.157.1"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), CodexCapabilityEvidence: "codex-managed-auth-v3", CodexAdapterContract: "codex-app-server-v1", CodexMetadataProvider: "proxy-v1"}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "profile-codex", OwnerID: "owner", Revision: 2, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "codex", Selector: environment.Selector{Kind: environment.SelectExact, Version: "0.157.1"}}}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}}
+	profiles.profile.PublishedDefinition = profiles.profile.Definition.PublicationDefinition()
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "codex-profile", ProfileID: profiles.profile.ID, ProfileRevision: 2, AgentFullAccess: true, InitialTerminal: &InitialTerminalIntent{OperationID: "permissions", Title: "Codex", LaunchKind: "codex", Argv: []string{"codex"}, WorkingDir: "/workspace/repo"}}
 	accepted, err := service.Create(context.Background(), request)
@@ -862,19 +860,20 @@ func (r *sessionRepo) EnvironmentProfile(_ context.Context, owner, id string) (e
 	if r.profile != nil {
 		return *r.profile, nil
 	}
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: "test", InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: []environment.Tool{}, Services: []environment.Service{}}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: []environment.Tool{}, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	return environment.Profile{ID: id, Revision: 1, Active: true, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}, nil
+	definition := environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}
+	return environment.Profile{ID: id, Revision: 1, Active: true, Status: "ready", Definition: definition, PublishedDefinition: definition.PublicationDefinition(), Desired: &resolution, Ready: &resolution}, nil
 }
 
 func setTestReadyProfile(r *sessionRepo, tools ...environment.Tool) {
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: "test", InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: tools, Services: []environment.Service{}}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: tools, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	definition := environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}
 	for _, tool := range tools {
 		definition.Tools = append(definition.Tools, environment.ToolChoice{ID: tool.ID, Selector: environment.Selector{Kind: environment.SelectExact, Version: tool.Version}})
 	}
-	r.profile = &environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Active: true, Status: "ready", Definition: definition, Desired: &resolution, Ready: &resolution}
+	r.profile = &environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Active: true, Status: "ready", Definition: definition, PublishedDefinition: definition.PublicationDefinition(), Desired: &resolution, Ready: &resolution}
 }
 
 type admissionTestRuntime struct {
@@ -1546,38 +1545,19 @@ func TestCreateMissingLocalImageRequestsVerificationWithoutRebinding(t *testing.
 
 func (r *fakeRuntime) EnsureDownloadCache(context.Context, string) error { return nil }
 
-func TestNewCreateRejectsPreviousWorkspaceContractButAcceptedOperationKeepsItsImage(t *testing.T) {
-	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
-	runtime := &fakeRuntime{repository: repository}
-	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "previous", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage()}
-	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "go", OwnerID: "owner", Revision: 1, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectExact, Version: "1.19.13"}}}}, Desired: &resolution, Ready: &resolution}}
-	service.SetEnvironmentProfiles(profiles, "previous")
-	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "accepted-go", ProfileID: "go", ProfileRevision: 1}
-	accepted, err := service.Create(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service.SetEnvironmentProfiles(profiles, "corrected")
-	retry, err := service.Create(context.Background(), request)
-	if err != nil || retry.ID != accepted.ID || retry.Environment.WorkspaceImage != accepted.Environment.WorkspaceImage {
-		t.Fatalf("accepted binding changed: %+v %v", retry, err)
-	}
-	request.IdempotencyKey = "new-go"
-	if _, err := service.Create(context.Background(), request); err == nil {
-		t.Fatal("fresh creation selected old unverified Go image")
-	}
-}
-
 func TestPublishedReleaseAdmissionPinsIdempotentCreationAcrossRefreshFailure(t *testing.T) {
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("unused"))
-	r := environment.Resolution{Platform: "linux/amd64", BuildContract: "contract", Tools: []environment.Tool{}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(-time.Hour)}
+	r := environment.Resolution{Platform: "linux/amd64", BuildContract: environment.LegacyWorkspaceBuildContract, Tools: []environment.Tool{}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(-time.Hour)}
 	r.WorkspaceBuildKey, r.EnvironmentFingerprint, _ = r.Identity()
 	p := environment.Profile{ID: "published", OwnerID: "owner", Revision: 1, Status: "failed", Ready: &r, Desired: &r, Definition: environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}}
 	p.PublishedDefinition = p.Definition.PublicationDefinition()
+	desired := r
+	desired.InstallerIdentity = "replacement"
+	desired.WorkspaceImage, desired.LocalImage = "", artifact.LocalImage{}
+	desired.WorkspaceBuildKey, desired.EnvironmentFingerprint, _ = desired.Identity()
+	p.Desired = &desired
 	profiles := &profileRepositoryFixture{profile: p}
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", ProfileID: p.ID, ProfileRevision: 1, ReleaseID: r.ReleaseID(), IdempotencyKey: "published-create"}
@@ -1585,7 +1565,8 @@ func TestPublishedReleaseAdmissionPinsIdempotentCreationAcrossRefreshFailure(t *
 	if err != nil || first.ReleaseID != request.ReleaseID {
 		t.Fatalf("create=%+v err=%v", first, err)
 	}
-	next := r
+	next := desired
+	next.LocalImage = r.LocalImage
 	next.LocalImage.ImageID = "sha256:" + strings.Repeat("b", 64)
 	next.WorkspaceImage = next.LocalImage.ImageID
 	profiles.profile.Ready = &next

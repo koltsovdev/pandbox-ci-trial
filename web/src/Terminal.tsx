@@ -6,6 +6,7 @@ import {
   useReducer,
   useRef,
   useState,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { Terminal as XTerm, type ITerminalOptions } from "@xterm/xterm";
@@ -28,10 +29,9 @@ import {
 } from "./terminalAdapter";
 import { newIdentity } from "./identity";
 import { automaticNetworkDelay } from "./workspaceStream";
+import { attachmentPath, filesFromTransfer, guardFileNavigation, isFileTransfer } from "./attachmentFiles";
 import {
-  filesFromTransfer,
   inspectImage,
-  isFileTransfer,
   MAX_BATCH_FILES,
   MAX_PENDING_BYTES,
 } from "./terminalImages";
@@ -40,6 +40,8 @@ import { TerminalInputActions } from "./TerminalInputActions";
 import { attachTerminalTextSelection } from "./terminalTextSelection";
 import { readTerminalPresentation } from "./terminalPalette";
 import { useOwnerTheme } from "./features/account/OwnerThemeProvider";
+import { DropOverlay } from "./ui/DropOverlay";
+import { PaperclipIcon } from "./WorkspaceIcons";
 import { VoiceControl } from "./features/voice/VoiceControl";
 import type { VoiceController, VoiceTarget } from "./features/voice/voiceController";
 import { voiceAvailability } from "./features/voice/voiceSupport";
@@ -104,6 +106,7 @@ export function Terminal({
   onDisplayReady,
   allowImages = true,
   actionsTargetId,
+  preserveFocusWithin,
   voice,
 }: {
   terminalId?: string;
@@ -114,6 +117,7 @@ export function Terminal({
   onDisplayReady?: () => void;
   allowImages?: boolean;
   actionsTargetId?: string;
+  preserveFocusWithin?: RefObject<HTMLElement | null>;
   /** Voice input; passed for live agent terminals only. */
   voice?: TerminalVoice;
 }) {
@@ -183,7 +187,7 @@ export function Terminal({
       terminal,
       container.current,
     );
-    terminal.focus();
+    if (!preserveFocusWithin?.current?.contains(document.activeElement)) terminal.focus();
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const clientKey = `pandbox.terminal-client.${terminalId}`;
     let clientId: string = newIdentity();
@@ -434,7 +438,7 @@ export function Terminal({
             } finally {
               uploads.delete(controller);
             }
-            const expected = `/workspace/attachments/${image.storageName}`;
+            const expected = attachmentPath(image.storageName);
             if (response.path !== expected)
               throw new Error(
                 "The upload returned an unexpected attachment path.",
@@ -1279,15 +1283,10 @@ export function Terminal({
     document.addEventListener("visibilitychange", resumeReconnect);
     const windowBlur = () => revokeAutomaticPaste();
     window.addEventListener("blur", windowBlur);
-    const blockFileNavigation = (event: globalThis.DragEvent) => {
-      if (allowImages && isFileTransfer(event.dataTransfer))
-        event.preventDefault();
-    };
+    const releaseFileNavigation = allowImages ? guardFileNavigation() : undefined;
     const clearDrag = (event: globalThis.DragEvent) => {
       if (!event.relatedTarget) setDropActive(false);
     };
-    window.addEventListener("dragover", blockFileNavigation);
-    window.addEventListener("drop", blockFileNavigation);
     window.addEventListener("dragleave", clearDrag);
     window.addEventListener("dragend", clearDrag);
     const readyTimer = window.setInterval(() => {
@@ -1306,8 +1305,7 @@ export function Terminal({
       window.clearInterval(readyTimer);
       pickerDialogOpen.current = false;
       pickerTarget.current = null;
-      window.removeEventListener("dragover", blockFileNavigation);
-      window.removeEventListener("drop", blockFileNavigation);
+      releaseFileNavigation?.();
       window.removeEventListener("dragleave", clearDrag);
       window.removeEventListener("dragend", clearDrag);
       window.removeEventListener("blur", windowBlur);
@@ -1330,7 +1328,7 @@ export function Terminal({
       terminal.dispose();
       xterm.current = null;
     };
-  }, [terminalId, output === undefined, allowImages]);
+  }, [terminalId, output === undefined, allowImages, preserveFocusWithin]);
   useEffect(() => {
     if (!xterm.current || output === undefined) return;
     if (output.length < renderedOutput.current) {
@@ -1472,9 +1470,7 @@ export function Terminal({
       )}
       <div className="terminal-viewport">
         <div className="terminal" ref={container} aria-label={ariaLabel} />
-        {dropActive && (
-          <div className="terminal-drop-overlay">Drop images to attach</div>
-        )}
+        {dropActive && <DropOverlay label="Drop images to attach" icon={<PaperclipIcon aria-hidden="true" />} />}
       </div>
       {resource &&
         allowImages &&

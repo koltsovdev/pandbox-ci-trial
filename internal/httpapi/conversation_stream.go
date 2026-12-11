@@ -32,8 +32,6 @@ type ConversationService interface {
 	Stop(context.Context, string, string) (conversation.Conversation, error)
 	Events(context.Context, string, string, uint64, int) ([]conversation.Event, <-chan struct{}, conversation.Conversation, error)
 	ReleaseWaiter(string, <-chan struct{})
-	Settings(context.Context, string) (conversation.Settings, error)
-	SaveSettings(context.Context, string, conversation.Settings, int64) (conversation.Settings, error)
 	RecentConfigurations(ctx context.Context, ownerID string) ([]conversation.RecentConfiguration, error)
 }
 

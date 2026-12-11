@@ -264,11 +264,15 @@ func catalogHTTPFailure(response *http.Response, key ComponentCatalogKey, page i
 	case 404:
 		code = "invalid_metadata"
 	}
-	delay := time.Duration(0)
-	if seconds, err := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
-		delay = time.Duration(seconds) * time.Second
-	} else if date, err := http.ParseTime(response.Header.Get("Retry-After")); err == nil {
-		delay = time.Until(date)
+	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Code: code, Stage: "discovery", Page: page, HTTPStatus: status, Retryable: retry, RetryAfter: retryAfter(response.Header.Get("Retry-After"), time.Now()), Message: "The version provider rejected the refresh. Saved versions remain available."}, Err: fmt.Errorf("HTTP %d", status)}
+}
+
+func retryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
 	}
-	return &ProviderError{Failure: CatalogFailure{Provider: key.Source, Code: code, Stage: "discovery", Page: page, HTTPStatus: status, Retryable: retry, RetryAfter: delay, Message: "The version provider rejected the refresh. Saved versions remain available."}, Err: fmt.Errorf("HTTP %d", status)}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
 }

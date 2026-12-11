@@ -3,11 +3,10 @@ package mongodb
 import (
 	"context"
 	"errors"
-	"fmt"
+
 	"slices"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -41,7 +40,7 @@ func (s *Store) bootstrapDefaultEnvironmentProfile(ctx context.Context) error {
 	// The newest Default component marks the upgrade as already requested: the
 	// target (pending candidate or live definition) carries it, so a restart
 	// does not restart an upgrade whose candidate is still being verified.
-	if slices.ContainsFunc(current.TargetDefinition().Tools, func(tool environment.ToolChoice) bool { return tool.ID == "github-cli" }) {
+	if slices.ContainsFunc(current.TargetDefinition().Tools, func(tool environment.ToolChoice) bool { return tool.ID == "python" }) {
 		return nil
 	}
 	// A concurrent Manager that applied the same upgrade wins the revision CAS.
@@ -63,7 +62,7 @@ func editTarget(current environment.Profile, definition environment.Definition) 
 		return "pending_definition", false
 	case current.Definition.PublicationDefinition() == components:
 		return "definition", false
-	case current.Ready != nil && current.PublishedDefinition == current.Definition.PublicationDefinition():
+	case current.PublishedComposition() != nil || current.Ready != nil && current.PublishedDefinition == current.Definition.PublicationDefinition():
 		return "pending_definition", true
 	default:
 		return "definition", true
@@ -71,7 +70,7 @@ func editTarget(current environment.Profile, definition environment.Definition) 
 }
 
 // preparationFields belong to the target being prepared; a new target clears them.
-var preparationFields = []string{"desired", "frozen_input", "work", "retry_identity", "retry_catalog_generations", "retry_work_fence", "retry_artifact_generation", "retry_fingerprint"}
+var preparationFields = []string{"desired", "frozen_input", "unit_desired", "work", "retry_identity", "retry_catalog_generations", "retry_work_fence", "retry_artifact_generation", "retry_fingerprint", "preparation_requested_at", "preparation_retry_at"}
 
 func restartPreparation(set, unset bson.M) {
 	set["status"], set["failure"], set["retry_requested"] = "preparing", "", false
@@ -96,6 +95,10 @@ func definitionEdit(current environment.Profile, definition environment.Definiti
 	set[field] = definition
 	if restart {
 		restartPreparation(set, unset)
+		if current.ID != environment.DefaultProfileID {
+			set["preparation_requested_at"] = now.UTC()
+			delete(unset, "preparation_requested_at")
+		}
 		if field == "definition" {
 			unset["pending_definition"] = ""
 		}
@@ -110,6 +113,12 @@ func fencePublication(filter bson.M, current environment.Profile) {
 	filter["published_definition"] = current.PublishedDefinition
 	if current.PublishedDefinition == "" {
 		filter["published_definition"] = bson.M{"$exists": false}
+	}
+	if current.UnitReady == nil {
+		filter["unit_ready"] = bson.M{"$exists": false}
+	} else {
+		filter["unit_ready.resolved_at"] = current.UnitReady.ResolvedAt
+		filter["unit_ready.environment_fingerprint"] = current.UnitReady.EnvironmentFingerprint
 	}
 }
 
@@ -132,6 +141,10 @@ func (s *Store) CreateEnvironmentProfile(ctx context.Context, profile environmen
 	profile.Status = "preparing"
 	profile.Desired, profile.Ready = nil, nil
 	profile.Failure = ""
+	profile.PreparationRequestedAt = profile.CreatedAt.UTC()
+	if profile.PreparationRequestedAt.IsZero() {
+		profile.PreparationRequestedAt = time.Now().UTC()
+	}
 	_, err = s.profileCollection().InsertOne(ctx, profile)
 	if mongo.IsDuplicateKeyError(err) {
 		return environment.ErrProfileNameTaken
@@ -166,13 +179,19 @@ func (s *Store) ListEnvironmentProfiles(ctx context.Context, ownerID string) ([]
 }
 
 func (s *Store) ListDesiredEnvironmentProfiles(ctx context.Context) ([]environment.Profile, error) {
-	cursor, err := s.profileCollection().Find(ctx, bson.M{"active": true}, options.Find().SetSort(bson.D{{Key: "work.updated_at", Value: 1}, {Key: "_id", Value: 1}}))
+	cursor, err := s.profileCollection().Find(ctx, bson.M{"active": true})
 	if err != nil {
 		return nil, err
 	}
 	defer cursor.Close(ctx)
 	profiles := []environment.Profile{}
-	return profiles, cursor.All(ctx, &profiles)
+	if err := cursor.All(ctx, &profiles); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(profiles, func(a, b environment.Profile) int {
+		return a.PreparationOrder().Compare(b.PreparationOrder())
+	})
+	return profiles, nil
 }
 
 // VisitActiveEnvironmentProfilesByWorkspaceBuild reads only the current
@@ -285,176 +304,18 @@ func (s *Store) ArchiveEnvironmentProfileCAS(ctx context.Context, ownerID, id st
 	return nil
 }
 
-func (s *Store) SetEnvironmentDesiredCAS(ctx context.Context, id string, revision int64, resolution environment.Resolution, now time.Time) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
+func fenceEnvironmentRetryIntent(filter bson.M, current environment.Profile) {
+	filter["retry_sequence"] = current.RetrySequence
+	if current.RetrySequence == 0 {
+		// Zero-valued fields are omitted by the current Profile BSON schema.
+		filter["retry_sequence"] = bson.M{"$in": bson.A{int64(0), nil}}
 	}
-	buildKey, fingerprint, err := resolution.Identity()
-	if err != nil {
-		return false, err
-	}
-	if resolution.WorkspaceBuildKey != buildKey || resolution.EnvironmentFingerprint != fingerprint {
-		return false, fmt.Errorf("environment resolution identity mismatch")
-	}
-	if resolution.ResolvedAt.IsZero() {
-		return false, errors.New("environment discovery time is missing")
-	}
-	var current environment.Profile
-	err = s.profileCollection().FindOne(ctx, bson.M{"_id": id, "revision": revision, "active": true}).Decode(&current)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if (current.Desired == nil) != (resolution.ObservedDesiredAt == nil) || current.Desired != nil && (!current.Desired.ResolvedAt.Equal(resolution.ObservedDesiredAt.UTC().Truncate(time.Millisecond)) || current.Desired.EnvironmentFingerprint != resolution.ObservedDesiredFingerprint || !current.Desired.ValidUntil.Equal(resolution.ObservedDesiredValidUntil.UTC().Truncate(time.Millisecond))) {
-		return false, nil
-	}
-	if current.Desired != nil && current.Desired.EnvironmentFingerprint == fingerprint && current.Desired.ValidUntil.Equal(resolution.ValidUntil) {
-		return true, nil
-	}
-	filter := bson.M{"_id": id, "revision": revision, "active": true}
-	if resolution.ObservedDesiredAt == nil {
-		filter["desired"] = bson.M{"$exists": false}
+	if current.RetryRequested {
+		filter["retry_requested"] = true
 	} else {
-		filter["desired.resolved_at"] = resolution.ObservedDesiredAt.UTC()
-		filter["desired.environment_fingerprint"] = resolution.ObservedDesiredFingerprint
-		filter["desired.valid_until"] = resolution.ObservedDesiredValidUntil.UTC()
-		if resolution.ObservedDesiredValidUntil.IsZero() {
-			filter["desired.valid_until"] = bson.M{"$exists": false}
-		}
+		filter["retry_requested"] = bson.M{"$ne": true}
 	}
-
-	if resolution.PreparationOwner != "" {
-		filter["work.claimant"] = resolution.PreparationOwner
-		filter["work.fence"] = resolution.PreparationFence
-		filter["work.lease_until"] = bson.M{"$gt": now}
-		filter["work.deadline"] = bson.M{"$gt": now}
-		filter["work.phase"] = "running"
-	}
-	status := "preparing"
-	if current.Desired != nil && current.Desired.EnvironmentFingerprint == fingerprint {
-		status = current.Status
-	}
-	set := bson.M{"desired": resolution, "status": status, "updated_at": now.UTC(), "failure": ""}
-	if len(resolution.FrozenInput) > 0 {
-		set["frozen_input"] = resolution.FrozenInput
-	}
-	publishingReady := false
-	result, err := s.profileCollection().UpdateOne(ctx, filter, bson.M{"$set": set, "$inc": bson.M{"state_revision": 1}})
-	if err != nil {
-		var stored environment.Profile
-		readErr := s.profileCollection().FindOne(ctx, bson.M{"_id": id, "revision": revision, "active": true}).Decode(&stored)
-		observed := stored.Desired
-		if publishingReady {
-			observed = stored.Ready
-		}
-		if readErr == nil && observed != nil && observed.EnvironmentFingerprint == resolution.EnvironmentFingerprint && observed.ResolvedAt.Equal(resolution.ResolvedAt.UTC().Truncate(time.Millisecond)) && observed.ValidUntil.Equal(resolution.ValidUntil.UTC().Truncate(time.Millisecond)) && (!publishingReady || stored.Status == "ready" && observed.WorkspaceImage == resolution.WorkspaceImage && observed.LocalImage == resolution.LocalImage) {
-			return true, nil
-		}
-	}
-	return err == nil && result.MatchedCount == 1, err
 }
-
-func (s *Store) CompleteEnvironmentResolutionCAS(ctx context.Context, id string, revision int64, fingerprint string, resolution environment.Resolution, now time.Time) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	buildKey, actualFingerprint, err := resolution.Identity()
-	if err != nil {
-		return false, err
-	}
-	if resolution.LocalImage.Validate() != nil || resolution.LocalImage.ImageID != resolution.WorkspaceImage || resolution.LocalImage.Platform != resolution.Platform || buildKey != resolution.WorkspaceBuildKey || actualFingerprint != fingerprint || resolution.EnvironmentFingerprint != fingerprint {
-		return false, errors.New("ready environment identity is incomplete")
-	}
-	if !resolution.ValidUntil.IsZero() && !now.Before(resolution.ValidUntil) {
-		return false, nil
-	}
-	filter := bson.M{"_id": id, "revision": revision, "desired.environment_fingerprint": fingerprint, "desired.resolved_at": resolution.ResolvedAt.UTC(), "active": true,
-		"$or": bson.A{bson.M{"ready.resolved_at": bson.M{"$lte": resolution.ResolvedAt.UTC()}}, bson.M{"ready.resolved_at": bson.M{"$exists": false}}}}
-	filter["desired.valid_until"] = resolution.ValidUntil.UTC()
-	if resolution.ValidUntil.IsZero() {
-		filter["desired.valid_until"] = bson.M{"$exists": false}
-	}
-	if resolution.PreparationOwner != "" {
-		filter["work.claimant"] = resolution.PreparationOwner
-		filter["work.fence"] = resolution.PreparationFence
-		filter["work.lease_until"] = bson.M{"$gt": now}
-		filter["work.deadline"] = bson.M{"$gt": now}
-		filter["work.phase"] = "running"
-	}
-	if resolution.PreparationTarget != "" {
-		probe := environment.ProbeRequest{Fingerprint: fingerprint,
-			Artifact: artifact.Ref{BuildKey: buildKey, LocalImage: resolution.LocalImage, Generation: resolution.ArtifactGeneration},
-		}
-		if resolution.PreparationOwner == "" || resolution.ArtifactGeneration <= 0 || resolution.PreparationTarget != probe.Target() {
-			return false, errors.New("environment confirmation does not match the publication")
-		}
-		filter["work.stage"] = environment.SandboxConfirmationWorkStage
-		filter["work.target"] = resolution.PreparationTarget
-	}
-	var current environment.Profile
-	if err := s.profileCollection().FindOne(ctx, bson.M{"_id": id, "revision": revision, "active": true}).Decode(&current); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return false, nil
-		}
-		return false, err
-	}
-	set := bson.M{"ready": resolution, "published_definition": current.TargetDefinition().PublicationDefinition(), "status": "ready", "updated_at": now.UTC(), "failure": ""}
-	update := bson.M{"$set": set, "$inc": bson.M{"state_revision": 1}}
-	unset := bson.M{}
-	if current.PendingDefinition != nil {
-		// Promotion is this one CAS. The revision advances so an editor opened
-		// on the previous revision cannot silently overwrite the new definition.
-		set["definition"] = *current.PendingDefinition
-		unset["pending_definition"] = ""
-		update["$inc"] = bson.M{"state_revision": 1, "revision": 1}
-	}
-	if resolution.PreparationOwner != "" {
-		// The claimed service step finishes in the same write: a restart after
-		// promotion cannot leave it fenced by the previous revision.
-		set["work.phase"], set["work.updated_at"] = "idle", now
-		unset["work.claimant"] = ""
-	}
-	if len(unset) > 0 {
-		update["$unset"] = unset
-	}
-	result, err := s.profileCollection().UpdateOne(ctx, filter, update)
-	if err != nil {
-		var stored environment.Profile
-		readErr := s.profileCollection().FindOne(ctx, bson.M{"_id": id, "active": true}).Decode(&stored)
-		observed := stored.Ready
-		if readErr == nil && (stored.Revision == revision || current.PendingDefinition != nil && stored.Revision == revision+1 && stored.PendingDefinition == nil) && observed != nil && observed.EnvironmentFingerprint == resolution.EnvironmentFingerprint && observed.ResolvedAt.Equal(resolution.ResolvedAt.UTC().Truncate(time.Millisecond)) && observed.ValidUntil.Equal(resolution.ValidUntil.UTC().Truncate(time.Millisecond)) && stored.Status == "ready" && observed.WorkspaceImage == resolution.WorkspaceImage && observed.LocalImage == resolution.LocalImage && observed.ArtifactGeneration == resolution.ArtifactGeneration {
-			return true, nil
-		}
-	}
-	return err == nil && result.MatchedCount == 1, err
-}
-
-func (s *Store) FailEnvironmentResolutionCAS(ctx context.Context, observed environment.Profile, reason string, now time.Time) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	if len(reason) > 2048 {
-		reason = reason[:2048]
-	}
-	filter := bson.M{"_id": observed.ID, "revision": observed.Revision, "active": true, "updated_at": observed.UpdatedAt.UTC(), "state_revision": bson.M{"$in": bson.A{observed.StateRevision, nil}}}
-	if observed.StateRevision != 0 {
-		filter["state_revision"] = observed.StateRevision
-	}
-	if observed.Desired != nil {
-		filter["desired.environment_fingerprint"] = observed.Desired.EnvironmentFingerprint
-		filter["desired.resolved_at"] = observed.Desired.ResolvedAt.UTC()
-	} else {
-		filter["desired"] = bson.M{"$exists": false}
-	}
-	// Failure belongs to candidate preparation. Never revoke a published release.
-	// An identical observation must not push the user's Retry cooldown forward.
-	filter["$or"] = bson.A{bson.M{"status": bson.M{"$ne": "failed"}}, bson.M{"failure": bson.M{"$ne": reason}}}
-	result, err := s.profileCollection().UpdateOne(ctx, filter, bson.M{"$set": bson.M{"status": "failed", "failure": reason, "updated_at": now.UTC()}, "$inc": bson.M{"state_revision": 1}})
-	return err == nil && result.MatchedCount == 1, err
-}
-
 func (s *Store) RequestEnvironmentRetryCAS(ctx context.Context, ownerID, id string, revision int64, expectedPreparation string, config tools.ServiceConfig, now time.Time) (environment.Profile, error) {
 	if err := s.checkMutation(); err != nil {
 		return environment.Profile{}, err
@@ -492,12 +353,14 @@ func (s *Store) RequestEnvironmentRetryCAS(ctx context.Context, ownerID, id stri
 	} else {
 		filter["work"] = bson.M{"$exists": false}
 	}
-	if current.Desired != nil {
+	if target := current.UnitDesired; target != nil && target.EnvironmentFingerprint == preparation.DesiredFingerprint {
+		filter["unit_desired.environment_fingerprint"] = target.EnvironmentFingerprint
+	} else if current.Desired != nil {
 		filter["desired.environment_fingerprint"] = current.Desired.EnvironmentFingerprint
 	} else {
 		filter["desired"] = bson.M{"$exists": false}
 	}
-	update := bson.M{"$set": bson.M{"retry_requested": true, "retry_identity": expectedPreparation, "retry_artifact_generation": preparation.ArtifactGeneration, "retry_fingerprint": preparation.DesiredFingerprint, "retry_catalog_generations": preparation.CatalogGenerations, "retry_work_fence": preparation.WorkFence, "status": "preparing", "failure": "", "updated_at": now.UTC()}, "$inc": bson.M{"retry_sequence": 1}}
+	update := bson.M{"$set": bson.M{"retry_requested": true, "retry_identity": expectedPreparation, "retry_artifact_generation": preparation.ArtifactGeneration, "retry_fingerprint": preparation.DesiredFingerprint, "retry_catalog_generations": preparation.CatalogGenerations, "retry_work_fence": preparation.WorkFence, "preparation_retry_at": now.UTC(), "updated_at": now.UTC()}, "$inc": bson.M{"retry_sequence": 1}}
 	var profile environment.Profile
 	err = s.profileCollection().FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&profile)
 	if err != nil {
@@ -516,18 +379,10 @@ func (s *Store) MarkEnvironmentRetryScheduledCAS(ctx context.Context, id string,
 	}
 	filter := bson.M{"_id": id, "revision": revision, "retry_sequence": sequence, "retry_requested": true, "active": true}
 	if fingerprint != "" {
-		filter["desired.environment_fingerprint"] = fingerprint
+		filter["$or"] = bson.A{bson.M{"desired.environment_fingerprint": fingerprint}, bson.M{"unit_desired.environment_fingerprint": fingerprint}}
 	} else {
 		filter["desired"] = bson.M{"$exists": false}
 	}
 	result, err := s.profileCollection().UpdateOne(ctx, filter, bson.M{"$set": bson.M{"retry_requested": false, "updated_at": now.UTC()}})
-	return err == nil && result.MatchedCount == 1, err
-}
-
-func (s *Store) ClearEnvironmentFrozenInputCAS(ctx context.Context, id string, revision int64, fingerprint string) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	result, err := s.profileCollection().UpdateOne(ctx, bson.M{"_id": id, "revision": revision, "desired.environment_fingerprint": fingerprint, "active": true}, bson.M{"$unset": bson.M{"frozen_input": ""}})
 	return err == nil && result.MatchedCount == 1, err
 }

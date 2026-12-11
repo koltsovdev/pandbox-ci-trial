@@ -169,6 +169,18 @@ func (api sessionAPI) delete(w http.ResponseWriter, r *http.Request, ownerID str
 
 type sessionHandler func(http.ResponseWriter, *http.Request, string)
 
+type requestAuthKindKey struct{}
+
+const (
+	authBrowser = "browser_cookie"
+	authService = "service_bearer"
+)
+
+func requestAuthKind(ctx context.Context) string {
+	kind, _ := ctx.Value(requestAuthKindKey{}).(string)
+	return kind
+}
+
 func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if authorization := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authorization, "Bearer ") {
@@ -180,7 +192,7 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "Valid service credentials are required")
 				return
 			}
-			next(w, r.WithContext(context.WithValue(r.Context(), repositoryAuthKindKey{}, repositoryService)), "owner")
+			next(w, r.WithContext(context.WithValue(r.Context(), requestAuthKindKey{}, authService)), "owner")
 			return
 		}
 		principal, err := api.auth.service.AuthenticatePrincipal(r.Context(), r)
@@ -194,8 +206,16 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 		}
 		requestCtx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
-		next(w, r.WithContext(context.WithValue(requestCtx, repositoryAuthKindKey{}, repositoryBrowser)), principal.Owner.ID)
+		next(w, r.WithContext(context.WithValue(requestCtx, requestAuthKindKey{}, authBrowser)), principal.Owner.ID)
 	}
+}
+
+func (api sessionAPI) writeOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if requestAuthKind(r.Context()) == authService || api.auth.validOrigin(r) {
+		return true
+	}
+	writeAPIError(w, http.StatusForbidden, "origin_forbidden", "Request origin is not trusted")
+	return false
 }
 
 func (api sessionAPI) list(w http.ResponseWriter, r *http.Request, ownerID string) {
