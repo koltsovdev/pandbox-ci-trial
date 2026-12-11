@@ -7,17 +7,3 @@
 }
 
 .session-summary-row .session-recap { margin: 0; }
-
-.recap-control {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .5rem;
-}
-
-.recap-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: .4rem;
-  font-size: .8rem;
-}

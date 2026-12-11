@@ -19,7 +19,7 @@ func (s *outputSink) sendCompact(ctx context.Context, current conversation.Conve
 	card.add("Trigger", notice.Trigger)
 	card.add("Model", notice.Model)
 	author := string(s.worker.outputAuthorLine(current, event))
-	content := plainAgentText(renderCard("", card))
+	content := cardAgentText("", card)
 	_, result := s.sendActivity(ctx, event.Role, &activityCard{body: content, author: author})
 	if result.Outcome == delivery.Delivered {
 		history.compacts.Remember(event.Role, notice.ID)

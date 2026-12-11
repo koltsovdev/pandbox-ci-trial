@@ -316,6 +316,9 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 	for _, access := range record.Lifecycle.Provision.Spec.Preparation.GitAccess {
 		dto.GitAccess = append(dto.GitAccess, appRuntime.ContextGitAccess{Source: access.Source, Host: access.Host, CLI: access.CLI})
 	}
+	if identity := record.Lifecycle.Provision.Spec.Preparation.GitIdentity; identity != nil {
+		dto.GitIdentity = &appRuntime.ContextGitIdentity{Name: identity.Name, Email: identity.Email}
+	}
 	if record.Environment != nil {
 		dto.Platform = record.Environment.Platform
 		for _, tool := range record.Environment.Tools {
@@ -343,6 +346,8 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 			if parsed, e := url.Parse(settings[variable]); e == nil {
 				endpoint = parsed.Host
 			}
+			// A snapshot taken when this context is published; a later retry
+			// or recovery does not rewrite it.
 			health := "not_observed"
 			observed := ""
 			for _, step := range record.Lifecycle.Provision.Spec.ServiceSteps {
@@ -350,6 +355,11 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 					health = step.Health
 					if !step.ObservedAt.IsZero() {
 						observed = step.ObservedAt.UTC().Format(time.RFC3339)
+					}
+				} else if step.ID == service.ID && failedAtStart(step) {
+					health = step.Health
+					if step.StartFailure != nil {
+						observed = step.StartFailure.At.UTC().Format(time.RFC3339)
 					}
 				}
 			}

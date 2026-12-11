@@ -17,7 +17,7 @@ func (h *harness) cancelReasons() []execution.CancelReason {
 
 func TestIdleStopAndUserStopCancelWithTheirOwnReason(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
+
 	h.clock.Add(61 * time.Minute)
 	h.onRunner(func(r *runner) { r.housekeeping() })
 	h.waitAgents(AgentIdle, AgentIdle)

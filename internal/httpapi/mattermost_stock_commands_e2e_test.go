@@ -104,6 +104,13 @@ func (f stockCommandClose) LoadTabClose(context.Context, string) (terminal.Close
 	return f.operation, nil
 }
 
+func (f stockCommandClose) CloseHeadlessAuthorized(ctx context.Context, owner, sandbox, key string, authorize func(context.Context) error) (terminal.CloseOperation, error) {
+	if err := authorize(ctx); err != nil {
+		return terminal.CloseOperation{}, err
+	}
+	return f.CloseHeadless(ctx, owner, sandbox, key)
+}
+
 func (f stockCommandClose) CloseHeadless(_ context.Context, owner, sandbox, key string) (terminal.CloseOperation, error) {
 	if owner != f.operation.OwnerID || sandbox != f.operation.SessionID || key == "" {
 		return terminal.CloseOperation{}, fmt.Errorf("unexpected close: owner=%q sandbox=%q key=%q", owner, sandbox, key)

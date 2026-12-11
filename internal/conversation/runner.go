@@ -8,9 +8,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/session"
 )
 
-// settingsTimeout bounds one read of the owner pair settings.
-const settingsTimeout = 5 * time.Second
-
 // runner owns one pair. Every state change runs on its goroutine, in the
 // order the commands arrive; readers and API calls only post commands.
 type runner struct {
@@ -21,9 +18,9 @@ type runner struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	live        [2]*liveAgent
-	settings    Settings
-	settingsAt  time.Time
+	live [2]*liveAgent
+	// admission measures the send command that runs now (admission_timing.go).
+	admission   *admissionTiming
 	provisionBy time.Time
 	// rateTimers wake a participant's pump when a partner message held by
 	// messages_per_minute may leave.
@@ -236,7 +233,7 @@ func (r *runner) snapshot() Conversation {
 	snapshot := r.confirmed.Clone()
 	snapshot.Unpublished = snapshot.EventSeq - min(r.storedSeq, snapshot.EventSeq)
 	if !snapshot.Status.Terminal() {
-		idle := r.currentSettings().IdleSeconds
+		idle := idleSeconds
 		snapshot.IdleSeconds = &idle
 	}
 	return snapshot
@@ -333,7 +330,7 @@ func (r *runner) run(recovered bool) {
 		select {
 		case fn := <-r.commands:
 			fn()
-			r.idleAtOnce()
+			r.afterTerminalInspection()
 		case <-poll.C:
 			if r.conv.Status == StatusProvisioning {
 				r.provision()
@@ -367,19 +364,4 @@ func (r *runner) unpersisted() bool {
 func (r *runner) settled() bool {
 	return r.fenced || (r.conv.Status.Terminal() && !r.unpersisted() && len(r.conv.Finished) == 0 && len(r.conv.FinishedOperations) == 0 &&
 		!r.conv.configurationOwed() && !r.conv.linksOwed())
-}
-
-func (r *runner) currentSettings() Settings {
-	if r.settingsAt.IsZero() || r.service.now().Sub(r.settingsAt) > settingsRefresh {
-		ctx, cancel := context.WithTimeout(r.ctx, settingsTimeout)
-		value, err := r.service.settings.LoadSettings(ctx, r.conv.OwnerID)
-		cancel()
-		if err == nil && value.Valid() {
-			r.settings = value
-		} else if !r.settings.Valid() {
-			r.settings = DefaultSettings()
-		}
-		r.settingsAt = r.service.now()
-	}
-	return r.settings
 }

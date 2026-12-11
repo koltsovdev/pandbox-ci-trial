@@ -31,7 +31,7 @@ func adoptableSandbox() session.Record {
 
 func TestRecoveredConversationPreservesAnExistingLaunchClaim(t *testing.T) {
 	repo := newMemoryRepository()
-	s := NewService(repo, nil, nil, nil, nil)
+	s := NewService(repo, nil, nil, nil)
 	defer s.cancel()
 	old := Conversation{ID: "canonical", OwnerID: "owner", IdempotencyKey: "original", SessionID: "sandbox", LaunchSession: "sandbox", Status: StatusStopped, Revision: 1}
 	reopened := Conversation{ID: "reopened", OwnerID: "owner", IdempotencyKey: "reopened", SessionID: "sandbox", OpenSession: "sandbox", Status: StatusActive, Revision: 1}

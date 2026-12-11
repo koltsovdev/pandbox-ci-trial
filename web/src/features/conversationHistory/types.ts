@@ -35,6 +35,7 @@ export type ConversationSnapshot = {
   session_id: string;
   status: "provisioning" | "active" | "stopping" | "stopped" | "failed";
   state_seq: number;
+  service_controlled?: boolean;
   participants: ConversationParticipant[];
 };
 
