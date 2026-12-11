@@ -6,7 +6,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/installation"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -38,9 +37,7 @@ func TestOwnerThemeCASAndRollback(t *testing.T) {
 	if _, err := store.SaveTimeZone(ctx, owner, 0, "Europe/Berlin"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SaveSettings(ctx, owner, conversation.DefaultSettings(), 0); err != nil {
-		t.Fatal(err)
-	}
+	pair := seedRetiredPairSettings(t, store, owner, 900)
 
 	// Exercise the exact independent time-zone write used before theme existed.
 	path := "time_zone_settings." + pairSettingsKey(owner)
@@ -74,7 +71,5 @@ func TestOwnerThemeCASAndRollback(t *testing.T) {
 	if got, err := store.LoadTimeZone(ctx, owner); err != nil || got.TimeZone != "UTC" || got.Revision != 2 {
 		t.Fatalf("time zone after saving theme = %+v: %v", got, err)
 	}
-	if got, err := store.LoadSettings(ctx, owner); err != nil || got.Revision != 1 {
-		t.Fatalf("Pair after saving theme = %+v: %v", got, err)
-	}
+	assertRetiredPairSettings(t, store, owner, pair)
 }

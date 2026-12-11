@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 )
 
 // confirmMemory makes sure the runner's memory is the stored state before
@@ -44,24 +45,43 @@ func (r *runner) sendMessage(request SendRequest, fingerprint string) (Message, 
 }
 
 func (r *runner) sendWithAdmission(request SendRequest, fingerprint string, admit func(MessagePayload) (Message, error)) (Message, error) {
-	if err := r.confirmMemory(); err != nil {
+	timing := r.admission
+	step := time.Now()
+	err := r.confirmMemory()
+	if timing != nil {
+		timing.confirm = since(step)
+		// A confirming save is not the admission's own.
+		timing.stateWrite, timing.publish, timing.wake = 0, 0, 0
+	}
+	if err != nil {
 		return Message{}, err
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, saveTimeout)
 	defer cancel()
 	for attempt := 0; attempt < 2; attempt++ {
-		if m, replayed, err := r.replayKey(ctx, request.IdempotencyKey, fingerprint, admit); replayed {
+		m, replayed, err := r.replayKey(ctx, request.IdempotencyKey, fingerprint, admit)
+		if replayed {
+			if timing != nil {
+				timing.kind = admissionReplay
+			}
 			return m, err
 		}
 		payload, err := r.newPayload(request, fingerprint)
 		if err != nil {
 			return Message{}, err
 		}
+		step = time.Now()
 		inserted, err := r.service.repository.InsertMessagePayload(ctx, payload)
+		if timing != nil {
+			timing.payloadInsert += since(step)
+		}
 		if err != nil {
 			return Message{}, ErrUnconfirmed
 		}
 		if inserted {
+			if timing != nil {
+				timing.kind, timing.messageID = admissionNew, payload.MessageID
+			}
 			return admit(payload)
 		}
 		// The key names a message stored meanwhile (an attempt whose answer
@@ -75,7 +95,11 @@ func (r *runner) sendWithAdmission(request SendRequest, fingerprint string, admi
 // admission saved, that payload admitted now, with the order and time of
 // now. replayed is false when the key names nothing yet.
 func (r *runner) replayKey(ctx context.Context, key, fingerprint string, admit func(MessagePayload) (Message, error)) (m Message, replayed bool, err error) {
+	step := time.Now()
 	command, err := r.service.repository.CommandByKey(ctx, r.conv.ID, key)
+	if r.admission != nil {
+		r.admission.keyLookup += since(step)
+	}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return Message{}, false, nil
@@ -114,7 +138,8 @@ func (r *runner) newPayload(request SendRequest, fingerprint string) (MessagePay
 		return MessagePayload{}, ErrUnconfirmed
 	}
 	return MessagePayload{ConversationID: r.conv.ID, MessageID: newMessageID(), Ref: ref, To: request.To, Delivery: request.Delivery,
-		Text: text, Files: files, IdempotencyKey: request.IdempotencyKey, Fingerprint: fingerprint, CreatedAt: r.now()}, nil
+		Text: text, Files: files, FromWeb: request.FromWeb, IdempotencyKey: request.IdempotencyKey, Fingerprint: fingerprint, ClientRef: request.ClientRef,
+		CreatedAt: r.now()}, nil
 }
 
 // payloadRefBytes is the size of a payload's random reference.
@@ -183,7 +208,7 @@ func (r *runner) admitWith(payload MessagePayload, register func()) (Message, er
 	}
 	r.conv.MessageSeq++
 	entry := InboxEntry{ID: payload.MessageID, To: payload.To, Seq: r.conv.MessageSeq, State: MessageAccepted, Revision: 1,
-		PayloadRef: payload.Ref, Delivery: payload.Delivery, Bytes: payload.size(), AcceptedAt: r.now()}
+		PayloadRef: payload.Ref, Delivery: payload.Delivery, ClientRef: payload.ClientRef, Bytes: payload.size(), AcceptedAt: r.now()}
 	r.conv.Inbox = append(r.conv.Inbox, entry)
 	// User input lets both agents write at the full rate again.
 	for index := range r.conv.Participants {
@@ -191,6 +216,12 @@ func (r *runner) admitWith(payload MessagePayload, register func()) (Message, er
 	}
 	r.touch()
 	data := map[string]any{"message_id": entry.ID, "to": string(entry.To), "text": payload.Text, "delivery": entry.Delivery}
+	if payload.FromWeb {
+		data["from_web"] = true
+	}
+	if payload.ClientRef != "" {
+		data["client_ref"] = payload.ClientRef
+	}
 	if files := attachmentData(payload.Files); files != nil {
 		data["attachments"] = files
 	}

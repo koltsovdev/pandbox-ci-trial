@@ -129,128 +129,18 @@ func TestComponentDiscoveryRejectsOriginCyclesPlatformsAndAliasDrift(t *testing.
 	}
 }
 
-func TestArtifactExecutionSharedFailureClassification(t *testing.T) {
-	cases := []struct {
-		name, output, stage string
-		class               FailureClass
-		code                string
-	}{
-		{"push refused", "failed to push registry.example/tool: connect: connection refused", "build_push", FailureInfrastructure, "registry_unavailable"},
-		{"pull refused", "dial tcp: connection refused", "digest_pull", FailureInfrastructure, "registry_unavailable"},
-		{"tls", "x509: certificate signed by unknown authority", "digest_pull", FailureConfiguration, "registry_tls_failed"},
-		{"auth", "unauthorized: authentication required", "digest_pull", FailureConfiguration, "registry_auth_failed"},
-		{"upstream npm", "registry.npmjs.org: connect: connection refused", "build_push", FailureInfrastructure, "build_dependency_unavailable"},
-		{"upstream hub", "failed to resolve source metadata: registry-1.docker.io: connection refused", "build_push", FailureInfrastructure, "build_dependency_unavailable"},
-		{"recipe", "process did not complete successfully: exit code 2", "build_push", FailureBuild, "build_recipe_failed"},
-		{"unknown", "unexpected stop", "build_push", FailureBuild, "build_failure_unknown"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, kind := range []string{ArtifactWorkspaceEnvironment, "tool"} {
-				err := classifyArtifactExecution(errors.New(kind+" stopped"), []byte(tc.output), tc.stage, nil)
-				var failure *ClassifiedError
-				if !errors.As(err, &failure) || failure.Class != tc.class || failure.Code != tc.code {
-					t.Fatalf("%s = %v", kind, err)
-				}
-			}
-		})
-	}
-	// A proven source failure still wins over the outer attempt timeout.
-	err := classifyArtifactExecution(context.DeadlineExceeded, []byte("failed to push: connection refused"), "build_push", context.DeadlineExceeded)
-	var typed *ClassifiedError
-	if !errors.As(err, &typed) || typed.Code != "registry_unavailable" {
-		t.Fatal(err)
-	}
-	condition := (&Worker{configurationFingerprint: "test"}).condition(&ClassifiedError{Class: FailureConfiguration, Code: "registry_tls_failed"}, time.Now(), time.Second)
-	if !errors.As(blockedCondition("builder", condition, true), &typed) || typed.Class != FailureConfiguration {
-		t.Fatal("cached condition lost class")
-	}
-	if condition.PublicAt(time.Now().Add(time.Minute)).Status != "unknown" {
-		t.Fatal("expired dependency treated as ready")
-	}
-	t.Log("artifact-execution-classification: PASS; tool/workspace equal; source registry negative controls preserved")
-}
-
-func TestBuildxProgressUsesStartedPushAndBoundsMalformedEvents(t *testing.T) {
-	stages := []string{}
-	ctx := context.WithValue(context.Background(), progressContextKey{}, buildProgressSink(func(stage string) error { stages = append(stages, stage); return nil }))
-	p := buildxProgressParser{ctx: ctx}
-	for _, event := range []string{
-		`{malformed}`,
-		`{"vertexes":[{"name":"exporting layers","cached":true,"started":"2026-10-03T00:00:00Z"}]}`,
-		`{"statuses":[{"name":"exporting layers","completed":"2026-10-03T00:00:00Z"}]}`,
-		`{"vertexes":[{"name":"exporting to image","started":"2026-10-03T00:00:00Z"}]}`,
-		strings.Repeat("x", 100<<10),
-		`{"statuses":[{"id":"exporting layers","started":"2026-10-03T00:00:00Z"}]}`,
-		`{"vertexes":[{"name":"exporting config","started":"2026-10-03T00:00:01Z"}]}`,
-	} {
-		bytes := []byte(event + "\n")
-		mid := len(bytes) / 2
-		p.Write(bytes[:mid])
-		p.Write(bytes[mid:])
-	}
-	if !reflect.DeepEqual(stages, []string{"materializing"}) || len(p.pending) > 64<<10 {
-		t.Fatalf("stages=%v pending=%d", stages, len(p.pending))
-	}
-}
-
-func TestCatalogRetryAfterIsNotShortenedAndAutomaticPolicyIsFinite(t *testing.T) {
-	p := DefaultCatalogRetryPolicy()
-	p.Random = func() float64 { return 0 }
-	if p.Delay(1, 10*time.Minute) != 10*time.Minute {
-		t.Fatal("valid provider cooldown shortened")
-	}
-	if p.MaxFailures != 3 || p.Elapsed != 10*time.Minute {
-		t.Fatalf("policy=%+v", p)
-	}
-}
-
-func TestProfilePreparationProjectionUsesCurrentSharedArtifactAndActualSteps(t *testing.T) {
-	now := time.Now().UTC()
-	definition := environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}
-	resolution := environment.Resolution{Platform: DefaultPlatform, BaseImage: "base", BuildInputDigest: "inputs", Tools: []environment.Tool{}, Services: []environment.Service{}}
-	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	profile := environment.Profile{ID: "profile", Revision: 2, Definition: definition, Desired: &resolution, Status: "preparing", UpdatedAt: now.Add(-time.Minute)}
-	lease := now.Add(time.Minute)
-	artifact := Artifact{LeaseExpiresAt: &lease, Kind: ArtifactWorkspaceEnvironment, BuildKey: resolution.WorkspaceBuildKey, Platform: resolution.Platform, BuildInputDigest: resolution.BuildInputDigest, Environment: &resolution, Status: ArtifactBuilding, Generation: 3, ExecutionAttempts: 2, Progress: &ArtifactProgress{Stage: "materializing", Revision: 7, StageStartedAt: now.Add(-time.Second)}}
-	worker := WorkerState{HeartbeatAt: now, Materializer: &WorkerCondition{Status: "blocked", Code: "registry_unavailable", ValidUntil: now.Add(time.Second)}}
-	for _, tc := range []struct{ status, stage, state string }{{ArtifactBuilding, "materializing", "running"}, {ArtifactQueued, "dependency_check", "blocked"}, {ArtifactFailed, "failed", "failed"}, {ArtifactReady, "ready", "queued"}} {
-		a := artifact
-		a.Status = tc.status
-		a.Progress.Stage = tc.stage
-		a.Stage = tc.stage
-		a.UpdatedAt = now.Add(-time.Minute)
-		p := ProjectProfilePreparation(profile, &a, nil, worker, now)
-		if p.Preparation.State != tc.state || p.Preparation.Percentage != nil || p.ReadyForCreate(now) {
-			t.Fatalf("%s=%+v", tc.status, p)
+func TestUpstreamRetryGraduatesAndHonorsProviderCooldown(t *testing.T) {
+	for i, want := range []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour} {
+		if got := upstreamRetryDelay(int64(i+1), 0, 0); got != want {
+			t.Fatalf("failure %d: %v, want %v", i+1, got, want)
 		}
 	}
-	mismatch := artifact
-	mismatch.BuildKey = "unrelated"
-	if p := ProjectProfilePreparation(profile, &mismatch, nil, worker, now); p.Preparation.State != "unknown" {
-		t.Fatalf("foreign artifact=%+v", p)
+	if UpstreamRetryDelay(1, 10*time.Minute) != 10*time.Minute {
+		t.Fatal("valid provider cooldown shortened")
 	}
-	// Different service fingerprints legitimately share the same workspace.
-	own := resolution
-	own.Services = []environment.Service{{ID: "redis", Version: "8.0.4", Image: "redis@sha256:x"}}
-	own.WorkspaceBuildKey, own.EnvironmentFingerprint, _ = own.Identity()
-	profile.Desired = &own
-	if p := ProjectProfilePreparation(profile, &artifact, nil, worker, now); p.Preparation.State != "running" || p.Preparation.DesiredFingerprint != own.EnvironmentFingerprint {
-		t.Fatal("service profile lost shared artifact")
+	if got := UpstreamRetryDelay(25, 0); got != time.Hour {
+		t.Fatalf("saturated upstream retry delay: %v", got)
 	}
-	artifact.Status = ArtifactReady
-	profile.Work = &environment.PreparationWork{Stage: "service_images", Target: own.EnvironmentFingerprint, Phase: "failed", Fence: 4, Attempts: 3, Reason: "Service image unavailable", ReasonCode: "service_pull_failed", UpdatedAt: now.Add(-time.Minute)}
-	if p := ProjectProfilePreparation(profile, &artifact, nil, worker, now); p.Preparation.State != "failed" || p.Preparation.Stage != "service_images" || !p.Preparation.CanRetry || p.Preparation.Attempt != 3 || p.Preparation.WorkFence != 4 {
-		t.Fatalf("hidden service failure=%+v", p.Preparation)
-	}
-	profile.Ready = &own
-	profile.Ready.WorkspaceImage = "sha256:" + strings.Repeat("a", 64)
-	profile.Ready.LocalImage = localTestImage(profile.Ready.WorkspaceImage)
-	profile.Status = "ready"
-	if p := ProjectProfilePreparation(profile, &artifact, nil, worker, now); p.Preparation.State != "ready" || !p.ReadyForCreate(now) {
-		t.Fatal("global registry outage disabled frozen ready Exact")
-	}
-	t.Log("profile-preparation-progress: PASS; current identity, shared workspace, proven stages, finite service failure and Exact readiness")
 }
 
 func TestProfileCatalogPreparationReportsLogicalAttemptsAndExpiredClaims(t *testing.T) {

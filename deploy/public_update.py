@@ -361,7 +361,6 @@ class Maintenance:
         self.restore_mongo_command(previous, self.installation['project_name'] + '-restore-preflight')
         probe_volume = updater.verify_compose(self.engine, self.installation, self.settings, graph, previous=previous)
         self.step = 'candidate_ipc'
-        updater.prepare_buildkit_image(self.engine, self.installation['platform'])
         updater.probe_preflight(self.engine, self.installation, self.settings, graph, probe_volume)
         prior_intent = self.intent
         try:

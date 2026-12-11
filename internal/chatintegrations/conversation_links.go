@@ -12,6 +12,7 @@ type ConversationIntegration string
 
 const (
 	IntegrationAPI        ConversationIntegration = "api"
+	IntegrationNone       ConversationIntegration = "none"
 	IntegrationMattermost ConversationIntegration = "mattermost"
 	IntegrationTelegram   ConversationIntegration = "telegram"
 	IntegrationUnknown    ConversationIntegration = "unknown"

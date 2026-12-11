@@ -11,9 +11,11 @@ import { EnvironmentSummary, startEditor, editorDirty, type Editor } from "../ne
 import { ProfileDialog } from "../new-sandbox/ProfileDialog";
 import { preparationStageLabel, PreparationStatus, ReleaseAttemptDetails, releaseAttempt, ReleaseStatus } from "../new-sandbox/PreparationStatus";
 import { metadata, profileComponentName } from "../new-sandbox/components";
+import { profileListOrder } from "../new-sandbox/profileOrdering";
 import { useEnvironmentProfiles } from "../new-sandbox/useEnvironmentProfiles";
 import { hasReleaseUpdate, preparationPercentage, updateLabels, updatedComponentVersions } from "./profileUpdate";
 import { buildPosition, ProfilesQueue } from "./ProfilesQueue";
+import { ServiceImageDetails, ServiceNotices } from "./serviceImages";
 import "./profiles.css";
 
 function useAnimatedProgress(percentage: number | null, identity?: string) {
@@ -82,12 +84,6 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
   const percentage = active ? preparationPercentage(profile.preparation) : null;
   const displayed = useAnimatedProgress(percentage, profile.preparation?.identity);
   const reason = profile.preparation?.reason?.trim() || profile.failure?.trim() || "Environment preparation could not be completed";
-  const status = update ? updateLabels[update]
-    : ready ? "Ready" : failed ? shortFailure(reason)
-    : !preparing ? "Not ready"
-    : state === "queued" ? "Queued"
-    : state === "retry_wait" ? "Waiting to retry preparation"
-    : "Preparing";
   const changes = update ? updatedComponentVersions(profile) : undefined;
   const target = profile.preparation?.desired_fingerprint ?? profile.desired?.environment_fingerprint;
   const preparation = profile.preparation;
@@ -95,8 +91,17 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
   const position = queue?.worker_state === "ready" && state === "queued" && waitingForImage && preparation?.profile_revision === profile.revision &&
     preparation.desired_fingerprint === profile.desired?.environment_fingerprint && profile.desired?.workspace_build_key
     ? queue.queue?.items.find(item => item.kind === "workspace_environment" && item.build_key === profile.desired?.workspace_build_key)?.position : undefined;
-  const waiting = state === "queued" && (position ? `Waiting for environment image · ${buildPosition(position)}`
-    : waitingForImage ? "Waiting for environment image" : preparationStageLabel(preparation?.stage) || "Preparing environment");
+  const source = state === "retry_wait" ? preparation?.source : undefined;
+  const status = source ? `Waiting for ${source}`
+    : position ? `Queued, ${buildPosition(position)}`
+    : preparation?.solving ? "Building environment"
+    : update ? updateLabels[update]
+    : ready ? "Ready" : failed ? shortFailure(reason)
+    : !preparing ? "Not ready"
+    : state === "queued" ? "Queued"
+    : state === "retry_wait" ? "Waiting to retry preparation"
+    : "Preparing";
+  const waiting = state === "queued" && (waitingForImage ? "Waiting for environment image" : preparationStageLabel(preparation?.stage) || "Preparing environment");
   const rebuilding = changes?.length === 0 && !profile.candidate
     && Boolean(target && target !== profile.ready?.environment_fingerprint);
   const descriptions = (changes ?? []).map(change => {
@@ -133,6 +138,7 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
           <h3><DisclosureTrigger ref={title} className="profile-list-title"
             expanded={expanded} controls={id + "-details"} aria-describedby={description}
             onClick={() => setExpanded(!expanded)}>{profile.name}</DisclosureTrigger></h3>
+          {profile.id === "default" && <span className="profile-system-mark">System</span>}
           {!failed && <span className="profile-list-state" hidden={ready && !update}>
             <span id={statusID} role={ready && !update ? undefined : "status"}>
               {status}
@@ -147,8 +153,9 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
         </div>}
         {summaryID && <p className="profile-update-summary" id={summaryID}>{summary.join(" · ")}</p>}
         {waitingID && <p className="profile-update-summary" id={waitingID}>{waiting}</p>}
-        {state === "retry_wait" && !(expanded && update) && preparation?.next_attempt_at &&
-          <p className="profile-update-summary">Next attempt at <DateTime value={preparation.next_attempt_at} style="time" seconds={false} /></p>}
+        {ready && <ServiceNotices profile={profile} onEdit={onEdit} />}
+        {state === "retry_wait" && !(expanded && (update || source)) && preparation?.next_attempt_at &&
+          <p className="profile-update-summary">{source ? "Next try at " : "Next attempt at "}<DateTime value={preparation.next_attempt_at} style="time" seconds={false} /></p>}
         {active && <progress className="profile-list-progress" aria-label={`${profile.name}: ${update ? "update" : "build"} progress`} max={100}
           value={displayed ?? undefined} aria-valuenow={percentage ?? undefined}
           aria-valuetext={percentage === null ? undefined : `${percentage}%`} />}
@@ -163,6 +170,7 @@ function ProfileRow({ profile, queue, onEdit, onRetry, titleRef }: {
         {update && <h4 className="profile-components-label">Current release</h4>}
         <EnvironmentSummary definition={profile.definition} resolution={profile.ready ?? profile.desired} layout="profile-row"
           label={update ? "Current release components" : undefined} />
+        {ready && <ServiceImageDetails profile={profile} />}
       </div>}
       <Button appearance="list" variant="inset-link" onClick={onEdit}>Edit</Button>
       {expanded && update && <ReleaseStatus profile={profile} details={{ changes: descriptions, rebuilding, attemptShown: Boolean(pausedID) }} />}
@@ -193,9 +201,15 @@ export function ProfilesPanel({onDirtyChange}: {onDirtyChange?: (dirty: boolean)
   }, [dirty, onDirtyChange]);
   const close = () => { setEditor(null); data.setError(""); };
   const current = data.profiles.find(profile => profile.id === editor?.base?.id);
-  const profiles = [...data.profiles].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true })
-    || a.id.localeCompare(b.id));
-  const notice = savedProfile && profiles.some(profile => profile.id === savedProfile.id) ? savedProfile.name : null;
+  const profiles = profileListOrder(data.profiles);
+  // Default stands apart from the user's profiles, which follow it by name.
+  const system = profiles.filter(profile => profile.id === "default");
+  const custom = profiles.filter(profile => profile.id !== "default");
+  const row = (profile: EnvironmentProfile) => <ProfileRow key={profile.id} profile={profile} queue={data.queue}
+    titleRef={profile.id === focusAfterCreate.current ? createdTitle : undefined}
+    onEdit={() => { data.select(profile); setEditor(startEditor(profile, true)); }}
+    onRetry={() => { void data.retry(profile); }} />;
+  const notice =savedProfile && profiles.some(profile => profile.id === savedProfile.id) ? savedProfile.name : null;
   return <div className="profiles-settings">
     <div className="profiles-heading">
       <div><h2>Profiles</h2><p>Reusable environments for new sandboxes.</p></div>
@@ -206,13 +220,13 @@ export function ProfilesPanel({onDirtyChange}: {onDirtyChange?: (dirty: boolean)
     </div>
     {!editor && data.error && <p role="alert">{data.error}</p>}
     {notice && <p className="profiles-save-notice" role="status">{notice} saved. Environment preparation requested.</p>}
-    <SettingsGroup className="profiles-list">
-      {profiles.map(profile => <ProfileRow key={profile.id} profile={profile} queue={data.queue}
-        titleRef={profile.id === focusAfterCreate.current ? createdTitle : undefined}
-        onEdit={() => { data.select(profile); setEditor(startEditor(profile, true)); }}
-        onRetry={() => { void data.retry(profile); }} />)}
+    {system.length > 0 && <SettingsGroup className="profiles-list profiles-system" role="group" aria-label="System profile">
+      {system.map(row)}
+    </SettingsGroup>}
+    {(custom.length > 0 || !data.profiles.length) && <SettingsGroup className="profiles-list" role="group" aria-label="Your profiles">
+      {custom.map(row)}
       {!data.profiles.length && !data.error && <p className="profiles-loading" role="status">Loading profiles…</p>}
-    </SettingsGroup>
+    </SettingsGroup>}
     <ProfilesQueue queue={data.queue} profiles={profiles} now={data.queueNow} />
     <ProfileDialog editor={editor} onChange={setEditor} onClose={close} saving={saving} current={current}
       returnFocus={focusAfterCreate.current === null}
@@ -235,7 +249,7 @@ export function ProfilesPanel({onDirtyChange}: {onDirtyChange?: (dirty: boolean)
       onDiscardCandidate={base => { setSaving(true); void data.discardCandidate(base).then(close).catch(() => {}).finally(() => setSaving(false)); }}
       onSave={() => {
         if (!editor) return;
-        const creating = !editor.base;
+        const creating = !editor.base || editor.created;
         setSaving(true);
         void data.saveEditor(editor, connectionList, setEditor).then(profile => {
           if (creating) {

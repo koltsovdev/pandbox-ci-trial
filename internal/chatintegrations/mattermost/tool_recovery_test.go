@@ -3,6 +3,7 @@ package mattermost
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/installation"
 )
 
 func TestMattermostToolInvocationMarkerIncludesTheWholeIdentity(t *testing.T) {
@@ -40,6 +42,7 @@ func TestMattermostToolCompletionRecoversOnlyItsExactThreadCard(t *testing.T) {
 		change func(*post, *post)
 	}{
 		{name: "original card"},
+		{name: "filtered completion leaves the card from a previous reader alone"},
 		{name: "old unmarked card", change: func(card, _ *post) { delete(card.Props, toolInvocationProp) }},
 		{name: "copied by another author", change: func(card, _ *post) { card.UserID = "member" }},
 		{name: "copied from another channel", change: func(card, _ *post) { card.ChannelID = "other-channel" }},
@@ -54,7 +57,7 @@ func TestMattermostToolCompletionRecoversOnlyItsExactThreadCard(t *testing.T) {
 			marker := key.invocationMarker("link")
 			input := "original &lt;input&gt; saved before restart"
 			original := post{ID: "original-tool", UserID: "bot", ChannelID: "channel", RootID: "original-root",
-				Message: "**Peer**", Props: map[string]any{
+				Message: "**Peer**", CreateAt: 1, Props: map[string]any{
 					toolInvocationProp: marker, deliveryMarkerProp: "original-write",
 					"from_webhook": "true", "override_username": "Original model", "override_icon_url": "https://pandbox.example/agent-icons/claude.png?v=old",
 					"attachments": []outputCard{{Fields: []cardField{{Title: "Input", Value: input}}}},
@@ -129,6 +132,15 @@ func TestMattermostToolCompletionRecoversOnlyItsExactThreadCard(t *testing.T) {
 				ExecutionID: "exec", Generation: 1, TurnID: "turn", Data: map[string]any{
 					"tool_id": "tool", "phase": "completed", "input": "recovered input", "output": strings.Repeat("result ", 20),
 				}}
+			if test.name == "filtered completion leaves the card from a previous reader alone" {
+				w.presentation.Store(&installation.ChatPresentation{DisabledMessageSources: installation.ChatMessageTools})
+				completed.Seq = 2
+				replay := filterReplaySink(&sender, &replayWrites{receipts: map[deliveryWriteKey]*postReceipt{}, threadRoots: map[deliveryWriteKey]replayThread{}})
+				if result := replay.SendEvent(ctx, room, completed); result.Outcome != delivery.Skipped || len(writes) != 0 {
+					t.Fatalf("filtered completion touched an old card: %+v", result)
+				}
+				return
+			}
 			result := sender.SendEvent(ctx, room, completed)
 			if test.name == "unusable card with failed exact read" || test.name == "unusable card with changed identity" {
 				if result.Outcome != delivery.Unconfirmed || len(writes) != 0 {
@@ -136,7 +148,7 @@ func TestMattermostToolCompletionRecoversOnlyItsExactThreadCard(t *testing.T) {
 				}
 				return
 			}
-			if test.name == "history read fails" {
+			if test.name == "history read fails" || test.name == "copied from another channel" {
 				if result.Outcome != delivery.Refused || len(writes) != 0 {
 					t.Fatalf("unreadable history caused a write: %+v", result)
 				}
@@ -177,3 +189,43 @@ func TestMattermostToolCompletionRecoversOnlyItsExactThreadCard(t *testing.T) {
 }
 
 func corruptToolAttachments(card, _ *post) { card.Props["attachments"] = "corrupt" }
+
+func TestMattermostHiddenToolStartSurvivesReaderReplacementWithoutHistoryReads(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		t.Errorf("hidden tool issued a provider request: %s %s", req.Method, req.URL.Path)
+		out.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	w := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{}),
+		config: credentials.MattermostConfig{BotID: "bot"}}
+	w.presentation.Store(&installation.ChatPresentation{DisabledMessageSources: installation.ChatMessageTools})
+	writes := &replayWrites{receipts: map[deliveryWriteKey]*postReceipt{}, threadRoots: map[deliveryWriteKey]replayThread{}}
+	var seq uint64
+	send := func(id, phase string, repeat bool) {
+		t.Helper()
+		seq++
+		event := threadTool(conversation.Primary, id, phase)
+		event.Seq = seq
+		attempts := 1
+		if repeat {
+			attempts++
+		}
+		for range attempts {
+			sender := testEventSender(w, "channel") // new reader on the same binding
+			sender.generation = "link"
+			if got := filterReplaySink(&sender, writes).SendEvent(t.Context(), noticePair(), event); got.Outcome != delivery.Skipped {
+				t.Fatalf("hidden %s on replacement: %+v", phase, got)
+			}
+		}
+		writes.settledThrough(event.Seq)
+	}
+	send("long-running", "started", false)
+	for i := range 300 {
+		id := fmt.Sprintf("short-%d", i)
+		send(id, "started", false)
+		send(id, "completed", false)
+	}
+	// A failed checkpoint can make a replacement reader retry the same
+	// completion. It still knows that the start never created a post.
+	send("long-running", "completed", true)
+}
