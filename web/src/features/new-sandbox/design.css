@@ -10,7 +10,7 @@
 .sandbox-design button { cursor: pointer; }
 .sandbox-design button, .sandbox-design input, .sandbox-design select { -webkit-tap-highlight-color: transparent; }
 .sandbox-design :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 4px; }
-.design-scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.design-scroll { height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scroll-padding-block-end: var(--new-sandbox-footer-height, 0px); }
 .design-header, .design-content { width: min(100% - 64px, 640px); margin-inline: auto; }
 .design-header { position: relative; padding-top: 74px; margin-bottom: 38px; }
 .design-header h1:focus { outline: none; }
@@ -41,6 +41,8 @@
 .design-profile-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .design-profile-card { min-width: 0; display: flex; flex-direction: column; gap: 12px; text-align: left; border: 1px solid var(--color-divider); border-radius: 14px; background: var(--color-surface); color: var(--color-text); padding: 20px; min-height: 120px; }
 .design-profile-card:hover { border-color: var(--color-control); }
+/* Default gets its own row in the full list and when it is the only profile. */
+.design-profile-grid:not([data-layout="pair"]) > .design-profile-system { grid-column: 1 / -1; min-height: 0; margin-bottom: 14px; }
 .design-profile-card[aria-checked="true"] { border-color: var(--color-accent); box-shadow: 0 0 0 1px var(--color-accent); background: var(--color-accent-tint); }
 .design-card-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .design-card-top strong { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
@@ -57,9 +59,8 @@
 .design-profile-release { display: flex; align-items: center; gap: 12px; color: var(--color-secondary); font-size: 12px; }
 .design-profile-release p { margin: 0; }
 .design-profile-status[data-status="failed"] { color: var(--color-danger); }
-.design-segments { display: flex; width: 100%; border: 1px solid var(--color-divider); padding: 4px; border-radius: 10px; background: var(--color-input); }
-.design-segments button { flex: 1; border: 0; background: transparent; color: var(--color-muted); padding: 9px 16px; border-radius: 7px; }
-.design-segments [aria-checked="true"] { background: var(--color-hover); color: var(--color-text); box-shadow: 0 1px 3px var(--color-shadow); }
+.design-agent-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.design-agent-catalog-error { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .design-permissions { border: 0; padding: 4px 0 0; margin: 0; min-width: 0; }
 .design-permissions legend { padding: 0; margin-bottom: 12px; color: var(--color-secondary); font-size: 12px; }
 .design-permission-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -67,7 +68,9 @@
 .design-permission-option:hover { border-color: var(--color-control); }
 .design-permission-option:has(input:checked) { border-color: var(--color-accent); background: var(--color-accent-tint); }
 .design-permission-option:has(input:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 3px; }
-.design-permission-option input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+/* The hidden input covers its card, so focus scrolling brings the whole card,
+   and its focus ring, into view. */
+.design-permission-option input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; scroll-margin-block: 6px; }
 .design-permission-check { display: flex; align-items: center; justify-content: center; flex: 0 0 18px; height: 18px; margin-top: 2px; border: 1px solid var(--color-control); border-radius: 50%; font-size: 12px; color: transparent; }
 .design-permission-option input:checked + .design-permission-check { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-on-accent); }
 .design-permission-option strong { display: block; font-size: 13px; font-weight: 600; }
@@ -76,6 +79,8 @@
 .design-codex-guidance { color: var(--color-secondary); font-size: 12px; }
 .design-codex-guidance button { display: block; margin-top: 6px; }
 .sandbox-design .design-footer { display: flex; align-items: center; justify-content: flex-end; gap: 24px; margin: 0; padding: 10px 0 0; border: 0; background: transparent; position: static; min-height: 48px; }
+/* Create sandbox stays in view: the form scrolls above its pinned footer. */
+.sandbox-design .new-sandbox-footer { position: sticky; bottom: 0; z-index: 1; padding: 14px 0 16px; border-top: 1px solid var(--color-divider); background: var(--color-page); }
 .design-footer > p { margin-right: auto; max-width: 350px; }
 .design-primary { border: 0; background: var(--color-accent); color: var(--color-on-accent); border-radius: 10px; padding: 12px 20px; font-weight: 600 !important; min-height: 46px; flex: 0 0 auto; }
 .design-primary:hover:not(:disabled) { background: var(--color-accent-hover); }
@@ -117,6 +122,9 @@
   .design-profile-grid { gap: 10px; }
   .design-profile-card { padding: 16px 12px; min-height: 120px; }
   .design-card-top strong { font-size: 14px; }
+  .design-profile-grid[data-layout="pair"] .design-card-top { align-items: start; gap: 6px; }
+  .design-profile-grid[data-layout="pair"] .design-profile-system .design-card-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; }
+  .design-profile-grid[data-layout="pair"] .profile-system-mark { grid-row: 2; grid-column: 1 / -1; justify-self: start; }
   .design-card-composition { font-size: 11px; }
   .sandbox-design .design-footer { flex-direction: column; align-items: stretch; gap: 14px; }
   .design-footer > p { max-width: none; margin: 0; }
@@ -126,4 +134,4 @@
   .design-component-symbol { flex-basis: 28px; height: 28px; }
   .design-component-settings { padding-left: 46px; }
 }
-@media(prefers-reduced-motion:no-preference) { .design-profile-card, .design-segments button { transition: background .15s, border-color .15s; } }
+@media(prefers-reduced-motion:no-preference) { .design-profile-card { transition: background .15s, border-color .15s; } }

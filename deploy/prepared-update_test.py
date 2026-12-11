@@ -238,8 +238,6 @@ class FakeEngine:
 
     def inspect(self, kind, value):
         if kind == 'image':
-            if value == u.BUILDKIT_IMAGE:
-                return dict(Os='linux', Architecture='arm64', RepoDigests=[value])
             return copy.deepcopy(self.fixture.images[value])
         if kind == 'volume':
             return copy.deepcopy(self.fixture.volumes[value])
@@ -1905,22 +1903,28 @@ class UpdateTests(unittest.TestCase):
             recorded = u.capture(self.state, self.engine, overwrite=True, initial_install=True)
         self.assertEqual(recorded['baseline']['worker_mounts'][u.DOCKER_SOCKET], socket)
 
-    def test_buildkit_prefetch_preserves_the_candidate_floor(self):
-        clock = [1000.0]
+    def test_preflight_preserves_cutover_budget_without_inspecting_buildkit(self):
+        clock = [1012.0]
         self.engine.deadline = 1180.0
-
-        def prefetch(engine, platform):
-            self.assertEqual(platform, self.installation['platform'])
-            self.assertEqual(engine.deadline, 1060.0)
-            clock[0] += 12
 
         def smoke(*args):
             self.assertEqual(len(args), 5)
-            self.assertEqual(clock[0], 1012.0)
             clock[0] += 4
 
+        inspect = self.engine.inspect
+        call = self.engine.call
+
+        def inspect_without_buildkit(kind, reference):
+            self.assertNotEqual(reference, release.BUILDKIT_IMAGE)
+            return inspect(kind, reference)
+
+        def call_without_buildkit(args, **kwargs):
+            self.assertNotIn(release.BUILDKIT_IMAGE, args)
+            return call(args, **kwargs)
+
         with patch.object(u.time, 'monotonic', side_effect=lambda: clock[0]), \
-             patch.object(u, 'prepare_buildkit_image', side_effect=prefetch), \
+             patch.object(self.engine, 'inspect', side_effect=inspect_without_buildkit), \
+             patch.object(self.engine, 'call', side_effect=call_without_buildkit), \
              patch.object(u, 'probe_preflight', side_effect=smoke) as preflight:
             with self.assertRaises(u.Refusal) as caught:
                 self.apply()
@@ -1930,43 +1934,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIsNone(u.deploy_hold(self.state))
         self.assertFalse(any(call[0] == 'compose' and 'stop' in call for call in self.engine.calls))
 
-    def test_unavailable_buildkit_refuses_before_cutover(self):
-        inspect = self.engine.inspect
-        call = self.engine.call
-
-        def missing(kind, reference):
-            if kind == 'image' and reference == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is missing')
-            return inspect(kind, reference)
-
-        def unavailable(args, **kwargs):
-            if args[:1] == ['pull'] and args[-1] == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is unavailable')
-            return call(args, **kwargs)
-
-        with patch.object(self.engine, 'inspect', side_effect=missing), patch.object(self.engine, 'call', side_effect=unavailable) as calls:
-            with self.assertRaisesRegex(u.CommandFailure, 'pinned BuildKit is unavailable'):
-                self.apply()
-        self.assertTrue(any(args[0][-1] == u.BUILDKIT_IMAGE for args, _ in calls.call_args_list))
-        self.assertFalse(any(request[0] == 'compose' and 'stop' in request for request in self.engine.calls))
-        self.assertFalse((self.state / 'deployment.json').exists())
-
-    def test_buildkit_prefetch_pulls_missing_image_and_checks_its_identity(self):
-        matching = dict(Os='linux', Architecture='arm64', RepoDigests=[u.BUILDKIT_IMAGE])
-        engine = Mock()
-        engine.inspect.side_effect = [u.CommandFailure('pinned BuildKit is missing'), matching]
-        u.prepare_buildkit_image(engine, 'linux/arm64')
-        engine.call.assert_called_once_with(['pull', '--platform', 'linux/arm64', u.BUILDKIT_IMAGE], timeout=60)
-        self.assertEqual(engine.inspect.call_count, 2)
-        for mismatch in (dict(matching, Architecture='amd64'), dict(matching, RepoDigests=[])):
-            with self.subTest(mismatch=mismatch):
-                engine = Mock()
-                engine.inspect.return_value = mismatch
-                with self.assertRaisesRegex(u.Refusal, 'pinned BuildKit platform or digest mismatch'):
-                    u.prepare_buildkit_image(engine, 'linux/arm64')
-                engine.call.assert_not_called()
-
-    def test_worker_and_release_prefetch_use_the_same_buildkit_pin(self):
+    def test_legacy_drain_and_rollback_fixture_use_the_same_buildkit_pin(self):
         worker = Path(__file__).resolve().parents[1] / 'internal/tools/local_managed_builder.go'
         pins = re.findall(r'^\s*managedBuildkitImage\s*=\s*"([^"]+)"', worker.read_text(), re.MULTILINE)
         self.assertEqual(pins, [release.BUILDKIT_IMAGE])

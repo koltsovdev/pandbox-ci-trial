@@ -79,8 +79,8 @@ type Gap struct {
 }
 
 // Sink delivers a whole event. It owns rendering and any parts and safe
-// retries of that event. A gap or permanent refusal is settled only after
-// its notice is delivered.
+// retries of that event. The sink delivers a gap or permanent refusal notice,
+// or explicitly settles it under its provider recovery policy.
 type Sink interface {
 	SendEvent(context.Context, conversation.Conversation, conversation.Event) Result
 	SendGap(context.Context, conversation.Conversation, Gap) Result
@@ -108,6 +108,7 @@ type Reader struct {
 	Source                  Source
 	Checkpoints             Checkpoints
 	Sink                    Sink
+	OnDeferred              func(*Blocked) // optional notification before the first deferral delay
 }
 
 // Run drains saved and live events through the same cursor. The caller owns
@@ -202,6 +203,11 @@ func (r Reader) sendBatch(ctx context.Context, cursor *Checkpoint, current conve
 }
 
 func (r Reader) sendEvent(ctx context.Context, cursor *Checkpoint, current conversation.Conversation, event conversation.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := admittedDelivery(ctx)
+	defer cancel()
 	result, err := r.sendWithDeferredRetry(ctx, current, event)
 	if err != nil {
 		return err
@@ -230,6 +236,9 @@ func (r Reader) sendWithDeferredRetry(ctx context.Context, current conversation.
 		if result.Outcome != Deferred {
 			return result, nil
 		}
+		if attempt == 1 && r.OnDeferred != nil {
+			r.OnDeferred(&Blocked{Seq: event.Seq, Kind: event.Type, Outcome: Deferred, Err: result.Err})
+		}
 		delay := deferredProbeInterval
 		switch {
 		case attempt < deferredReadAttempts:
@@ -245,12 +254,17 @@ func (r Reader) sendWithDeferredRetry(ctx context.Context, current conversation.
 }
 
 func (r Reader) sendGap(ctx context.Context, cursor *Checkpoint, current conversation.Conversation, through uint64) error {
+	ctx, cancel := admittedDelivery(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	result := r.Sink.SendGap(ctx, current, Gap{From: cursor.Seq + 1, Through: through})
 	return r.confirmNotice(ctx, cursor, through, "retention_gap", result)
 }
 
 func (r Reader) confirmNotice(ctx context.Context, cursor *Checkpoint, through uint64, kind string, result Result) error {
-	if result.Outcome != Delivered {
+	if result.Outcome != Delivered && result.Outcome != Skipped {
 		return &Blocked{Seq: through, Kind: kind, Outcome: result.Outcome, Err: result.Err,
 			PartiallyDelivered: result.PartiallyDelivered}
 	}

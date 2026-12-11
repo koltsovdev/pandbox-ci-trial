@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -223,6 +224,94 @@ func TestFinalObservationTimesOutWithoutLoggingAStoredSample(t *testing.T) {
 			t.Fatalf("timed-out observation was logged as stored: %s", output.String())
 		}
 	})
+}
+
+func TestPeriodicRankedResourcesAreLoggedBeforeMongo(t *testing.T) {
+	now := time.Now().UTC()
+	var output bytes.Buffer
+	logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Component: "manager"}, &output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	repo := &rankedResourceRepository{beforeWrite: func() {
+		var event map[string]any
+		if err := json.Unmarshal(output.Bytes(), &event); err != nil {
+			t.Fatalf("ranked sample missing before Mongo: %v", err)
+		}
+		want := map[string]any{
+			"event": "engine_resources", "top_cpu_count": float64(5), "top_memory_count": float64(5),
+			"top_cpu_1_name": "container-000000000006", "top_cpu_1_kind": "sandbox",
+			"top_cpu_1_session_id": "fedcba9876543210abcdef01", "top_cpu_1_percent": float64(60),
+			"top_cpu_1_age_seconds": float64(6), "top_cpu_1_memory_known": false,
+			"top_memory_1_name": "container-000000000001", "top_memory_1_kind": "manager",
+			"top_memory_1_bytes": float64(7 << 30), "top_memory_1_age_seconds": float64(1),
+			"cpu_coverage_known": float64(6), "cpu_coverage_expected": float64(8),
+			"memory_coverage_known": float64(5), "memory_coverage_expected": float64(8),
+		}
+		for key, value := range want {
+			if event[key] != value {
+				t.Errorf("%s = %v, want %v", key, event[key], value)
+			}
+		}
+		for _, key := range []string{"captured_at", "collection_started_at", "collection_completed_at", "export_requested_at", "manager_usage_interval_ms", "manager_cpu_ns_delta"} {
+			if _, ok := event[key]; !ok {
+				t.Errorf("missing %s", key)
+			}
+		}
+		if bytes.Contains(output.Bytes(), []byte("private-source-value")) {
+			t.Fatal("an untrusted container identity reached the log")
+		}
+		t.Logf("local ranked resource event %s", bytes.TrimSpace(output.Bytes()))
+	}}
+	service, err := NewService(repo, fixedMonitor{}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.now = func() time.Time { return now }
+	service.lastUsage = managerUsage{at: now.Add(-time.Minute), hasCPU: true, readBytes: new(uint64), writeBytes: new(uint64)}
+	inventory := appRuntime.ResourceInventory{CPUs: 10, MemoryBytes: 16 << 30, ObservedAt: now}
+	for i := 1; i <= 8; i++ {
+		container := appRuntime.ResourceContainer{ID: fmt.Sprintf("%012x%052x", i, 0)}
+		switch i {
+		case 1:
+			container.Kind = appRuntime.ResourceManager
+		case 5:
+			container.ID, container.Kind, container.SessionID = "private-source-value", "private-source-value", "private-source-value"
+		case 6:
+			container.Kind, container.SessionID = appRuntime.ResourceSandbox, "fedcba9876543210abcdef01"
+		}
+		inventory.Containers = append(inventory.Containers, container)
+	}
+	fixture := append([]appRuntime.ResourceContainer(nil), inventory.Containers...)
+	service.sampler.replaceInventory(inventory, now)
+	for i, container := range fixture {
+		if i >= 6 {
+			continue
+		}
+		reading := service.sampler.containers[container.ID]
+		reading.cpu, reading.cpuAt = float64(10*(i+1)), now.Add(-time.Duration(i+1)*time.Second)
+		reading.memory = uint64(7-i) << 30
+		if i < 5 {
+			reading.memoryAt = reading.cpuAt
+		}
+	}
+	service.collectPeriodic(t.Context(), 3)
+	if repo.writes != 1 || len(service.Saved()) != 0 {
+		t.Fatal("failed write signaled statistics fan-out")
+	}
+}
+
+type rankedResourceRepository struct {
+	statisticsRepo
+	beforeWrite func()
+	writes      int
+}
+
+func (r *rankedResourceRepository) InsertStatisticsCompute(context.Context, ComputeSample, bool) error {
+	r.writes++
+	r.beforeWrite()
+	return errors.New("Mongo unavailable")
 }
 
 type blockedCollectorRepository struct {

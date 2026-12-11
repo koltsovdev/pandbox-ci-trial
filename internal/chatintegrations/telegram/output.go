@@ -19,6 +19,7 @@ var (
 	errAccessDenied      = errors.New("access to the Telegram chat was denied")
 	errAccessUnknown     = errors.New("could not confirm access to the Telegram chat")
 	errAccessUnreachable = fmt.Errorf("%w: Telegram rejected the membership lookup", errAccessUnknown)
+	errPrivacyNeedsAdmin = fmt.Errorf("%w: Telegram bot privacy mode requires group administrator rights", errAccessDenied)
 )
 
 const textLimit = 4096
@@ -51,7 +52,8 @@ func (w *worker) access(ctx context.Context, chatID int64, owner int64) error {
 }
 
 func (w *worker) accessMember(ctx context.Context, chatID int64, owner int64) (chatMember, error) {
-	if owner <= 0 || owner != w.bound.Load() || w.ctx.Err() != nil {
+	if owner <= 0 || owner != w.bound.Load() ||
+		(w.ctx.Err() != nil && !delivery.FinishingAcceptedOutput(ctx, w.ctx)) {
 		return chatMember{}, errAccessDenied
 	}
 	if chatID == owner {
@@ -67,7 +69,13 @@ func (w *worker) accessMember(ctx context.Context, chatID int64, owner int64) (c
 	if err != nil {
 		return chatMember{}, accessError(w.observeChatMigration(chatID, err))
 	}
-	if !bot.member() || bot.Status == memberRestricted && !bot.CanSendMessages || !w.config.PrivacyOff && !bot.administrator() {
+	if !bot.member() || bot.Status == memberRestricted && !bot.CanSendMessages {
+		return chatMember{}, errAccessDenied
+	}
+	if !w.config.PrivacyOff && !bot.administrator() {
+		if bot.Status == memberRegular {
+			return chatMember{}, errPrivacyNeedsAdmin
+		}
 		return chatMember{}, errAccessDenied
 	}
 	member, err := w.client.member(ctx, chatID, owner)
@@ -168,9 +176,12 @@ func (w *worker) followOutput(ctx context.Context, r *room, link Link) error {
 	}
 	replay := delivery.Reader{OwnerID: w.owner, ConversationID: link.ConversationID,
 		Source: w.service.deps.Conversations, Checkpoints: base}
+	freshGeneration := r.freshGeneration
+	var wasSeeded bool
 	err := r.output.Resume(ctx, delivery.RoomResume[deliveryMarks]{
 		Parent: w.ctx, Replay: replay, Launch: w.launch,
 		OnCheckpoint: func(cp delivery.Checkpoint) {
+			wasSeeded = cp.Seeded
 			target := linkedRoom{link, cp.Generation}
 			waiting := r.deliveryDelay.Load()
 			if waiting != nil && waiting.linkedRoom != target {
@@ -188,7 +199,15 @@ func (w *worker) followOutput(ctx context.Context, r *room, link Link) error {
 			follower.Checkpoints = outputCheckpoints{linkCheckpoints: base, room: r, target: target,
 				recovered: func(ctx context.Context) { w.noteOutputAccess(ctx, target, false) },
 			}
-			follower.Sink = &outputSink{worker: w, room: r, link: link, generation: checkpoint.Generation, marks: &reader.Data}
+			sink := &outputSink{worker: w, room: r, link: link, generation: checkpoint.Generation, marks: &reader.Data}
+			history := sink.activity()
+			if !history.restartRead && wasSeeded && freshGeneration != checkpoint.Generation {
+				follower.Source = retainedHeadSource{Source: follower.Source, history: history}
+			} else {
+				history.restartRead = true
+			}
+			follower.Sink = sink
+			follower.OnDeferred = func(blocked *delivery.Blocked) { w.recordOutputDelay(r, target, blocked) }
 			return w.retryOutput(reader.Context, r, target, follower, checkpoint)
 		},
 	})
@@ -211,14 +230,63 @@ type outputSink struct {
 	eventSeq           uint64
 }
 
+type plainPublication struct {
+	seq     uint64
+	kind    string
+	request sendMessage
+	part    textPart
+}
+
+// Telegram cannot tell a cold reader whether a create preceded a missing
+// cursor CAS. The first successful source read bounds that ambiguity to its
+// retained head. An empty read at the cursor makes later live output normal.
+type retainedHeadSource struct {
+	delivery.Source
+	history *activityHistory
+}
+
+func (s retainedHeadSource) Events(ctx context.Context, owner, conversationID string, after uint64, limit int) ([]conversation.Event, <-chan struct{}, conversation.Conversation, error) {
+	events, wake, current, err := s.Source.Events(ctx, owner, conversationID, after, limit)
+	if err == nil && !s.history.restartRead {
+		s.history.restartRead = true
+		if len(events) != 0 || current.Snapshot().EventSeq > after {
+			s.history.restartHead = after + 1
+		}
+	}
+	return events, wake, current, err
+}
+
+func (s *outputSink) isRetainedHead(seq uint64) bool {
+	return seq != 0 && s.activity().restartHead == seq
+}
+
 func (s *outputSink) SendEvent(ctx context.Context, current conversation.Conversation, event conversation.Event) delivery.Result {
 	if s.eventSeq != event.Seq {
 		s.refusalAfterPrefix = false
 	}
 	s.eventSeq = event.Seq
 	history := s.activity()
+	if event.Seq != 0 && history.lastSkipped == event.Seq {
+		return delivery.Result{Outcome: delivery.Skipped}
+	}
 	if event.Seq != 0 && history.lastConfirmed == event.Seq {
 		return delivery.Result{Outcome: delivery.Delivered}
+	}
+	if event.Type == conversation.EventMessageDelivered {
+		if _, posted := s.partnerPostForOutcome(event); !posted {
+			s.marks.settle(eventString(event, "message_id"))
+			return delivery.Result{Outcome: delivery.Ignored}
+		}
+	}
+	visible, _, err := history.messageFilter.ForEvent(ctx, event, s.worker.outputPresentation().DisabledMessageSources,
+		func(ctx context.Context, id string) (conversation.Message, error) {
+			if entry, ok := s.partnerPostForOutcome(event); ok {
+				return conversation.Message{From: entry.recipient.Other(), To: entry.recipient}, nil
+			}
+			return s.worker.service.deps.Conversations.Message(ctx, s.worker.owner, current.ID, id)
+		})
+	if err != nil {
+		return delivery.Result{Outcome: delivery.Deferred, Err: err}
 	}
 	orphans := s.closeOrphanTools(ctx, event)
 	if orphans.Outcome != delivery.Ignored && orphans.Outcome != delivery.Delivered {
@@ -230,9 +298,14 @@ func (s *outputSink) SendEvent(ctx context.Context, current conversation.Convers
 	default:
 		history.placement.ApplyBoundary(event.AnchorEvent())
 	}
-	result := s.sendEvent(ctx, current, event)
+	var result delivery.Result
+	if visible {
+		result = s.sendEvent(ctx, current, event)
+	} else {
+		result = s.finishFilteredEvent(ctx, current, event)
+	}
 	if orphans.Outcome == delivery.Delivered {
-		if result.Outcome == delivery.Ignored {
+		if result.Outcome == delivery.Ignored || result.Outcome == delivery.Skipped {
 			result = orphans
 		} else if result.Outcome != delivery.Delivered {
 			result.PartiallyDelivered = true
@@ -241,6 +314,9 @@ func (s *outputSink) SendEvent(ctx context.Context, current conversation.Convers
 	}
 	if result.Outcome == delivery.Delivered {
 		history.lastConfirmed = event.Seq
+	}
+	if result.Outcome == delivery.Skipped {
+		history.lastSkipped = event.Seq
 	}
 	return result
 }
@@ -251,6 +327,8 @@ func (s *outputSink) sendEvent(ctx context.Context, current conversation.Convers
 		return s.sendPartnerMessage(ctx, current, event)
 	case conversation.EventSandboxMessage:
 		return s.sendSandboxMessage(ctx, event)
+	case conversation.EventUserInput:
+		return s.sendWebInput(ctx, event)
 	case conversation.EventMessageRefused:
 		return s.sendMessageRefusal(ctx, current, event)
 	case conversation.EventAgentStatus:
@@ -261,7 +339,7 @@ func (s *outputSink) sendEvent(ctx context.Context, current conversation.Convers
 		if eventString(event, "kind") == conversation.OperationCancel && eventString(event, "message_id") == "" && event.Role.Valid() {
 			agent := agentKindName(chatintegrations.AnswerAgentSpec(current, event))
 			if text := chatintegrations.CancelOutcome(eventString(event, "state"), agent); text != "" {
-				return s.write(ctx, text, false)
+				return s.writePlain(ctx, event.Seq, "operation", sendMessage{Text: text}, false)
 			}
 		}
 	case conversation.EventAgentFileExport:
@@ -288,7 +366,7 @@ func (s *outputSink) sendEvent(ctx context.Context, current conversation.Convers
 		return s.sendThinking(ctx, current, event)
 	case conversation.EventMessageDelivered, conversation.EventMessageDropped, conversation.EventMessageUnknown:
 		s.marks.settle(eventString(event, "message_id"))
-		result := s.updatePartnerPost(ctx, event)
+		result := s.updatePartnerPost(ctx, event, false)
 		if result.Outcome != delivery.Ignored {
 			return result
 		}
@@ -298,13 +376,17 @@ func (s *outputSink) sendEvent(ctx context.Context, current conversation.Convers
 }
 
 func (s *outputSink) SendGap(ctx context.Context, _ conversation.Conversation, gap delivery.Gap) delivery.Result {
-	s.activity().placement.ClearAnchors()
+	history := s.activity()
+	history.placement.ClearAnchors()
+	if history.restartHead == gap.From {
+		history.restartHead = gap.Through
+	}
 	text := fmt.Sprintf("Pandbox's retained history no longer includes conversation event %d.", gap.From)
 	if gap.From != gap.Through {
 		text = fmt.Sprintf("Pandbox's retained history no longer includes conversation events %d–%d.", gap.From, gap.Through)
 	}
-	result := s.write(ctx, text, false)
-	if result.Outcome == delivery.Delivered {
+	result := s.writePlain(ctx, gap.Through, "gap", sendMessage{Text: text}, false)
+	if result.Outcome == delivery.Delivered || result.Outcome == delivery.Skipped {
 		s.observePlanGap()
 	}
 	return result
@@ -314,23 +396,66 @@ func (s *outputSink) SendRefusalNotice(ctx context.Context, _ conversation.Conve
 	history := s.activity()
 	history.placement.BreakThinking()
 	if s.fileRefusal.seq == seq && s.fileRefusal.text != "" {
-		return s.write(ctx, s.fileRefusal.text, false)
+		return s.writePlain(ctx, seq, "refusal", sendMessage{Text: s.fileRefusal.text}, false)
 	}
-	result := s.write(ctx, fmt.Sprintf("Pandbox could not deliver conversation event %d in full.", seq), s.refusalAfterPrefix)
-	if result.Outcome == delivery.Delivered && history.feed != nil && history.feed.seq == seq {
+	request := sendMessage{Text: fmt.Sprintf("Pandbox could not deliver conversation event %d in full.", seq)}
+	result := s.writePlain(ctx, seq, "refusal", request, s.refusalAfterPrefix)
+	if (result.Outcome == delivery.Delivered || result.Outcome == delivery.Skipped) && history.feed != nil && history.feed.seq == seq {
 		history.feed = nil
 	}
 	return result
 }
 
+func (s *outputSink) writePlain(ctx context.Context, seq uint64, kind string, request sendMessage, visiblePrefix bool) delivery.Result {
+	send := func(marked bool) delivery.Result {
+		request.ChatID = s.room.id
+		return s.writeRPC(ctx, visiblePrefix, marked, func(ctx context.Context) error {
+			_, err := s.worker.client.send(ctx, request)
+			return err
+		})
+	}
+	if seq == 0 {
+		return send(false)
+	}
+	history := s.activity()
+	pending := &history.plain
+	if kind == "refusal" {
+		pending = &history.refusal
+	}
+	if pending.seq != seq || pending.kind != kind {
+		*pending = plainPublication{seq: seq, kind: kind, request: request}
+	}
+	if pending.part.terminal() {
+		return pending.part.result
+	}
+	request = pending.request
+	marked := pending.part.state == textPartUncertain || s.isRetainedHead(seq)
+	if marked {
+		request.Text = possibleDuplicatePrefix + fitText(request.Text, deliveryTextLimit)
+	}
+	result := send(marked)
+	result.Permanent = result.Permanent || agentTextPayloadRefused(result.Err)
+	return pending.part.observe(s.finishMarkedCreate(seq, marked, result), true)
+}
+
 func (s *outputSink) write(ctx context.Context, text string, visiblePrefix bool) delivery.Result {
-	return s.writeRPC(ctx, visiblePrefix, func(ctx context.Context) error {
+	return s.writeRPC(ctx, visiblePrefix, false, func(ctx context.Context) error {
 		_, err := s.worker.client.send(ctx, sendMessage{ChatID: s.room.id, Text: text})
 		return err
 	})
 }
 
-func (s *outputSink) writeRPC(ctx context.Context, visiblePrefix bool, send func(context.Context) error) delivery.Result {
+func (s *outputSink) writeRPC(ctx context.Context, visiblePrefix, marked bool, send func(context.Context) error) delivery.Result {
+	if marked {
+		prepare, cancel := context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+		err := s.room.pacer.Attempt(prepare, func(context.Context) error { return nil }, func(preparation context.Context) error {
+			return s.worker.botPacer.Attempt(preparation, func(ctx context.Context) error {
+				return s.worker.authorize(ctx, s.link, s.generation)
+			}, func(context.Context) error { return send(ctx) })
+		})
+		return writeResult(s.worker.observeChatMigration(s.room.id, err))
+	}
 	err := s.worker.write(ctx, s.room, func(ctx context.Context) error {
 		for {
 			err := s.worker.authorize(ctx, s.link, s.generation)
