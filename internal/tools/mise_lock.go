@@ -21,24 +21,32 @@ import (
 type MiseLockBundle struct {
 	Lock  []byte
 	Files map[string][]byte
+	// Diagnostics is mise's debug log of a Python lock: why mise skipped the
+	// platform is recorded only there.
+	Diagnostics []byte
+}
+
+// misePlatformKey is mise's name for a target platform, as used by its lock
+// command, its lockfile tables and its log.
+func misePlatformKey(platform string) (string, bool) {
+	key, ok := map[string]string{"linux/amd64": "linux-x64", "linux/arm64": "linux-arm64"}[platform]
+	return key, ok
 }
 
 // Lock consumes only a generated config in a private directory. Both the
 // lockfile and its referenced package locks become frozen build input.
 func (m LocalMiseCommand) Lock(ctx context.Context, config []byte, platform string) (MiseLockBundle, error) {
-	if platform != "linux/amd64" && platform != "linux/arm64" {
+	misePlatform, ok := misePlatformKey(platform)
+	if !ok {
 		return MiseLockBundle{}, errors.New("unsupported mise lock platform")
-	}
-	misePlatform := "linux-x64"
-	if platform == "linux/arm64" {
-		misePlatform = "linux-arm64"
 	}
 	backend := ""
 	if bytes.Contains(config, []byte(`core:python`)) {
 		backend = "core:python"
 	}
-	lock, files, err := m.run(ctx, miseInvocation{Config: config, Stage: "lock", Backend: backend, Arguments: []string{"--no-hooks", "lock", "--platform", misePlatform}})
-	return MiseLockBundle{Lock: lock, Files: files}, err
+	_, bundle, err := m.run(ctx, miseInvocation{Config: config, Stage: "lock", Backend: backend, Arguments: []string{"--no-hooks", "lock", "--platform", misePlatform},
+		Diagnostics: backend == "core:python"})
+	return bundle, err
 }
 
 type MiseFrozenInput struct {
@@ -48,6 +56,14 @@ type MiseFrozenInput struct {
 	BrowserPackage  []byte            `json:"browser_package,omitempty"`
 	BrowserLock     []byte            `json:"browser_lock,omitempty"`
 }
+
+// Limits of a frozen input's dependency locks, whether mise wrote them or
+// they ship as Default pins.
+const (
+	maxMiseDependencyLockFiles  = 128
+	maxMiseDependencyLockBytes  = 2 << 20
+	maxMiseDependencyLocksBytes = 8 << 20
+)
 
 var aubeLockReference = regexp.MustCompile(`aube = \{ path = "([^"]+)", digest = "sha256:([0-9a-f]{64})" \}`)
 
@@ -79,7 +95,7 @@ func readMiseDependencyLocks(directory string) (map[string][]byte, error) {
 			return err
 		}
 		relative = filepath.ToSlash(relative)
-		if !validMiseDependencyPath(relative) || len(files) >= 128 {
+		if !validMiseDependencyPath(relative) || len(files) >= maxMiseDependencyLockFiles {
 			return errors.New("mise dependency lock path is invalid")
 		}
 		info, err := entry.Info()
@@ -87,7 +103,7 @@ func readMiseDependencyLocks(directory string) (map[string][]byte, error) {
 			return err
 		}
 		total += info.Size()
-		if info.Size() > 2<<20 || total > 8<<20 {
+		if info.Size() > maxMiseDependencyLockBytes || total > maxMiseDependencyLocksBytes {
 			return errors.New("mise dependency locks exceed size limit")
 		}
 		contents, err := os.ReadFile(name)
@@ -131,6 +147,20 @@ func validateMiseDependencyLocks(input MiseFrozenInput) error {
 	return nil
 }
 
+// miseToolsConfig is the config a frozen input carries for selections sorted
+// by id. Shipped Default pins derive theirs with it instead of shipping it.
+func miseToolsConfig(ordered []environment.Tool) ([]byte, error) {
+	var config strings.Builder
+	config.WriteString("[tools]\n")
+	for _, selection := range ordered {
+		if selection.Backend == "" || selection.Version == "" || strings.ContainsAny(selection.Backend, "\r\n\"") || strings.ContainsAny(selection.Version, "\r\n\"") {
+			return nil, fmt.Errorf("invalid frozen mise selection %q", selection.ID)
+		}
+		fmt.Fprintf(&config, "%q = %q\n", selection.Backend, selection.Version)
+	}
+	return []byte(config.String()), nil
+}
+
 // FreezeInput is the only installation-specific boundary used by profile
 // resolution. The profile itself contains exact upstream strings at this point.
 func (m MiseAdapter) FreezeInput(ctx context.Context, selections []environment.Tool, platform string) (MiseFrozenInput, error) {
@@ -150,25 +180,21 @@ func (m MiseAdapter) FreezeInput(ctx context.Context, selections []environment.T
 	}
 	ordered := append([]environment.Tool(nil), selections...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
-	var config strings.Builder
-	config.WriteString("[tools]\n")
-	for _, selection := range ordered {
-		if selection.Backend == "" || selection.Version == "" || strings.ContainsAny(selection.Backend, "\r\n\"") || strings.ContainsAny(selection.Version, "\r\n\"") {
-			return MiseFrozenInput{}, fmt.Errorf("invalid frozen mise selection %q", selection.ID)
-		}
-		fmt.Fprintf(&config, "%q = %q\n", selection.Backend, selection.Version)
+	config, err := miseToolsConfig(ordered)
+	if err != nil {
+		return MiseFrozenInput{}, err
 	}
-	bundle, err := locker.Lock(ctx, []byte(config.String()), platform)
+	bundle, err := locker.Lock(ctx, config, platform)
 	if err != nil {
 		return MiseFrozenInput{}, err
 	}
 	if len(bundle.Lock) == 0 {
 		return MiseFrozenInput{}, errors.New("mise returned an empty lockfile")
 	}
-	input := MiseFrozenInput{Config: []byte(config.String()), Lock: bundle.Lock, DependencyLocks: bundle.Files}
+	input := MiseFrozenInput{Config: config, Lock: bundle.Lock, DependencyLocks: bundle.Files}
 	for _, selection := range ordered {
 		if selection.ID == "python" && selection.Backend == "core:python" {
-			if err := validateMisePythonArtifactLock(input.Lock, selection, platform); err != nil {
+			if err := validateMisePythonArtifactLock(input.Lock, selection, platform, bundle.Diagnostics); err != nil {
 				return MiseFrozenInput{}, err
 			}
 		}
@@ -187,14 +213,14 @@ func (m MiseAdapter) FreezeInput(ctx context.Context, selections []environment.T
 }
 
 // Collect the lock bundle before the invocation releases its private workspace.
-func (w *miseWorkspace) frozenResult(invocation miseInvocation) ([]byte, map[string][]byte, error) {
+func (w *miseWorkspace) frozenResult(invocation miseInvocation) (MiseLockBundle, error) {
 	locked, err := os.ReadFile(filepath.Join(w.directory, "mise.lock"))
 	if err != nil {
-		return nil, nil, invalidMiseResponse(invocation.Stage, invocation.Backend, err)
+		return MiseLockBundle{}, invalidMiseResponse(invocation.Stage, invocation.Backend, err)
 	}
 	files, err := readMiseDependencyLocks(w.directory)
 	if err != nil {
-		return nil, nil, invalidMiseResponse(invocation.Stage, invocation.Backend, err)
+		return MiseLockBundle{}, invalidMiseResponse(invocation.Stage, invocation.Backend, err)
 	}
-	return locked, files, nil
+	return MiseLockBundle{Lock: locked, Files: files}, nil
 }

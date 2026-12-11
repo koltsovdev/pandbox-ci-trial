@@ -48,6 +48,54 @@ describe("voice controller", () => {
     expect(h.controller.getSnapshot().results).toEqual([]);
   });
 
+  it("keeps transcript newlines for the captured conversation draft and later Insert", async () => {
+    const h = harness();
+    const draft = { ...h.target, terminalId: "conversation:one", resource: "one", conversation: true };
+    h.controller.start(draft, "audio/mp4");
+    h.grant();
+    await h.flush();
+    h.controller.stop();
+    await h.flush();
+    expect(h.pasted).toEqual(["hello\nworld"]);
+    expect(h.controller.getSnapshot().notice).toContain("Review it before sending");
+
+    h.controller.start(draft, "audio/mp4");
+    h.grant();
+    await h.flush();
+    h.blockPaste();
+    h.controller.stop();
+    await h.flush();
+    const [result] = h.controller.getSnapshot().results;
+    expect(result).toMatchObject({ terminalId: "conversation:one", resource: "one", conversation: true });
+    const insert = vi.fn(() => true);
+    expect(h.controller.insert(result.id, insert)).toBe(true);
+    expect(insert).toHaveBeenCalledExactlyOnceWith("hello\nworld");
+  });
+
+  it.each([
+    ["terminal", "stop"], ["composer", "stop"], ["composer", "cancel"], ["composer", "suspend"], ["composer", "dispose"],
+  ] as const)("samples a %s recording and closes its analyser exactly once on %s", async (origin, exit) => {
+    const close = vi.fn();
+    const attach = vi.fn();
+    const openLevel = vi.fn(() => ({ attach, read: () => .35, close }));
+    const h = harness({ openLevel });
+    const target = origin === "terminal" ? h.target : { ...h.target, terminalId: "conversation:one", resource: "one", conversation: true };
+    h.controller.start(target, "audio/mp4");
+    expect(openLevel).toHaveBeenCalledOnce();
+    expect(attach).not.toHaveBeenCalled();
+    h.grant();
+    await h.flush();
+    expect(openLevel).toHaveBeenCalledOnce();
+    expect(attach).toHaveBeenCalledOnce();
+    expect(h.controller.readLevel()).toBe(.35);
+
+    h.controller[exit]();
+    expect(close).toHaveBeenCalledOnce();
+    expect(h.controller.readLevel()).toBe(0);
+    await h.flush();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("stops recording when access is suspended and keeps retained results", async () => {
     const h = harness();
     h.blockPaste();
@@ -107,16 +155,22 @@ describe("voice controller", () => {
   });
 
   it("explains a denied microphone and releases the focus hold", async () => {
-    const h = harness();
+    const attach = vi.fn();
+    const close = vi.fn();
+    const h = harness({ openLevel: () => ({ attach, read: () => 0, close }) });
     h.controller.start(h.target, "audio/mp4");
     h.deny("NotAllowedError");
     await h.flush();
     expect(h.holds()).toBe(0);
+    expect(attach).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
     expect(h.controller.getSnapshot()).toMatchObject({ phase: "error", message: expect.stringMatching(/Microphone access was denied/) });
   });
 
   it("cancels an unanswered permission prompt and closes a stream granted afterwards", async () => {
-    const h = harness();
+    const attach = vi.fn();
+    const close = vi.fn();
+    const h = harness({ openLevel: () => ({ attach, read: () => 0, close }) });
     h.controller.start(h.target, "audio/mp4");
     h.controller.cancel();
     expect(h.controller.getSnapshot().phase).toBe("idle");
@@ -125,6 +179,8 @@ describe("voice controller", () => {
     await h.flush();
     expect(h.streams[0].every((track) => track.stopped)).toBe(true);
     expect(h.recorders).toHaveLength(0);
+    expect(attach).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("cancel discards a late transcript and aborts the request", async () => {

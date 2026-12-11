@@ -41,6 +41,7 @@ COPY runtime-agent/src/project-preparation.mjs runtime-agent/src/project-prepara
 COPY runtime-agent/src/environment-context.mjs runtime-agent/src/environment-context.mjs
 COPY runtime-agent/src/claude-capability-probe.mjs runtime-agent/src/claude-capability-probe.mjs
 COPY runtime-agent/src/claude-probe-process.mjs runtime-agent/src/claude-probe-process.mjs
+COPY runtime-agent/src/claude-probe-cleanup.mjs runtime-agent/src/claude-probe-cleanup.mjs
 COPY runtime-agent/src/claude-provider-fixture.mjs runtime-agent/src/claude-provider-fixture.mjs
 COPY runtime-agent/src/claude-tui-probe.mjs runtime-agent/src/claude-tui-probe.mjs
 COPY runtime-agent/src/claude-probe-timeout.mjs runtime-agent/src/claude-probe-timeout.mjs
