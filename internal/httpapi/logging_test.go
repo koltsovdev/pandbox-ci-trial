@@ -73,13 +73,13 @@ func TestRepositoryAttributionUsesAuthorizedCallerAndBoundedRoute(t *testing.T) 
 	repositoryAPI{client: repositories.NewService(client, nil), sessions: sessionAPI{service: service, auth: authAPI{service: identity}}}.register(mux)
 	handler := requestLogging(slog.New(slog.NewJSONHandler(&logs, nil)), mux)
 	for _, fixture := range []struct{ path, route, kind string }{
-		{"/v1/repositories/42", "repository_get", repositoryBrowser},
-		{"/v1/repositories/recent", "repository_recent", repositoryService},
+		{"/v1/repositories/42", "repository_get", authBrowser},
+		{"/v1/repositories/recent", "repository_recent", authService},
 	} {
 		logs.Reset()
 		request := httptest.NewRequest(http.MethodGet, fixture.path, nil)
 		request.Header.Set("User-Agent", "raw-agent-canary")
-		if fixture.kind == repositoryBrowser {
+		if fixture.kind == authBrowser {
 			request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "raw-cookie-canary"})
 		} else {
 			request.Header.Set("Authorization", "Bearer raw-token-canary")

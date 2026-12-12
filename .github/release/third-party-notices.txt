@@ -1,0 +1,18 @@
+Third-party software in Pandbox
+
+Pandbox images include open-source software from other projects: Debian and
+Alpine packages, Node.js and npm packages, the Docker CLI with Buildx and
+Compose, mise, and the Go modules and npm packages built into the Pandbox
+programs. Each is licensed by its authors under its own terms.
+
+Where to find those terms:
+- Debian packages: /usr/share/doc/<package>/copyright inside the image.
+- Alpine packages: /lib/apk/db/installed inside the image names each package,
+  its licence and its project.
+- Node.js and npm in the sandbox images: /usr/local/LICENSE and the package
+  directories under /usr/local/lib/node_modules.
+- Everything else: the project's own repository, at the version named in the
+  Pandbox source (Dockerfiles, go.mod, package-lock.json) or image environment.
+
+Pandbox source: https://github.com/koltsovdev/pandbox
+To ask for a licence text or for source code, open an issue there.

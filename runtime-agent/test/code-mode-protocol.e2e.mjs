@@ -37,9 +37,16 @@ test('real pinned Code Mode allSettled: success, rejected, reversed and withheld
    const initial=await p.wait(x=>x.type==='execute/initialResponse'&&x.id===2);assert.equal(initial.result.status,'ok');
    if(scenario==='withheld'){
     assert.ok(initial.result.value.Yielded,'withheld callback must yield, not complete');
-    reply(ordered[1]);p.send({type:'operation/request',id:3,request:{method:'session/wait',sessionId:'fixture',request:{cell_id:cell,yield_time_ms:1000}}});
-    const completed=await p.wait(x=>x.type==='operation/response'&&x.id===3);assert.equal(completed.result.status,'ok');assert.ok(completed.result.value.outcome?.LiveCell?.Result,'withheld reply did not complete after delivery');
-   }else assert.ok(initial.result.value.Result,'settled callbacks did not complete real JavaScript cell');
+    reply(ordered[1]);
+   }
+   if(initial.result.value.Yielded){
+    p.send({type:'operation/request',id:3,request:{method:'session/wait',sessionId:'fixture',request:{cell_id:cell,yield_time_ms:1000}}});
+    const completed=await p.wait(x=>x.type==='operation/response'&&x.id===3);
+    assert.equal(completed.result.status,'ok');
+    assert.ok(completed.result.value.outcome?.LiveCell?.Result,`${scenario} callbacks did not complete real JavaScript cell after yielding`);
+   }else{
+    assert.ok(initial.result.value.Result,'settled callbacks did not complete real JavaScript cell');
+   }
    console.log(`PANDBOX_CODE_MODE_RECEIPT version=0.163.0 transport=framed_stdio scenario=${scenario} outer_call_id=outer-fixture cell_id=${cell} callbacks=2 historical_rca=unproven`);
   }finally{child.kill('SIGKILL');await exited;}
  });

@@ -1,12 +1,17 @@
 import { isAgentTab } from "./agents";
 import { WorkspaceConnectionBadge, type ConnectionBadgeState } from "./WorkspaceConnectionBadge";
-import { apiSessionRename, apiSessionTitle } from "./sessionTitle";
+import { apiSessionTitle } from "./sessionTitle";
 import { isUnfinishedCreation } from "./sessionProjection";
 import {apiSessionActivity, integrationUnverified, type RuntimeSource} from "./headlessPresentation";
 import { Button } from "./ui/Button";
 import { useDateTime } from "./ui/DateTime";
-import { InlineTitleEditor, TitleRenameButton, useTitleRename, type RenameController } from "./ui/InlineTitleEditor";
-import { RecapSwitch } from "./features/recap/RecapSwitch";
+import { useTitleRename, type RenameController } from "./ui/InlineTitleEditor";
+import { useRecapSetting } from "./features/recap/useRecapSetting";
+import { SessionTitleMenu } from "./ui/SessionTitleMenu";
+import { aboutSandbox } from "./features/about-sandbox/AboutSandbox";
+import { SandboxBadge } from "./SandboxBadge";
+import type { WorkspaceCoordinator } from "./workspaceStream";
+import "./features/recap/recap.css";
 import {
   Fragment,
   type CSSProperties,
@@ -22,7 +27,6 @@ import {
 import { ActivityIndicator, SessionActivityIndicator, tabPresentation } from "./AgentStatus";
 import { api, type Owner, type OwnerView, type Repository, type Session, type TerminalResource } from "./api";
 import type { PendingCreation } from "./features/new-sandbox/preferences";
-import { useOwnerTheme } from "./features/account/OwnerThemeProvider";
 import { ThemeToggle } from "./features/account/ThemeControls";
 import { useOwnerView } from "./features/account/OwnerViewProvider";
 import { SidebarViewOptions } from "./features/account/SidebarViewOptions";
@@ -33,17 +37,10 @@ async function requestTabTitle(id: string, title: string) {
 }
 
 export function useTerminalRename(onChanged: (tab: TerminalResource) => void, scope = "default") {
-  return useTitleRename("Tab", requestTabTitle, onChanged, scope);
+  return useTitleRename(requestTabTitle, onChanged, scope);
 }
 
-export function SandboxBadge({ sandbox, className = "" }: { sandbox: Session; className?: string }) {
-  const { sandboxNameStyle } = useOwnerTheme();
-  const identity = sandbox.display_identity;
-  if (sandboxNameStyle === "text") return <span className="sandbox-name-text">{identity?.name ?? "Sandbox"}</span>;
-  if (!identity) return <strong className={`sandbox-badge ${className}`}>SANDBOX</strong>;
-  const style = { "--sandbox-color": identity.background, "--sandbox-ink": identity.foreground } as CSSProperties;
-  return <strong className={`sandbox-badge ${className}`} style={style}>{identity.name}</strong>;
-}
+export { SandboxBadge };
 
 function repositoryLabel(sandbox: Session, repositories: Repository[]) {
   if (sandbox.repository_path) return sandbox.repository_path;
@@ -97,24 +94,23 @@ function orderSidebarSessions(sessions: Session[], sort: NonNullable<OwnerView["
     Number(a.launch_mode !== "headless") - Number(b.launch_mode !== "headless"));
 }
 
-function SessionRow({ sandbox, title, label, ariaLabel, tooltip, indicator, grouped, selected, onSelect, renameAction, terminalID, badge }: {
+function SessionRow({ sandbox, title, label, ariaLabel, tooltip, indicator, grouped, selected, onSelect, terminalID, badge }: {
   sandbox: Session; title: string; label: string; indicator: ReactNode; grouped: boolean; selected: boolean;
-  onSelect: () => void; renameAction?: ReactNode; terminalID?: string; badge?: ReactNode; ariaLabel?: string; tooltip?: string;
+  onSelect: () => void; terminalID?: string; badge?: ReactNode; ariaLabel?: string; tooltip?: string;
 }) {
   return <div className={`session-row ${grouped ? "grouped-tab-row" : "flat-tab-row"}`}>
     <Button variant="secondary" className={`session-link tab-link${selected ? " active" : ""}`} aria-current={selected ? "page" : undefined} aria-label={ariaLabel ?? `${title}: ${label}`} title={tooltip} data-full-label={title} data-terminal-id={terminalID} onClick={onSelect}>
       {indicator}<span>{badge ? <span className="session-row-title"><strong dir="auto">{title}</strong>{badge}</span> : <strong>{title}</strong>}{grouped ? null : <SandboxBadge sandbox={sandbox} />}</span>
-    </Button>{renameAction}
+    </Button>
   </div>;
 }
 
-function HeadlessRow({ sandbox, source, now, selected, onSelect, rename }: {
-  sandbox: Session; source?: RuntimeSource; now: number; selected: boolean; onSelect: () => void; rename?: RenameController;
+function HeadlessRow({ sandbox, source, now, selected, onSelect }: {
+  sandbox: Session; source?: RuntimeSource; now: number; selected: boolean; onSelect: () => void;
 }) {
   const { timeZone } = useDateTime();
   const view = apiSessionActivity(sandbox, source, now, timeZone);
   const title = apiSessionTitle(sandbox);
-  const { renamer, editor } = apiSessionRename(sandbox, rename, "sidebar");
   const name = sandbox.display_identity?.name;
   const integration = sandbox.session_integration;
   const messenger = integration === "mattermost" ? "Mattermost" : integration === "telegram" ? "Telegram" : undefined;
@@ -128,31 +124,22 @@ function HeadlessRow({ sandbox, source, now, selected, onSelect, rename }: {
       <path d="M6 4h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-7l-6 4v-4a3 3 0 0 1-2-3V7a3 3 0 0 1 3-3Z" />
     </svg> : integration === "api" ? <small className="api-session-label">API</small> : undefined;
   return <section className="sandbox-group" data-sandbox-id={sandbox.id} data-sidebar-kind="api">
-    {editor ? <div className="session-row flat-tab-row" data-editing={sandbox.id}>
-      <SessionActivityIndicator view={view} />
-      <InlineTitleEditor controller={editor} className="tab-name" />
-    </div> : <SessionRow sandbox={sandbox} title={title} label={view.label} ariaLabel={ariaLabel} tooltip={title}
-      indicator={<SessionActivityIndicator view={view} />} grouped={false} selected={selected} onSelect={onSelect} badge={origin}
-      renameAction={renamer && <TitleRenameButton controller={renamer} surface="sidebar" target={{ id: sandbox.id, title }} />} />}
+    <SessionRow sandbox={sandbox} title={title} label={view.label} ariaLabel={ariaLabel} tooltip={title}
+      indicator={<SessionActivityIndicator view={view} />} grouped={false} selected={selected} onSelect={onSelect} badge={origin} />
   </section>;
 }
 
-function TabRow({ sandbox, tab, grouped, selected, now, rename, onSelect }: {
+function TabRow({ sandbox, tab, grouped, selected, now, onSelect }: {
   sandbox: Session;
   tab: TerminalResource;
   grouped: boolean;
   selected: boolean;
   now: number;
-  rename: RenameController;
   onSelect: () => void;
 }) {
   const view = tabPresentation(tab, now);
-  const editing = rename.state?.id === tab.id && rename.state.surface === "sidebar";
-  if (editing) return <div className={`session-row ${grouped ? "grouped-tab-row" : "flat-tab-row"}`} data-editing={tab.id}>
-    <ActivityIndicator tab={tab} now={now} />
-    <InlineTitleEditor controller={rename} className="tab-name" />
-  </div>;
-  return <SessionRow sandbox={sandbox} title={tab.title} label={view.label} grouped={grouped} selected={selected} onSelect={onSelect} terminalID={tab.id} indicator={<ActivityIndicator tab={tab} now={now} />} renameAction={<TitleRenameButton controller={rename} target={tab} surface="sidebar" />} />;
+  return <SessionRow sandbox={sandbox} title={tab.title} label={view.label} grouped={grouped} selected={selected}
+    onSelect={onSelect} terminalID={tab.id} indicator={<ActivityIndicator tab={tab} now={now} />} />;
 }
 
 const minSidebarWidth = 224;
@@ -162,7 +149,7 @@ export function clampSidebarWidth(width: number) {
   return Math.max(minSidebarWidth, Math.min(maxSidebarWidth, window.innerWidth - 320, width));
 }
 
-export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selectedSandbox, selectedTab, settingsSelected, creation, grouped: groupPreference, inventoryReady, connectionBadge, runtimeSource, now, cursors, pageLoads, pageErrors, width, rename, sessionRename, mobileOpen, blocked, onWidth, onWidthCommit, onGrouped, onNew, onSettings, onSelectCreation, onSelectSandbox, onSelectTab, onOpenTab, onLoadMore, onLoadMoreSessions, canOpenTab, onHideMobile, onNavigate }: {
+export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selectedSandbox, selectedTab, settingsSelected, creation, grouped: groupPreference, inventoryReady, connectionBadge, runtimeSource, now, cursors, pageLoads, pageErrors, width, mobileOpen, blocked, onWidth, onWidthCommit, onGrouped, onNew, onSettings, onSelectCreation, onSelectSandbox, onSelectTab, onOpenTab, onLoadMore, onLoadMoreSessions, canOpenTab, onHideMobile, onNavigate }: {
   owner: Owner;
   sandboxes: Session[];
   tabs: Record<string, TerminalResource[]>;
@@ -180,8 +167,6 @@ export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selecte
   pageLoads: Record<string, boolean>;
   pageErrors: Record<string, string>;
   width: number;
-  rename: RenameController;
-  sessionRename?: RenameController;
   mobileOpen: boolean;
   blocked: boolean;
   onWidth: (value: number) => void;
@@ -263,7 +248,7 @@ export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selecte
     const unavailable = Boolean(sandbox.incompatibility);
     const rows = (unavailable ? [] : tabs[sandbox.id] ?? []).map(tab => (
       <TabRow key={tab.id} sandbox={sandbox} tab={tab} grouped={grouped} selected={selectedTab === tab.id}
-        now={now} rename={rename} onSelect={() => navigate(() => onSelectTab(sandbox.id, tab.id))} />
+        now={now} onSelect={() => navigate(() => onSelectTab(sandbox.id, tab.id))} />
     ));
     if (!grouped && rows.length) return <Fragment key={sandbox.id}>{rows}</Fragment>;
 
@@ -292,7 +277,7 @@ export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selecte
     </section>;
   };
   return <aside id="workspace-sidebar" className={`sidebar${mobileOpen ? " mobile-menu-open" : ""}`} aria-label="Primary navigation" inert={blocked || undefined} style={{ "--sidebar-width": `${width}px` } as CSSProperties}>
-    <div className="sidebar-header"><div className="brand"><span className="brand-mark">P<WorkspaceConnectionBadge state={connectionBadge ?? null} /></span><strong>Pandbox</strong></div><button ref={mobileClose} className="mobile-menu-close" aria-label="Hide menu" title="Hide menu" onClick={onHideMobile}><CloseIcon /></button></div>
+    <div className="sidebar-header"><div className="brand"><span className="brand-mark"><WorkspaceConnectionBadge state={connectionBadge ?? null} /></span><strong>Pandbox</strong></div><button ref={mobileClose} className="mobile-menu-close" aria-label="Hide menu" title="Hide menu" onClick={onHideMobile}><CloseIcon /></button></div>
     <button className="new-session" onClick={() => navigate(onNew, "modal")}><PlusIcon /><strong>New session</strong></button>
     <nav className="session-nav" aria-label="Sessions">
       <div className="nav-heading"><SidebarViewOptions settings={viewSettings} />{canGroup && <Button variant="secondary" className={`group-toggle${grouped ? " active" : ""}`} aria-label="Group by sandbox" title="Group terminal tabs by sandbox" aria-pressed={grouped} onClick={() => onGrouped(!grouped)}><ContainerIcon /></Button>}</div>
@@ -308,7 +293,7 @@ export function WorkspaceSidebar({ owner, sandboxes, tabs, repositories, selecte
           return <section className="sidebar-project" key={project.key} aria-labelledby={headingID}>
             {project.title && <h3 className="sidebar-project-title" id={headingID} title={project.title}>{project.title}</h3>}
             {project.sessions.map(sandbox => sandbox.launch_mode === "headless"
-              ? <HeadlessRow key={sandbox.id} sandbox={sandbox} rename={sessionRename}
+              ? <HeadlessRow key={sandbox.id} sandbox={sandbox}
                 source={runtimeSource} now={now} selected={selectedSandbox === sandbox.id}
                 onSelect={() => navigate(() => onSelectSandbox(sandbox))} />
               : renderTerminalSandbox(sandbox))}
@@ -329,9 +314,10 @@ export function MobileMenuButton({ open, disabled, buttonRef, connectionBadge, o
   return <button ref={buttonRef} className="mobile-menu-button workspace-menu-button" aria-label="Open navigation" aria-controls="workspace-sidebar" aria-expanded={open} disabled={disabled} onClick={onOpen}><MenuIcon /><WorkspaceConnectionBadge state={connectionBadge ?? null} /></button>;
 }
 
-export function TerminalHeader({ tab, sandbox, repository, now, rename, closing, error, actionsId, onClose, onForceClose, onRecapChanged }: {
+export function TerminalHeader({ tab, sandbox, workspace, repository, now, rename, closing, error, actionsId, onClose, onForceClose, onRecapChanged }: {
   tab: TerminalResource;
   sandbox?: Session;
+  workspace?: WorkspaceCoordinator;
   repository: string;
   now: number;
   rename: RenameController;
@@ -344,21 +330,22 @@ export function TerminalHeader({ tab, sandbox, repository, now, rename, closing,
 }) {
   const view = tabPresentation(tab, now);
   const cleanupUnconfirmed = view.label === "Cleanup unconfirmed";
-  const editing = rename.state?.id === tab.id && rename.state.surface === "header";
   const showRecap = isAgentTab(tab) && !sandbox?.task_description;
-  const control = showRecap && onRecapChanged
-    ? <RecapSwitch key={tab.id} kind="terminal" resource={tab} onSaved={onRecapChanged} />
-    : undefined;
+  const setting = useRecapSetting(showRecap && onRecapChanged
+    ? { kind: "terminal", resource: tab, onSaved: onRecapChanged } : undefined);
   const description = sandbox?.task_description || (showRecap && tab.recap_enabled !== false ? tab.recap?.summary : undefined);
-  return <SessionHeader description={description} descriptionControl={control} repository={repository} error={error || (cleanupUnconfirmed ? "Process cleanup is not confirmed. You can retry Force close." : undefined)} title={editing ? <InlineTitleEditor controller={rename} className="header-title" /> : <div className="header-title-line"><h1 title={tab.title}>{tab.title}</h1><TitleRenameButton controller={rename} target={tab} surface="header" /></div>} metadata={<>
+  return <SessionHeader description={description} descriptionBelow={showRecap && Boolean(onRecapChanged)}
+    repository={repository} error={error || (cleanupUnconfirmed ? "Process cleanup is not confirmed. You can retry Force close." : undefined)}
+    title={<SessionTitleMenu id={tab.id} title={tab.title} rename={rename} recap={showRecap && onRecapChanged ? setting : undefined}
+      about={sandbox && aboutSandbox(sandbox, workspace)} />} metadata={<>
         {sandbox ? <SandboxBadge sandbox={sandbox} className="header-sandbox-badge" /> : null}
         {isAgentTab(tab) ? <><span>Model: {view.model}</span><span>Effort: {view.effort === "default" ? "Default" : view.effort}</span></> : null}
         <span className={`runtime-status${view.stale ? " stale" : ""}`}><ActivityIndicator tab={tab} now={now} /><span>{isAgentTab(tab) ? view.label : tab.state === "running" ? "Terminal" : view.label}</span></span>
       </>} actions={<><div id={actionsId} className="terminal-header-input-actions" /><button className="close-tab-button" disabled={closing} onClick={onClose}><CloseIcon /><span>{closing ? cleanupUnconfirmed ? "Cleanup unconfirmed" : "Closing…" : "Close tab"}</span></button>{closing && onForceClose ? <button className="close-tab-button" onClick={onForceClose}>Force close</button> : null}</>} />;
 }
 
-export function SessionHeader({ title, repository, metadata, actions, error, description, descriptionControl, headless }: {
-  description?: string; descriptionControl?: ReactNode; title: ReactNode; repository: string;
+export function SessionHeader({ title, repository, metadata, actions, error, description, descriptionBelow, headless }: {
+  description?: string; descriptionBelow?: boolean; title: ReactNode; repository: string;
   metadata: ReactNode; actions?: ReactNode; error?: string; headless?: { integration: ReactNode; context?: ReactNode };
 }) {
   const repositoryLabel = <small className="header-repository">{repository || "Repository unavailable"}</small>;
@@ -369,15 +356,14 @@ export function SessionHeader({ title, repository, metadata, actions, error, des
           ? <div className="headless-header-origin">{repositoryLabel}{typeof headless.integration === "string" ? <small className="header-repository">{headless.integration}</small> : headless.integration}</div>
           : repositoryLabel}
         <div className="terminal-metadata">{metadata}</div>
-        {!headless && !descriptionControl && description ? <p className="session-recap">{description}</p> : null}
+        {!headless && !descriptionBelow && description ? <p className="session-recap">{description}</p> : null}
         {error ? <small className="rename-error" role="alert">{error}</small> : null}
       </div>
-      <div className="terminal-header-actions">{actions}</div>
+      {actions && <div className="terminal-header-actions">{actions}</div>}
     </div>
     {headless && <div className="headless-header-context">{headless.context}</div>}
-    {((headless && description) || descriptionControl) ? <div className="session-summary-row">
-      {description ? <p className="session-recap">{description}</p> : null}
-      {descriptionControl}
+    {(headless || descriptionBelow) && description ? <div className="session-summary-row">
+      <p className="session-recap">{description}</p>
     </div> : null}
   </header>;
 }

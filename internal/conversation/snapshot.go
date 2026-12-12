@@ -25,6 +25,9 @@ type Snapshot struct {
 	IdleSeconds  *int                  `json:"idle_seconds,omitempty"`
 	Participants []ParticipantSnapshot `json:"participants"`
 
+	// ServiceControlled turns off ordinary message commands.
+	ServiceControlled bool `json:"service_controlled,omitempty"`
+
 	// Messenger: "on" or "unsupported", what the sandbox gives
 	// the conversation; absent without the messenger.
 	Messenger      string `json:"messenger,omitempty"`
@@ -171,7 +174,7 @@ func (c Conversation) Snapshot() Snapshot {
 	published := c.EventSeq - min(c.Unpublished, c.EventSeq)
 	snapshot := Snapshot{ID: c.ID, SessionID: c.SessionID, Status: c.PublicStatus(), StatusReason: c.StatusReason, StateSeq: c.EventSeq, EventSeq: published,
 		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, StoppedAt: c.StoppedAt, IdleSeconds: c.IdleSeconds, Participants: []ParticipantSnapshot{},
-		Messenger: c.Messenger, MessengerScope: c.MessengerScope}
+		Messenger: c.Messenger, MessengerScope: c.MessengerScope, ServiceControlled: c.ServiceControlled}
 	if c.StopStatus != "" && !c.Status.Terminal() {
 		snapshot.StatusReason = c.StopReason
 	}

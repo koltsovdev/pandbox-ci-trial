@@ -61,6 +61,7 @@ type ArtifactEvidence struct {
 	Kind                   string                 `json:"kind,omitempty"`
 	EnvironmentFingerprint string                 `json:"environment_fingerprint,omitempty"`
 	BuildContract          string                 `json:"build_contract,omitempty"`
+	RuntimeIdentity        string                 `json:"runtime_identity,omitempty"`
 	LocalImage             artifact.LocalImage    `json:"local_image"`
 	Image                  string                 `json:"image"`
 	BuildKey               string                 `json:"build_key"`
@@ -100,13 +101,6 @@ func CapabilityReportNeedsRetry(report *CodexCapabilityReport) bool {
 	return capabilityReportNeedsRetry(report)
 }
 
-func evidenceMatchesArtifact(e ArtifactEvidence, artifact Artifact) bool {
-	return e.SchemaVersion == CapabilityEvidenceVersion && e.Image == artifact.Image && e.BuildKey == artifact.BuildKey &&
-		e.Platform == artifact.Platform && e.BaseImage == artifact.BaseImage && e.RecipeRevision == artifact.RecipeRevision &&
-		e.SourceIdentity == artifact.SourceIdentity && e.SourceIntegrity == artifact.Integrity && e.BuildInputDigest == artifact.BuildInputDigest &&
-		e.Tool == artifact.Tool && e.Version == artifact.Version && e.LocalImage.Validate() == nil && e.LocalImage.ImageID == artifact.Image && e.LocalImage.Platform == artifact.Platform && e.LocalImage == artifact.LocalImage
-}
-
 func applyCodexEnvironmentBinding(resolution *environment.Resolution, proof ArtifactEvidence) {
 	if proof.Codex == nil || !capabilityVerified(proof.Codex.PlainTUI) {
 		return
@@ -117,40 +111,5 @@ func applyCodexEnvironmentBinding(resolution *environment.Resolution, proof Arti
 		resolution.CodexMetadataProvider = proof.Codex.Observer.MetadataProvider
 	} else {
 		resolution.CodexMetadataProvider = "legacy-process-v1"
-	}
-}
-
-func artifactSupportsRole(artifact Artifact, role string) bool {
-	if artifact.ProbeProfile == CodexProbeProfileV3 && artifact.CodexCapabilities != nil {
-		switch role {
-		case "auth-owner":
-			return capabilityVerified(artifact.CodexCapabilities.AuthOwner)
-		case "managed-exec":
-			return capabilityVerified(artifact.CodexCapabilities.ManagedExec)
-		case "plain-tui":
-			return capabilityVerified(artifact.CodexCapabilities.PlainTUI)
-		case "app-server":
-			return capabilityVerified(artifact.CodexCapabilities.AppServer)
-		case "observer":
-			return capabilityVerified(artifact.CodexCapabilities.Observer)
-		}
-	}
-	evidence, err := ParseArtifactEvidence(artifact.Evidence)
-	if err != nil || !evidenceMatchesArtifact(evidence, artifact) || evidence.ProbeProfile != CodexProbeProfileV3 || evidence.Codex == nil {
-		return false
-	}
-	switch role {
-	case "auth-owner":
-		return capabilityVerified(evidence.Codex.AuthOwner)
-	case "managed-exec":
-		return capabilityVerified(evidence.Codex.ManagedExec)
-	case "plain-tui":
-		return capabilityVerified(evidence.Codex.PlainTUI)
-	case "app-server":
-		return capabilityVerified(evidence.Codex.AppServer)
-	case "observer":
-		return capabilityVerified(evidence.Codex.Observer)
-	default:
-		return false
 	}
 }
