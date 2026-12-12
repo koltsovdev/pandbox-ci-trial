@@ -92,6 +92,6 @@ func (p catalogLogProjection) publish(storeErr error, applied bool) {
 	} else if applied && p.chunk.Failure != nil {
 		slog.Warn("Component catalog failure published", "event", "catalog_failure_published", "outcome", "failed", "component_kind", p.claim.Key.Kind, "component_id", p.claim.Key.ID, "backend", backend, "generation", p.claim.Refresh.Generation, "fence", p.claim.Refresh.Fence, "snapshot_revision", p.revision, "error_code", code, "retryable", retryable)
 	} else if applied && p.chunk.Complete {
-		slog.Info("Component catalog refresh completed", "event", "catalog_refresh_completed", "outcome", "succeeded", "component_kind", p.claim.Key.Kind, "component_id", p.claim.Key.ID, "backend", backend, "generation", p.claim.Refresh.Generation, "fence", p.claim.Refresh.Fence, "snapshot_revision", p.revision, "release_count", len(p.chunk.Releases))
+		slog.Info("Component catalog refresh completed", "event", "catalog_refresh_completed", "outcome", "succeeded", "component_kind", p.claim.Key.Kind, "component_id", p.claim.Key.ID, "backend", backend, "generation", p.claim.Refresh.Generation, "fence", p.claim.Refresh.Fence, "snapshot_revision", p.revision, "release_count", len(p.chunk.Releases), "history_limited", p.chunk.Continuation.HistoryLimited)
 	}
 }

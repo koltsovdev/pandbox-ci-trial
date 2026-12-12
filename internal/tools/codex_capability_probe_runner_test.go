@@ -3,8 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	runtimeagent "github.com/koltsovdev/pandbox/runtime-agent"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,21 +12,63 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/artifact"
+	runtimeagent "github.com/koltsovdev/pandbox/runtime-agent"
 )
 
+func TestToolUnitCodexEvidencePreservesOptionalCapabilityVerdicts(t *testing.T) {
+	const verified = `{"status":"verified"}`
+	const unsupported = `{"status":"unsupported","reason_code":"fixture_contract_missing"}`
+	const uncertain = `{"status":"probe_error","reason_code":"fixture_timeout"}`
+	for _, test := range []struct {
+		name, plainTUI, appServer string
+		class                     FailureClass
+	}{
+		{name: "optional capability unsupported", plainTUI: verified, appServer: unsupported},
+		{name: "terminal support missing", plainTUI: unsupported, appServer: verified, class: FailureCompatibility},
+		{name: "optional probe did not finish", plainTUI: verified, appServer: uncertain, class: FailureInfrastructure},
+		{name: "incomplete probe takes precedence over unsupported terminal", plainTUI: unsupported, appServer: uncertain, class: FailureInfrastructure},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			receipt := fmt.Sprintf("%s%s\n%s%s\n%s%s\n%s%s\n%s%s\n",
+				codexManagedExecCapabilityMarker, verified, codexPlainTUICapabilityMarker, test.plainTUI,
+				codexAppServerCapabilityMarker, test.appServer, codexAuthOwnerCapabilityMarker, verified,
+				codexObserverCapabilityMarker, `{"status":"verified","adapter_contract":"codex-app-server-v1","metadata_provider":"proxy-v1"}`)
+			report, err := verifiedUnitCodex([]byte(receipt))
+			if test.class == "" {
+				if err != nil || report == nil || report.AppServer.Status != CapabilityUnsupported {
+					t.Fatalf("workspace admission lost the optional capability verdict: %+v %v", report, err)
+				}
+				return
+			}
+			var failure *ClassifiedError
+			if report != nil || !errors.As(err, &failure) || failure.Class != test.class {
+				t.Fatalf("expected %s with no publishable report, got %+v %v", test.class, report, err)
+			}
+		})
+	}
+}
+
+func TestToolUnitVerdictRevisionChangesOnlyVerification(t *testing.T) {
+	input := artifact.ToolInputs{Tool: "codex", Version: "0.157.0", Backend: "npm:@openai/codex", Platform: "linux/amd64", BaseABI: "fixture"}
+	installKey := input.InstalledKey("frozen-lock")
+	prior := artifact.ToolUnitVerification{Runtime: "runtime", Policy: toolUnitProbePolicy([]byte("tool-unit-verdict-v1"))}
+	current := prior
+	current.Policy = toolUnitProbePolicy(toolUnitVerdictPolicy)
+	if prior.Key(installKey) == current.Key(installKey) {
+		t.Fatal("a changed verdict policy reused the stale verification receipt for the same installed bytes")
+	}
+}
+
 func TestGeneratedCapabilityRunnerCanonicalContract(t *testing.T) {
-	a := Artifact{Tool: "codex", Version: "0.154.0", SourceURL: "https://registry.npmjs.org/@openai/codex/-/codex-0.154.0.tgz", Integrity: "sha512-fixture", RecipeRevision: CurrentRecipeRevision}
-	a.BuildInput = []byte(fmt.Sprintf(`{"packages":{"node_modules/@openai/codex":{"version":%q,"integrity":%q,"resolved":%q}}}`, a.Version, a.Integrity, a.SourceURL))
-	a.BuildInputDigest = sha256Hex(a.BuildInput)
 	dir := t.TempDir()
-	if err := materializeBuildContext(t.Context(), dir, a); err != nil {
-		t.Fatal(err)
+	for name, content := range codexUnitProbeFiles() {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	df, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapper := regexp.MustCompile(`run_probe\(\) \{[^}]+};`).FindString(string(df))
+	wrapper := regexp.MustCompile(`run_probe\(\) \{[^}]+};`).FindString(unitCodexProbes)
 	if wrapper != codexCapabilityShellRunner {
 		t.Fatalf("generated wrapper differs: %s", wrapper)
 	}

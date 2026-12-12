@@ -270,8 +270,8 @@ func (permanentPlanner) BuildPreparationPlan(context.Context, Record) (Preparati
 	return PreparationPlan{}, fmt.Errorf("%w: repository ID is invalid", ErrPermanentProvisioning)
 }
 
-func (permanentPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error) {
-	return nil, nil
+func (permanentPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error) {
+	return MaterializedWorkspace{}, nil
 }
 
 func TestControllerPermanentPlanFailureDoesNotRetry(t *testing.T) {
@@ -658,6 +658,15 @@ func TestControllerD02DeleteAndScanHaveOneDestructiveOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller.SetFacade(service)
+	prepared := make(chan struct{}, 1)
+	controller.SetDeletionPreparation(func(ctx context.Context, ownerID, sessionID string) error {
+		record, err := service.Get(ctx, ownerID, sessionID)
+		if err != nil || record.Status != StateDeleting || record.ID != "delete-owner" {
+			t.Errorf("deletion preparation received %+v, %v", record, err)
+		}
+		prepared <- struct{}{}
+		return nil
+	})
 	controller.Start()
 	defer controller.Close()
 	controller.Notify("delete-owner")
@@ -665,6 +674,15 @@ func TestControllerD02DeleteAndScanHaveOneDestructiveOwner(t *testing.T) {
 	case <-runtime.entered:
 	case <-time.After(time.Second):
 		t.Fatal("delete did not start")
+	}
+	if record, err := service.Get(t.Context(), "owner", "delete-owner"); err != nil ||
+		record.Status != StateDeleting || record.Lifecycle.Delete == nil || record.Lifecycle.Delete.Step != StepDeleteResources {
+		t.Fatalf("runtime removal began without a durable deleting state: %+v, %v", record, err)
+	}
+	select {
+	case <-prepared:
+	default:
+		t.Fatal("the runtime was deleted before conversation stop preparation")
 	}
 	for range 100 {
 		controller.Notify("delete-owner")
@@ -710,12 +728,81 @@ func TestSafeDeleteInspectionFailureReopensAdmission(t *testing.T) {
 	controller, _ := NewController(context.Background(), 1, repository, runtime, runtime, passProvisioner{}, fixedImages("image"), DefaultControllerConfig(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	controller.SetFacade(service)
 	defer controller.Close()
+	controller.SetDeletionPreparation(func(context.Context, string, string) error {
+		t.Error("conversation stop was prepared for a rejected deletion")
+		return nil
+	})
 	result, err := controller.DriveAccepted(context.Background(), "inspect-failure")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Status != StateReady || !gateOpen || result.Lifecycle.LastDeleteResult == nil || result.Lifecycle.LastDeleteResult.Reason != "inspection_failed" {
 		t.Fatalf("inspection failure result=%+v gate_open=%v", result, gateOpen)
+	}
+}
+
+func TestDeletionProceedsWhenConversationPreparationFails(t *testing.T) {
+	for _, preparationErr := range []error{errors.New("conversation store unavailable"), context.DeadlineExceeded} {
+		t.Run(preparationErr.Error(), func(t *testing.T) {
+			now := time.Now().UTC()
+			lifecycle := NewLifecycle("sandbox", now)
+			lifecycle.Provision.Step = StepComplete
+			lifecycle.PendingDelete = &DeleteIntent{OperationID: "delete-sandbox", Force: true, RequestedAt: now}
+			repository := &sessionRepo{records: map[string]Record{"sandbox": {
+				ID: "sandbox", OwnerID: "owner", Status: StateReady, ContainerID: "workspace", Lifecycle: lifecycle,
+			}}}
+			runtime := &fakeRuntime{}
+			service, err := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller, err := service.lifecycleController()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer controller.Close()
+			attempts := 0
+			controller.SetDeletionPreparation(func(context.Context, string, string) error {
+				attempts++
+				return preparationErr
+			})
+			result, err := controller.DriveAccepted(t.Context(), "sandbox")
+			if err != nil || result.Status != StateDeleted || runtime.deletes != 1 || attempts != 1 {
+				t.Fatalf("status=%s, error=%v, runtime deletes=%d, preparation calls=%d", result.Status, err, runtime.deletes, attempts)
+			}
+		})
+	}
+}
+
+func TestDeletionRetryPersistsDeletingBeforeRuntimeRemoval(t *testing.T) {
+	now := time.Now().UTC()
+	lifecycle := NewLifecycle("sandbox", now)
+	lifecycle.Provision.Step = StepComplete
+	lifecycle.Delete = &DeleteLifecycle{OperationID: "delete-sandbox", Force: true, RequestedAt: now, Step: StepDeleteResources}
+	lifecycle.LastDeleteResult = &DeleteResult{OperationID: "delete-sandbox", Outcome: "failed"}
+	repository := &sessionRepo{records: map[string]Record{"sandbox": {
+		ID: "sandbox", OwnerID: "owner", Status: StateFailed, ContainerID: "workspace", Lifecycle: lifecycle,
+	}}}
+	runtime := &fakeRuntime{}
+	service, err := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller, err := service.lifecycleController()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controller.Close()
+	controller.SetDeletionPreparation(func(ctx context.Context, ownerID, id string) error {
+		record, err := service.Get(ctx, ownerID, id)
+		if err != nil || record.Status != StateDeleting || record.Lifecycle.LastDeleteResult != nil || runtime.deletes != 0 {
+			t.Errorf("retry was not durable before runtime removal: %+v, %v", record, err)
+		}
+		return nil
+	})
+	result, err := controller.DriveAccepted(t.Context(), "sandbox")
+	if err != nil || result.Status != StateDeleted || runtime.deletes != 1 {
+		t.Fatalf("status=%s, error=%v, runtime deletes=%d", result.Status, err, runtime.deletes)
 	}
 }
 

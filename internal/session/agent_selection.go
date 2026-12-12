@@ -25,6 +25,13 @@ type AgentSelection struct {
 	Effort string `bson:"effort" json:"effort"`
 }
 
+// RecentAgentModel is the latest successful create using a model on this account.
+type RecentAgentModel struct {
+	AgentSelection `bson:",inline"`
+	SucceededAt    time.Time `bson:"succeeded_at" json:"succeeded_at"`
+	SourceID       string    `bson:"source_id" json:"-"`
+}
+
 func (s AgentSelection) Valid() bool {
 	if !agents.IsAgent(s.Kind) {
 		return false

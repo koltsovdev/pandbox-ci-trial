@@ -461,7 +461,7 @@ function AuthShell({ title, subtitle, centered = false, keepFocus = false, autoF
   const focusTrap = useFocusTrap(keepFocus)
   return (
     <main ref={focusTrap} className={`auth-shell${centered ? ' centered' : ''}`} aria-labelledby={title ? titleId : undefined}>
-      <p className="eyebrow">Pandbox</p>
+      <p className="eyebrow"><span className="brand-mark" aria-hidden="true" />Pandbox</p>
       {title && <h1 id={titleId} tabIndex={keepFocus ? -1 : undefined} data-autofocus={(keepFocus && autoFocusHeading) || undefined}>{title}</h1>}
       {subtitle && <p>{subtitle}</p>}
       {children}
