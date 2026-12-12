@@ -80,6 +80,15 @@ type recordingSink struct {
 	deferred  func(uint64, error)
 }
 
+type shutdownTestSink struct {
+	recordingSink
+	send func(context.Context, conversation.Event) Result
+}
+
+func (s *shutdownTestSink) SendEvent(ctx context.Context, _ conversation.Conversation, event conversation.Event) Result {
+	return s.send(ctx, event)
+}
+
 func (s *recordingSink) SendEvent(_ context.Context, _ conversation.Conversation, event conversation.Event) Result {
 	s.delivered = append(s.delivered, fmt.Sprintf("%s:%d", event.Type, event.Seq))
 	if s.event != nil {
@@ -106,7 +115,7 @@ func (s *recordingSink) NotifyDeferred(_ context.Context, seq uint64, err error)
 }
 
 func testReader(source *scriptedSource, store *checkpointMemory, sink Sink) Reader {
-	return Reader{"owner", "room", source, store, sink}
+	return Reader{OwnerID: "owner", ConversationID: "room", Source: source, Checkpoints: store, Sink: sink}
 }
 
 func testConversation(seq, unpublished uint64, status conversation.Status) conversation.Conversation {
@@ -316,6 +325,54 @@ func TestReaderReportsOnlyVisibleDeliveryWhenCheckpointIsInterrupted(t *testing.
 	}
 }
 
+func TestReaderSettlesOnlyItsAdmittedEventDuringShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stuck bool
+		want  uint64
+	}{
+		{name: "provider acknowledges", want: 1},
+		{name: "provider stays unavailable", stuck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &checkpointMemory{state: Checkpoint{Generation: "generation", Seeded: true}}
+				source := &scriptedSource{t: t, steps: []readStep{{
+					current: testConversation(2, 0, conversation.StatusStopped),
+					events:  []conversation.Event{testEvent(1, "agent.text"), testEvent(2, "agent.text")},
+				}}}
+				ctx, stop := WithShutdownDrain(t.Context())
+				defer stop()
+				sink := &shutdownTestSink{send: func(admitted context.Context, event conversation.Event) Result {
+					if event.Seq != 1 {
+						t.Fatalf("shutdown admitted another event: %d", event.Seq)
+					}
+					stop()
+					if tc.stuck {
+						started := time.Now()
+						<-admitted.Done()
+						if elapsed := time.Since(started); elapsed != shutdownDrainBudget {
+							t.Fatalf("shutdown drain ran for %s", elapsed)
+						}
+						return Result{Outcome: Unconfirmed, Err: admitted.Err()}
+					}
+					time.Sleep(time.Second)
+					if err := admitted.Err(); err != nil {
+						t.Fatalf("shutdown canceled the current acknowledgement: %v", err)
+					}
+					return Result{Outcome: Delivered}
+				}}
+				if err := testReader(source, store, sink).Run(ctx, store.state); !errors.Is(err, context.Canceled) {
+					t.Fatalf("reader shutdown result: %v", err)
+				}
+				if store.state.Seq != tc.want {
+					t.Fatalf("checkpoint = %d, want %d", store.state.Seq, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestReaderStopsWhenCheckpointBelongsToReplacementLink(t *testing.T) {
 	store := &checkpointMemory{state: Checkpoint{Generation: "original", Seeded: true}}
 	current := testConversation(2, 0, conversation.StatusActive)
@@ -420,7 +477,7 @@ func TestReaderWaitsOnceAndResumesDeferredFileWithoutSkipping(t *testing.T) {
 		store := &checkpointMemory{state: Checkpoint{Generation: "generation", Seeded: true}}
 		started := time.Now()
 		var reads []time.Duration
-		notices := 0
+		notices, deferrals := 0, 0
 		readErr := errors.New("workspace is not ready")
 		sink := &recordingSink{
 			event: func(event conversation.Event) Result {
@@ -446,13 +503,20 @@ func TestReaderWaitsOnceAndResumesDeferredFileWithoutSkipping(t *testing.T) {
 				}
 			},
 		}
-		if err := testReader(source, store, sink).Run(t.Context(), store.state); err != nil {
+		reader := testReader(source, store, sink)
+		reader.OnDeferred = func(blocked *Blocked) {
+			deferrals++
+			if blocked.Seq != 1 || blocked.Err != readErr || len(reads) != 1 {
+				t.Fatalf("deferral arrived after the first pending file: %+v, attempts=%d", blocked, len(reads))
+			}
+		}
+		if err := reader.Run(t.Context(), store.state); err != nil {
 			t.Fatal(err)
 		}
 		if want := []time.Duration{0, time.Second, 3 * time.Second, 33 * time.Second, 63 * time.Second}; !reflect.DeepEqual(reads, want) {
 			t.Fatalf("read times = %v, want %v", reads, want)
 		}
-		if want := []uint64{1, 2}; notices != 1 || !reflect.DeepEqual(store.commits, want) {
+		if want := []uint64{1, 2}; notices != 1 || deferrals != 1 || !reflect.DeepEqual(store.commits, want) {
 			t.Fatalf("waiting notices = %d, commits = %v, want once and %v", notices, store.commits, want)
 		}
 	})

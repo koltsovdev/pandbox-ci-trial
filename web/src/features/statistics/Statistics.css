@@ -1,7 +1,3 @@
-.settings-layout[data-active-tab="statistics"] {
-  --settings-gutter: clamp(1rem, 3vw, 1.5rem);
-}
-
 .statistics-design {
   --statistics-surface: var(--color-surface);
   --statistics-border: var(--color-divider);

@@ -1,8 +1,8 @@
 import { emitSnapshot, snapshotProjection } from './resource-diagnostics.mjs';
 import { projectProcessInventory } from './process-inventory-delta.mjs';
 const INTENSE_WINDOW_MS = 60_000;
-const INTENSE_SAMPLE_MS = 1_000;
-const BASELINE_SAMPLE_MS = 5_000;
+const INTENSE_SAMPLE_MS = 5_000;
+const BASELINE_SAMPLE_MS = 30_000;
 const INVENTORY_SAMPLE_MS = 30_000;
 // A sampling gap is reported when the lag exceeds three expected periods.
 const GAP_PERIODS = 3;

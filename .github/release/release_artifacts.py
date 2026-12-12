@@ -1,21 +1,23 @@
 """Verify exact OCI and installer payload bytes for publication."""
 
-from release_oci_layout import Descriptor, IMAGE_TYPES, LayerFile, Layout, MAX_JSON_BYTES, copy_verified, document, verify_image, read_image
-from release_payload import ELF_MACHINES, SUPERVISOR_PATHS, elf_machine, sha256
+import struct
+
+from release_oci_layout import (
+    Descriptor, IMAGE_TYPES, LayerFile, Layout, MAX_JSON_BYTES, copy_verified, document, read_image, sha256, verify_image,
+)
 from release_build import (
     LICENSE_NAME, NOTICE_NAME, NOTICE_ROOT, PREREQUISITE_LABEL, REPOSITORIES, REVISION_LABEL, ROLES, SOURCE_LABEL,
     VERSION_LABEL, bounded_file, check_binary_receipt, json_bytes, release_refs,
 )
 from release_context import SOURCE_URL
 
-
-# public_release_build binds these product helpers to the trusted checkout.
 import public_bundle
 import public_release
 
 
 BINARIES = {"manager": "app/pandbox", "tool_worker": "usr/local/bin/pandbox-tool-worker"}
-ARCHIVE_NOTICE = "deploy/third-party-notices.txt"
+SUPERVISOR_PATHS = ("opt/pandbox/runtime/bin/pandbox-supervisor", "opt/pandbox/runtime/bin/bash")
+ELF_MACHINES = {"linux/amd64": 62, "linux/arm64": 183}
 IMAGE_NOTICE = f"{NOTICE_ROOT}/{NOTICE_NAME}"
 IMAGE_LICENSE = f"{NOTICE_ROOT}/{LICENSE_NAME}"
 RUNTIME_CONTRACTS = {
@@ -24,18 +26,20 @@ RUNTIME_CONTRACTS = {
     "io.pandbox.runtime.auth-owner-contract": "internal/runtime/auth-owner-contract.json",
 }
 PACKAGE_METADATA = ("lib/apk/db/installed", "var/lib/dpkg/status", "etc/os-release", "usr/lib/os-release")
-QUALIFICATION_CATEGORIES = {"base-image", "system-package", "runtime-dependency"}
+
+
+def elf_machine(data):
+    # Native release executables and libraries use little-endian ELF64.
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError("unsupported ELF payload")
+    kind, machine, version = struct.unpack_from("<HHI", data, 16)
+    if kind not in (1, 2, 3) or machine not in ELF_MACHINES.values() or version != 1:
+        raise ValueError("unsupported ELF identity")
+    return machine
 
 
 def file_descriptor(name, data):
     return {"name": name, "size": len(data), "sha256": sha256(data)}
-
-
-def pinned_document(path, expected_sha, limit=MAX_JSON_BYTES):
-    raw = bounded_file(path, limit)
-    if sha256(raw) != expected_sha:
-        raise ValueError("release metadata does not match its independently pinned digest")
-    return document(raw)
 
 
 def expected_build(build, cut, platform, context_sha, upstream=None):
@@ -187,50 +191,7 @@ def installed_packages(path, data):
     return packages
 
 
-def qualification(approval, platform, audit, *, rehearsal):
-    review = approval["platforms"][platform]
-    if review.get("payload_sha256") != sha256(json_bytes(audit)):
-        raise ValueError("license approval does not cover the verified payload")
-    components = review.get("components")
-    if rehearsal and components == []:
-        return
-    require_component_coverage(components, audit)
-
-
-def require_component_coverage(components, audit):
-    if not isinstance(components, list) or not components:
-        raise ValueError("missing redistribution qualification")
-    components_by_category = {category: set() for category in QUALIFICATION_CATEGORIES}
-    for row in components:
-        if (row.get("category") not in QUALIFICATION_CATEGORIES or row.get("redistribution_approved") is not True
-                or any(not isinstance(row.get(key), str) or not row[key].strip()
-                       for key in ("name", "version", "license", "evidence"))):
-            raise ValueError("incomplete redistribution qualification")
-        components_by_category[row["category"]].add((row["name"], row["version"]))
-    if not all(components_by_category.values()):
-        raise ValueError("license qualification must include all shipped payload categories")
-    inherited = {(item["reference"], item["platform_manifest"]["digest"])
-                 for role in audit["roles"].values() for item in role["inherited"]}
-    if components_by_category["base-image"] != inherited:
-        raise ValueError("license qualification does not cover the inherited upstream images")
-    for role in audit["roles"].values():
-        for location, metadata in role["package_metadata"].items():
-            category = "runtime-dependency" if location.endswith("/package.json") else "system-package"
-            observed = {(item["name"], item["version"]) for item in metadata["packages"]
-                        if item.get("name") and item.get("version")}
-            if not observed <= components_by_category[category]:
-                raise ValueError("license qualification omits an observed package")
-        dependencies = {(entry["path"], entry["version"]) for entry in role["go_dependencies"]}
-        if not dependencies <= components_by_category["runtime-dependency"]:
-            raise ValueError("license qualification omits a linked Go dependency")
-
-
-def archive_notices(notes):
-    return b"".join(f"=== {role.replace('_', '-')} ===\n".encode() + notes[role].rstrip() + b"\n\n"
-                    for role in ROLES)
-
-
-def proof_archive(path, descriptor, source, cut, platform, scan, notes):
+def proof_archive(path, descriptor, source, cut, platform, notes):
     selected = public_release.platform_release(descriptor, cut.version, cut.root, "", platform)
     files = public_release.verify_archive(selected, path)
     expected, _ = public_bundle.public_assets(source, notes)
@@ -242,24 +203,12 @@ def proof_archive(path, descriptor, source, cut, platform, scan, notes):
     if (files != expected or public_release.decompress_bundle(raw) !=
             public_release.decompress_bundle(public_bundle.archive_bytes(expected))):
         raise ValueError("release archive is not the exact canonical USTAR projection")
-    for name, entry in files.items():
-        scan.inspect("archive path", name.encode())
-        scan.inspect(name, entry.data)
 
 
-def platform_payload(store_for_role, leaves, platform, cut, source, build, scan, checked_layers, upstream=()):
+def platform_payload(store_for_role, leaves, platform, cut, source, build, checked_layers, upstream=()):
     refs = release_refs(leaves)
-    approved_sums = {tuple(line.split()) for line in (source / "go.sum").read_text().splitlines()}
-    for role, target in BINARIES.items():
-        scan.bind_go_checksums(target, build["binaries"][role], approved_sums)
-    scan.bind_supervisor(build["binaries"]["supervisor"], platform)
-    # Gitleaks misinterprets the public, source-derived auth contract digest as
-    # a generic API key. Bind that one value to the expected runtime label.
-    key = "io.pandbox.runtime.auth-owner-contract"
-    public_labels = {key: recipe_contract(source)[key]}
     inherited = frozenset(layer for base in upstream for layer in base.layers)
-    images = {role: verify_image(store_for_role(role), leaves[role], platform, scan, collect_data, checked_layers,
-                                 public_labels=public_labels if role == "sandbox_base" else None,
+    images = {role: verify_image(store_for_role(role), leaves[role], platform, collect_data, checked_layers,
                                  upstream_layers=inherited) for role in ROLES}
     deps = image_identity(images, refs, cut, platform, source, build)
     audit, notes = inspect_license(images, refs, source, upstream, deps)

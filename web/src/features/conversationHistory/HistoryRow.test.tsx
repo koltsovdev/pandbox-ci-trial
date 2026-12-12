@@ -1,0 +1,249 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { MantineProvider } from "@mantine/core";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createRef } from "react";
+import { afterEach, expect, it, vi } from "vitest";
+import { api, APIError } from "../../api";
+import { HistoryRowContent, type Expansion } from "./HistoryRow";
+import { filterFeed, projectFeed, type FeedPost } from "./projectFeed";
+import type { HistoryEvent } from "./types";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const peer = { conversation_id: "pair", at: "2026-12-01T21:00:00Z", role: "peer", agent: "claude" } as const;
+const message: HistoryEvent = {
+  ...peer, seq: 1, type: "message", data: { from: "peer", to: "primary", text: "The checksum matches." },
+  placement: { anchor_seq: 1, anchor_kind: "text", part: "text" },
+};
+const outcome: HistoryEvent = {
+  ...peer, seq: 2, type: "agent.turn", data: { status: "completed", duration_ms: 1200 },
+  placement: { anchor_seq: 1, anchor_kind: "text", part: "outcome" },
+};
+
+function renderRow(row: FeedPost, pair = false) {
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const expansion: Expansion = { expandedSections: new Set(), setOpen: vi.fn(), setExpandedCard: vi.fn() };
+  const viewport = createRef<HTMLDivElement>();
+  const content = (row: FeedPost) => <MantineProvider env="test">
+    <div ref={viewport}><HistoryRowContent row={row} sandbox="pair" active pair={pair} expansion={expansion}
+      agents={new Map()} viewport={viewport} /></div>
+  </MantineProvider>;
+  const { rerender } = render(content(row));
+  return (next: FeedPost) => rerender(content(next));
+}
+
+it("labels a completed peer bubble when its message is filtered out", async () => {
+  const posts = projectFeed([message, outcome]);
+  const rerender = renderRow(posts[0], true);
+  const activity = screen.getByRole("article", { name: "Claude Code activity" });
+  expect(within(activity).getByText("The checksum matches.")).toBeVisible();
+  expect(within(activity).queryByText("Done", { exact: true })).toBeNull();
+
+  const [filtered] = filterFeed(posts, new Set(["peers"]));
+  rerender(filtered);
+  expect(within(activity).queryByText("The checksum matches.")).toBeNull();
+  expect(within(activity).getByText("Done", { exact: true })).toBeVisible();
+  const check = within(activity).getByRole("button", { name: "Turn done" });
+  expect(check).toHaveTextContent("✓");
+  fireEvent.focus(check);
+  const tooltip = within(await screen.findByRole("tooltip"));
+  expect(tooltip.getByText("Execution time")).toBeVisible();
+  expect(tooltip.getByText("1.2s")).toBeVisible();
+});
+
+const attachments = [{ file: "verification.txt" }, { file: "preview.png" }];
+const attachmentBlock = "\n\n[Attached files — read them to see the content]\n" +
+  "- /workspace/attachments/verification.txt\n- /workspace/attachments/preview.png\n";
+
+function inputRow(text: string, files: readonly { file: string; size?: number; state?: string }[] = attachments) {
+  return projectFeed([{
+    conversation_id: "pair", seq: 1, at: peer.at, type: "user.input",
+    data: { message_id: "stored", to: "primary", text, attachments: files },
+  }])[0];
+}
+
+it.each(["", "Please verify the archives."])("shows each attachment once and only the user text %j", text => {
+  renderRow(inputRow(text + attachmentBlock));
+  const row = within(screen.getByRole("article", { name: "User event" }));
+  if (text) expect(row.getByText(text)).toBeVisible();
+  expect(row.queryByText(/Attached files — read them/)).toBeNull();
+  expect(row.queryByText(/\/workspace\/attachments\//)).toBeNull();
+  expect(row.getByRole("button", { name: "Open verification.txt" })).toBeVisible();
+  expect(row.getByRole("button", { name: "Open preview.png" })).toBeVisible();
+  expect(within(row.getByRole("list", { name: "Files" })).getAllByRole("button")).toHaveLength(2);
+});
+
+it.each([
+  ["reordered files", attachmentBlock, [...attachments].reverse()],
+  ["one leading newline", attachmentBlock.slice(1), attachments],
+  ["text after the block", `${attachmentBlock}The user wrote this.`, attachments],
+])("preserves non-matching text with %s", (_, text, files) => {
+  renderRow(inputRow(`Keep this note.${text}`, files));
+  const row = within(screen.getByRole("article", { name: "User event" }));
+  expect(row.getByText(/Keep this note\./)).toBeVisible();
+  expect(row.getByText(/Attached files — read them/)).toBeVisible();
+  expect(row.getByText("/workspace/attachments/verification.txt")).toBeVisible();
+});
+
+const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+const contents: Record<string, BlobPart> = {
+  "screen-1.png": png, "screen-2.png": png, "build.log": "step 1 ok\n<b>not markup</b>\n",
+  "report.pdf": "%PDF-1.7", "diagram.svg": svg, "disguised.png": svg,
+};
+
+function serveFiles(fail: (name: string) => unknown = () => undefined) {
+  const requests: string[] = [];
+  vi.spyOn(api, "sessionFile").mockImplementation(async (_, name) => {
+    requests.push(name);
+    const error = fail(name);
+    if (error) throw error;
+    return new Blob([contents[name]]);
+  });
+  const saved: string[] = [];
+  vi.stubGlobal("URL", Object.assign(Object.create(URL), { createObjectURL: () => "blob:saved", revokeObjectURL: vi.fn() }));
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.download); });
+  return { requests, saved };
+}
+
+const viewer = () => within(screen.getByRole("dialog"));
+
+it("shows a card per file type and steps through images, text and other files in the viewer", async () => {
+  const { saved } = serveFiles();
+  renderRow(inputRow("Screens and the log", ["screen-1.png", "screen-2.png", "build.log", "report.pdf", "diagram.svg"]
+    .map((file, index) => ({ file, size: 1000 + index * 59_000 }))));
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  expect(files.getAllByRole("listitem")).toHaveLength(5);
+  const card = (name: string) => files.getByRole("button", { name });
+  expect(card("Open screen-1.png")).toHaveTextContent("screen-1.pngPNG · 1,000 B");
+  expect(card("Open build.log")).toHaveTextContent("build.logLOG · 116.2 KiB");
+  expect(card("Download report.pdf")).toHaveTextContent("report.pdfPDF · 173.8 KiB");
+  expect(card("Download diagram.svg")).toHaveTextContent("diagram.svgSVG · 231.4 KiB");
+  // Without IntersectionObserver every image card is in view at once.
+  await waitFor(() => expect(card("Open screen-2.png").querySelector("img")?.getAttribute("src")).toMatch(/^data:image\/png;base64,/));
+  expect(card("Open build.log").querySelector("img")).toBeNull();
+  expect(card("Download diagram.svg").querySelector("img")).toBeNull();
+
+  fireEvent.click(card("Open screen-1.png"));
+  expect(viewer().getByText("PNG · 1,000 B · 1 of 5")).toBeVisible();
+  expect(viewer().getByRole("img", { name: "screen-1.png" }).getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+  expect(viewer().queryByRole("button", { name: "Previous file" })).toBeNull();
+  fireEvent.click(viewer().getByRole("button", { name: "Next file" }));
+  expect(viewer().getByText(/2 of 5$/)).toBeVisible();
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  const text = await viewer().findByLabelText("Contents of build.log");
+  expect(text).toHaveTextContent("<b>not markup</b>");
+  expect(text.querySelector("b")).toBeNull();
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  expect(viewer().getByText("No preview for this file type.")).toBeVisible();
+  fireEvent.click(viewer().getAllByRole("button", { name: "Download report.pdf" }).at(-1)!);
+  await waitFor(() => expect(saved).toEqual(["report.pdf"]));
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  expect(viewer().getByText("5 of 5", { exact: false })).toBeVisible();
+  expect(viewer().queryByRole("img")).toBeNull();
+  expect(viewer().queryByRole("button", { name: "Next file" })).toBeNull();
+  fireEvent.keyDown(window, { key: "ArrowLeft" });
+  expect(viewer().getByText(/4 of 5$/)).toBeVisible();
+  fireEvent.click(viewer().getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  fireEvent.click(card("Download diagram.svg"));
+  await waitFor(() => expect(saved).toEqual(["report.pdf", "diagram.svg"]));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("never shows SVG content as an image, even under a raster name", async () => {
+  serveFiles();
+  renderRow(inputRow("", [{ file: "disguised.png" }]));
+  const card = screen.getByRole("button", { name: "Open disguised.png" });
+  fireEvent.click(card);
+  expect(await viewer().findByText("This file can’t be shown as an image.")).toBeVisible();
+  expect(document.querySelectorAll("img")).toHaveLength(0);
+  expect(document.querySelector("svg script, iframe, object, embed")).toBeNull();
+});
+
+it("keeps File unavailable for a removed file and offers Retry after a failed load", async () => {
+  let flaky = true;
+  const { requests } = serveFiles(name => name === "screen-1.png"
+    ? new APIError({ status: 404, body: {}, message: "not found" })
+    : name === "build.log" && flaky ? new Error("network") : undefined);
+  renderRow(inputRow("", [{ file: "screen-1.png", size: 10 }, { file: "build.log", size: 20 }]));
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  await waitFor(() => expect(files.getByText(/^File unavailable/)).toHaveTextContent("File unavailable · 10 B"));
+  expect(files.queryByRole("button", { name: "Open screen-1.png" })).toBeNull();
+
+  fireEvent.click(files.getByRole("button", { name: "Open build.log" }));
+  expect(await viewer().findByText("Couldn’t load this file.")).toBeVisible();
+  flaky = false;
+  fireEvent.click(viewer().getByRole("button", { name: "Retry" }));
+  expect(await viewer().findByLabelText("Contents of build.log")).toHaveTextContent("step 1 ok");
+  expect(requests.filter(name => name === "build.log")).toHaveLength(2);
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("says when a long text file is cut to its first 1 MiB and sizes files from their bytes", async () => {
+  contents["huge.log"] = "x".repeat(1024 * 1024) + "the rest";
+  serveFiles();
+  renderRow(inputRow("", [{ file: "screen-1.png" }, { file: "huge.log" }, { file: "build.log" }]));
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  expect(files.getByRole("button", { name: "Open huge.log" })).toHaveTextContent(/^huge\.logLOG$/);
+  await waitFor(() => expect(files.getByRole("button", { name: "Open screen-1.png" })).toHaveTextContent("PNG · 16 B"));
+
+  fireEvent.click(files.getByRole("button", { name: "Open huge.log" }));
+  const text = await viewer().findByLabelText("Contents of huge.log");
+  expect(text.textContent).toBe("x".repeat(1024 * 1024));
+  expect(viewer().getByText("Only the first 1 MiB is shown. Download has the full file.")).toBeVisible();
+  expect(viewer().getByText("LOG · 1 MiB · 2 of 3")).toBeVisible();
+  fireEvent.keyDown(window, { key: "ArrowRight" });
+  expect(await viewer().findByLabelText("Contents of build.log")).toHaveTextContent("step 1 ok");
+  expect(viewer().queryByText(/Only the first/)).toBeNull();
+});
+
+it("shows the files of the latest edit", () => {
+  serveFiles();
+  const message = { conversation_id: "pair", at: peer.at, data: { message_id: "stored", to: "primary" } };
+  const [row] = projectFeed([
+    { ...message, seq: 1, type: "user.input", data: { ...message.data, text: "First", attachments: [{ file: "build.log" }] } },
+    { ...message, seq: 2, type: "message.edited", data: { ...message.data, revision: 2, text: "Edited",
+      attachments: [{ file: "screen-1.png" }, { file: "report.pdf" }] } },
+  ]);
+  renderRow(row);
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  expect(files.getAllByRole("button").map(button => button.getAttribute("aria-label")))
+    .toEqual(["Open screen-1.png", "Download report.pdf"]);
+});
+
+it("does not fetch a file that is still uploading when the viewer steps to it", async () => {
+  const { requests } = serveFiles();
+  renderRow(inputRow("", [{ file: "screen-1.png", state: "uploaded" }, { file: "build.log", state: "uploading" }]));
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  expect(files.getByText("build.log").closest(".ui-attachment")).toHaveTextContent("Uploading…");
+  expect(files.queryByRole("button", { name: "Open build.log" })).toBeNull();
+  fireEvent.click(files.getByRole("button", { name: "Open screen-1.png" }));
+  fireEvent.click(viewer().getByRole("button", { name: "Next file" }));
+  expect(viewer().getByText("This file is still uploading.")).toBeVisible();
+  expect(viewer().queryByRole("button", { name: /^Download/ })).toBeNull();
+  expect(requests).not.toContain("build.log");
+});
+
+it("says Uploading… only while a file uploads, and Not uploaded for a waiting or failed one", () => {
+  const { requests } = serveFiles();
+  renderRow(inputRow("", [{ file: "screen-1.png", state: "uploaded" }, { file: "build.log", state: "failed" },
+    { file: "report.pdf", state: "waiting" }, { file: "screen-2.png", state: "uploading" }]));
+  const files = within(screen.getByRole("list", { name: "Files" }));
+  const meta = (name: string) => files.getByText(name).closest(".ui-attachment")!.querySelector(".ui-attachment-meta");
+  expect(meta("build.log")).toHaveTextContent(/^Not uploaded$/);
+  expect(meta("report.pdf")).toHaveTextContent(/^Not uploaded$/);
+  expect(meta("screen-2.png")).toHaveTextContent(/^Uploading…$/);
+  fireEvent.click(files.getByRole("button", { name: "Open screen-1.png" }));
+  fireEvent.click(viewer().getByRole("button", { name: "Next file" }));
+  expect(viewer().getByText("Not uploaded", { selector: "p" })).toBeVisible();
+  expect(viewer().queryByText("This file is still uploading.")).toBeNull();
+  expect(requests).not.toContain("build.log");
+});

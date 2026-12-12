@@ -15,6 +15,7 @@ export function hasReleaseUpdate(profile: EnvironmentProfile): boolean {
   if (profile.candidate) return true;
   const { preparation } = profile;
   if (!preparation) return false;
+  if (preparation.state === "retry_wait" && preparation.source) return true;
   const target = preparation.desired_fingerprint ?? profile.desired?.environment_fingerprint;
   if (target && target !== profile.ready.environment_fingerprint) return true;
 
