@@ -1,5 +1,5 @@
 import { Combobox, useCombobox } from "@mantine/core";
-import { Fragment, useEffect, useId, useMemo, useState, type ReactNode, type Ref } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { ListboxOption } from "./ListboxOption";
 import "./Input.css";
 import "./Select.css";
@@ -13,6 +13,9 @@ export type SelectOption = {
   disabled?: boolean;
 };
 
+type SelectGroup = { label?: string; options: SelectOption[]; visibleCount?: number };
+type MenuGroup = SelectGroup & { more?: { value: string; first?: string } };
+
 type SelectProps = {
   id?: string;
   label: string;
@@ -22,7 +25,7 @@ type SelectProps = {
   value: string | null;
   display: ReactNode;
   getOptions: (query: string) => {
-    groups: { label?: string; options: SelectOption[] }[];
+    groups: SelectGroup[];
     message?: ReactNode;
   };
   onChange: (value: string) => void;
@@ -32,16 +35,22 @@ type SelectProps = {
   footer?: ReactNode;
   className?: string;
   triggerRef?: Ref<HTMLButtonElement>;
+  dropdownWidth?: string;
+  fitViewport?: boolean;
 };
 
 export function Select({
   id, label, describedBy, searchLabel, optionsLabel = label, value, display, getOptions, onChange, onSearchChange,
-  disabled, loading, footer, className, triggerRef,
+  disabled, loading, footer, className, triggerRef, dropdownWidth = "target", fitViewport = false,
 }: SelectProps) {
   const listID = useId();
   const valueID = useId();
+  const currentOptionDescriptionID = useId();
+  const optionsRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [activeOptionID, setActiveOptionID] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
+  const revealedOption = useRef<string | undefined>(undefined);
   function changeQuery(next: string) {
     setQuery(next);
     onSearchChange?.(next);
@@ -58,19 +67,49 @@ export function Select({
       if (source === "keyboard") store.focusTarget();
     },
   });
-  const { dropdownOpened, selectActiveOption, selectFirstOption } = store;
+  const { dropdownOpened, selectActiveOption, selectFirstOption, selectOption } = store;
   const { groups, message, optionOrder } = useMemo(() => {
     const result = dropdownOpened ? getOptions(query) : { groups: [], message: undefined };
-    const order = result.groups.map(({ label, options }) => ({
+    const groups = result.groups.map((group, index): MenuGroup => {
+      const { label, options, visibleCount } = group;
+      if (!label || visibleCount === undefined || options.length <= visibleCount || expandedGroups.includes(label)) return group;
+      return { ...group, options: options.slice(0, visibleCount), more: {
+        value: `${listID}-more-${index}`, first: options.slice(visibleCount).find(option => !option.disabled)?.value,
+      } };
+    });
+    const order = groups.map(({ label, options, more }) => ({
       label,
-      options: options.map(({ value, disabled }) => ({ value, disabled: Boolean(disabled) })),
+      options: options.map(({ value, disabled }) => ({ value, disabled: Boolean(disabled) })), more: more?.value,
     }));
-    return { ...result, optionOrder: JSON.stringify(order) };
-  }, [dropdownOpened, getOptions, query]);
+    return { ...result, groups, optionOrder: JSON.stringify(order) };
+  }, [dropdownOpened, expandedGroups, getOptions, listID, query]);
   useEffect(() => {
     if (!dropdownOpened) return;
-    setActiveOptionID(query ? selectFirstOption() : selectActiveOption());
-  }, [dropdownOpened, optionOrder, query, selectActiveOption, selectFirstOption, value]);
+    const revealed = revealedOption.current;
+    revealedOption.current = undefined;
+    const options = revealed ? [...(optionsRef.current?.querySelectorAll<HTMLElement>("[data-combobox-option]") ?? [])] : [];
+    const index = options.findIndex(option => option.dataset.selectValue === revealed);
+    if (index >= 0) {
+      selectOption(index);
+      setActiveOptionID(options[index].id);
+    } else setActiveOptionID(query ? selectFirstOption() : selectActiveOption());
+  }, [dropdownOpened, optionOrder, query, selectActiveOption, selectFirstOption, selectOption, value]);
+  useEffect(() => {
+    const list = optionsRef.current;
+    if (!fitViewport || !dropdownOpened || !list || !activeOptionID) return;
+    // Keep the keyboard target visible when the options area shrinks.
+    const observer = new ResizeObserver(() => {
+      const option = list.ownerDocument.getElementById(activeOptionID);
+      if (!option || !list.contains(option)) return;
+      const windowBox = list.getBoundingClientRect();
+      const row = option.getBoundingClientRect();
+      const top = row.top - windowBox.top;
+      if (top < 0 || row.height > windowBox.height) list.scrollTop += top;
+      else if (row.bottom > windowBox.bottom) list.scrollTop += row.bottom - windowBox.bottom;
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [fitViewport, dropdownOpened, activeOptionID]);
 
   // Mantine owns the highlight and navigation. Announce the ID from its store
   // for programmatic selection as well as arrow keys.
@@ -90,19 +129,32 @@ export function Select({
   const renderOption = (option: SelectOption) => (
     <Combobox.Option key={option.value} value={option.value} active={option.value === value}
       aria-selected={option.value === value} disabled={option.disabled} aria-disabled={option.disabled}
-      className="ui-select-option">
+      aria-describedby={option.value === value ? currentOptionDescriptionID : undefined}
+      className="ui-select-option" data-select-value={option.value}>
       <ListboxOption as="span" title={option.title} symbol={option.symbol}
         description={option.description} meta={option.meta} />
     </Combobox.Option>
   );
 
   return (
-    <div className={["ui-select", className].filter(Boolean).join(" ")} onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) store.closeDropdown();
-    }}>
-      <Combobox store={searchableStore} withinPortal={false} position="bottom-start" width="target"
-        offset={5.6} middlewares={{ flip: false, shift: false }} transitionProps={{ duration: 0 }}
+    <div className={["ui-select", className].filter(Boolean).join(" ")}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) store.closeDropdown(); }}
+      onKeyDown={event => {
+        if (event.key !== "Escape" || !dropdownOpened) return;
+        event.stopPropagation();
+      }}>
+      <span id={currentOptionDescriptionID} hidden>Current selection</span>
+      <Combobox store={searchableStore} withinPortal={false} position="bottom-start" width={dropdownWidth}
+        offset={5.6} middlewares={{ flip: fitViewport, shift: fitViewport, size: fitViewport }} preventPositionChangeWhenVisible={!fitViewport}
+        transitionProps={{ duration: 0 }}
         onOptionSubmit={next => {
+          const expansion = groups.find(group => group.more?.value === next);
+          const label = expansion?.label;
+          if (label) {
+            revealedOption.current = expansion.more?.first;
+            setExpandedGroups(current => [...current, label]);
+            return;
+          }
           onChange(next);
           store.closeDropdown();
           store.focusTarget();
@@ -119,7 +171,7 @@ export function Select({
             <span className="ui-select-chevron" aria-hidden="true" />
           </button>
         </Combobox.Target>
-        <Combobox.Dropdown className="ui-select-dropdown">
+        <Combobox.Dropdown className="ui-select-dropdown" data-fit-viewport={fitViewport || undefined}>
           {searchLabel && <Combobox.Search value={query} onChange={event => changeQuery(event.currentTarget.value)}
             aria-label={searchLabel} placeholder={searchLabel} role="combobox" type="search"
             aria-autocomplete="list" aria-expanded={dropdownOpened}
@@ -134,9 +186,15 @@ export function Select({
                 store.searchRef.current?.focus();
                 changeQuery("");
               }} />} />}
-          <Combobox.Options id={listID} className="ui-select-options" aria-label={optionsLabel} aria-busy={loading}>
-            {groups.map(({ label: title, options }, index) => title
-              ? <Combobox.Group key={title} label={title}>{options.map(renderOption)}</Combobox.Group>
+          <Combobox.Options ref={optionsRef} id={listID} className="ui-select-options" aria-label={optionsLabel} aria-busy={loading}
+            data-expandable-groups={groups.some(group => group.visibleCount !== undefined) || undefined}>
+            {groups.map(({ label: title, options, more, visibleCount }, index) => title
+              ? <Combobox.Group key={title} label={title} classNames={visibleCount === undefined ? undefined : {groupLabel: "ui-select-group-divider"}}>
+                {options.map(renderOption)}
+                {more && <Combobox.Option value={more.value} className="ui-select-option ui-select-more" aria-label={`More ${title} options`}>
+                  <ListboxOption as="span" title="More" />
+                </Combobox.Option>}
+              </Combobox.Group>
               : <Fragment key={index}>{options.map(renderOption)}</Fragment>)}
           </Combobox.Options>
           {message && <p className="ui-select-message" role="status">{message}</p>}

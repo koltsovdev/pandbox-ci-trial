@@ -45,6 +45,41 @@ func TestLinkedRoomPresenceRejectsReplacedLink(t *testing.T) {
 	}
 }
 
+func TestMattermostDecorationWaitsForOutputCheckpoint(t *testing.T) {
+	recovery := &outputRecovery{}
+	checks, writes := 0, 0
+	blockOnCheck := false
+	presence := roomPresence{
+		recovery: recovery,
+		pacer:    delivery.NewPacer(0, nil),
+		checkLink: func(context.Context) error {
+			checks++
+			if blockOnCheck {
+				recovery.blocked.Store(&blockedOutput{seq: 42})
+			}
+			return nil
+		},
+	}
+	write := func(context.Context) error {
+		writes++
+		return nil
+	}
+	recovery.blocked.Store(&blockedOutput{seq: 42})
+	if err := presence.writeDecoration(t.Context(), write); !errors.Is(err, errDecorationPaused) || checks != 0 || writes != 0 {
+		t.Fatalf("blocked chat entered the pacer: checks=%d writes=%d err=%v", checks, writes, err)
+	}
+	recovery.blocked.Store(nil)
+	blockOnCheck = true
+	if err := presence.writeDecoration(t.Context(), write); !errors.Is(err, errDecorationPaused) || checks != 1 || writes != 0 {
+		t.Fatalf("chat blocked during authorization still wrote: checks=%d writes=%d err=%v", checks, writes, err)
+	}
+	recovery.blocked.Store(nil)
+	blockOnCheck = false
+	if err := presence.writeDecoration(t.Context(), write); err != nil || writes != 1 {
+		t.Fatalf("decoration did not resume: writes=%d err=%v", writes, err)
+	}
+}
+
 func TestChannelHeaderSettingCancelsOnlyPreviousMode(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

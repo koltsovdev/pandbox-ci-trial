@@ -76,6 +76,9 @@ func (s *eventSender) postTurn(ctx context.Context, current conversation.Convers
 		// A confirmed notice can advance past a refused card. Either way,
 		// the next tool must know this turn ended.
 		s.placement.EndTurn(role)
+		if eventText(event, "reason") == conversation.ReasonSandboxClosed {
+			return nil
+		}
 		if event.Agent == "" {
 			event.Agent = current.View(role).Spec.Kind
 		}
