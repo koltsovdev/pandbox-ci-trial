@@ -25,7 +25,7 @@ func (f chatFileReaderFunc) ReadWorkspaceFile(ctx context.Context, owner, sessio
 func TestSoloWithoutBoundChatKeepsTheOrdinaryStart(t *testing.T) {
 	for _, kind := range []string{agents.Codex, agents.Claude} {
 		t.Run(kind, func(t *testing.T) {
-			s := NewService(nil, nil, nil, newFakeExecutions(), nil)
+			s := NewService(nil, nil, newFakeExecutions(), nil)
 			defer s.cancel()
 			s.chatFiles = chatFileReaderFunc(func(context.Context, string, string, string, string, int64) ([]byte, error) {
 				t.Fatal("unlinked execution read a workspace file")
@@ -55,7 +55,7 @@ func TestSoloChatFileToolsFreezeStartAndReplay(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			const key = "abc123"
 			executions := newFakeExecutions()
-			s := NewService(nil, nil, nil, executions, nil)
+			s := NewService(nil, nil, executions, nil)
 			defer s.cancel()
 			s.chatFiles = chatFileReaderFunc(func(context.Context, string, string, string, string, int64) ([]byte, error) {
 				return nil, nil
@@ -140,7 +140,7 @@ func TestChatFileToolsDoNotExposeInputInToolCards(t *testing.T) {
 }
 
 func TestChatFileDigestChecksTheBytesReadAndProviderLimit(t *testing.T) {
-	s := NewService(nil, nil, nil, nil, nil)
+	s := NewService(nil, nil, nil, nil)
 	defer s.cancel()
 	s.chatFiles = chatFileReaderFunc(func(_ context.Context, owner, workspace, incarnation, relative string, limit int64) ([]byte, error) {
 		if owner != "owner" || workspace != "workspace" || incarnation != "inc" || relative != "repo/report.txt" || limit != 3 {
@@ -169,7 +169,7 @@ func TestChatFileDigestChecksTheBytesReadAndProviderLimit(t *testing.T) {
 }
 
 func TestChatFileAuthorityRejectsOldPeerOrClosingProcess(t *testing.T) {
-	s := NewService(nil, nil, nil, nil, nil)
+	s := NewService(nil, nil, nil, nil)
 	defer s.cancel()
 	p := Participant{Role: Primary, Generation: 4, ExecutionID: "execution", StartTools: &processTools{ChatFiles: true}}
 	r := newRunner(s, Conversation{Status: StatusActive, Participants: []Participant{p, {Role: Peer}}})
@@ -200,7 +200,7 @@ func TestChatFileAppliesTheProviderLimitAndTenMiBCeiling(t *testing.T) {
 		{100 << 20, session.MaxUploadBytes},
 	} {
 		t.Run(fmt.Sprint(tc.provider), func(t *testing.T) {
-			s := NewService(nil, nil, nil, nil, nil)
+			s := NewService(nil, nil, nil, nil)
 			defer s.cancel()
 			var size = tc.limit
 			s.chatFiles = chatFileReaderFunc(func(_ context.Context, _, _, _, _ string, limit int64) ([]byte, error) {

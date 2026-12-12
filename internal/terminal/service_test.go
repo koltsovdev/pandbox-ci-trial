@@ -1366,6 +1366,9 @@ func (r *terminalRepository) UpdateTerminalAgent(_ context.Context, id string, s
 	}
 	copy := metadata
 	record.Agent = &copy
+	if record.FirstAgentBoundAt == nil && state == StateRunning && metadata.ConfirmedBinding() {
+		record.FirstAgentBoundAt = metadata.ObservedAt
+	}
 	r.records[id] = record
 	return true, nil
 }
@@ -1442,6 +1445,9 @@ func applyTerminalFields(record *Record, fields map[string]any) error {
 	}
 	if value, ok := fields["started_at"].(time.Time); ok {
 		record.StartedAt = &value
+	}
+	if value, ok := fields["initial_model_recorded"].(bool); ok {
+		record.InitialModelRecorded = value
 	}
 	if value, ok := fields["runtime_incarnation"].(string); ok {
 		record.RuntimeIncarnation = value
@@ -2023,6 +2029,102 @@ func TestTerminalProjectionClearsReleasedRuntimeOwners(t *testing.T) {
 	}
 	if projected.ControllerID != "" || projected.SupervisorPID != 0 || projected.PayloadPID != 0 {
 		t.Fatalf("released runtime owners remained projected: %+v", projected)
+	}
+}
+
+type recentTerminalModels struct {
+	*terminalRepository
+	attempts int
+	failures int
+	models   []session.RecentAgentModel
+}
+
+func (r *recentTerminalModels) RecordRecentAgentModel(_ context.Context, owner string, model session.RecentAgentModel) error {
+	r.attempts++
+	if r.attempts <= r.failures || owner != "owner" {
+		return errors.New("model history unavailable")
+	}
+	r.models = append(r.models, model)
+	return nil
+}
+
+func TestInitialTerminalModelWaitsForTheAgentAndRetriesHistory(t *testing.T) {
+	ctx := t.Context()
+	started := time.Now().UTC()
+	bound := started.Add(time.Minute)
+	later := bound.Add(time.Second)
+	selection := session.AgentSelection{Kind: agents.Codex, Model: "gpt-6.1-sol", Effort: "medium"}
+	edited := session.AgentSelection{Kind: agents.Codex, Model: "gpt-6.2-sol", Effort: "high"}
+	sandbox := session.Record{ID: "session", OwnerID: "owner", Status: session.StateReady,
+		InitialTerminal: &session.InitialTerminalIntent{OperationID: "initial"},
+		AgentSelection:  &edited, AgentSelectionRevision: 2}
+	term := Record{ID: "tab", SessionID: sandbox.ID, OwnerID: sandbox.OwnerID, OperationID: "initial",
+		State: StateStarting, Generation: 1, LaunchKind: agents.Codex, RuntimeIncarnation: "incarnation",
+		Argv: []string{"/bin/bash", "-ic", `/opt/pandbox/runtime/bin/pandbox-codex-launch "$@" || exit "$?"; exec /bin/bash -i`,
+			"/opt/pandbox/runtime/bin/pandbox-codex-launch", "--model", "gpt-6.1-sol", "-c", `model_reasoning_effort="medium"`}}
+	sandbox.InitialTerminal.Argv = term.Argv
+	repo := &recentTerminalModels{terminalRepository: &terminalRepository{records: map[string]Record{term.ID: term}}, failures: 2}
+	runtime := &terminalAgentRuntime{}
+	sessions, err := session.NewService(&terminalSessionRepository{record: sandbox}, runtime, terminalProvisioner{}, terminalImages{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ctx, repo, sessions, runtime, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := runtimeTerminal{ID: term.ID, Generation: term.Generation, RuntimeIncarnation: term.RuntimeIncarnation,
+		Status: StateRunning, StartedAt: &started}
+	apply := func() {
+		t.Helper()
+		term, err = service.apply(ctx, term, remote)
+		if err != nil || term.State != remote.Status {
+			t.Fatalf("state=%s err=%v", term.State, err)
+		}
+	}
+	apply()
+	if repo.attempts != 0 {
+		t.Fatal("a running shell established an agent's success")
+	}
+	remote.Agent = &AgentMetadata{Kind: agents.Codex, Binding: "root", Activity: "idle", ObservedAt: &bound, Revision: 2}
+	apply()
+	if repo.attempts != 1 || len(repo.models) != 0 {
+		t.Fatal("the first observed agent did not attempt to record its model")
+	}
+	remote.Agent, remote.Status, remote.EndedAt = nil, StateEnded, &later
+	apply()
+	if repo.attempts != 2 || len(repo.models) != 0 {
+		t.Fatal("terminal closure did not retry its first confirmed launch")
+	}
+	for range 2 {
+		if err := service.RecoverSession(ctx, sandbox); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := session.RecentAgentModel{AgentSelection: selection, SucceededAt: bound, SourceID: term.ID}
+	if repo.attempts != 3 || len(repo.models) != 1 || repo.models[0] != want {
+		t.Fatalf("attempts=%d written=%+v", repo.attempts, repo.models)
+	}
+}
+
+func TestInitialAgentModelRequiresMatchingLaunchArguments(t *testing.T) {
+	selection := session.AgentSelection{Kind: agents.Claude, Model: "claude-sonnet-5-5", Effort: "medium"}
+	argv := []string{"/bin/bash", "-ic", `/opt/pandbox/runtime/bin/pandbox-claude-launch "$@" || exit "$?"; exec /bin/bash -i`,
+		"/opt/pandbox/runtime/bin/pandbox-claude-launch", "--model", "claude-sonnet-5-5", "--effort", "medium"}
+	if actual, ok := initialAgentSelection(agents.Claude, argv); !ok || actual != selection {
+		t.Fatal("selected model and effort were present in the frozen launch")
+	}
+	argv[7] = "retired-effort"
+	selection.Effort = argv[7]
+	if actual, ok := initialAgentSelection(agents.Claude, argv); !ok || actual != selection {
+		t.Fatal("a retired effort was discarded from an already accepted launch")
+	}
+	argv[7] = "bad\neffort"
+	if _, ok := initialAgentSelection(agents.Claude, argv); ok {
+		t.Fatal("a malformed effort was accepted")
+	}
+	if _, ok := initialAgentSelection(agents.Claude, argv[:4]); ok {
+		t.Fatal("a launch without model arguments was accepted")
 	}
 }
 

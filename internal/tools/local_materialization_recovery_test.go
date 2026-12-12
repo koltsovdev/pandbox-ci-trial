@@ -10,147 +10,6 @@ import (
 	"time"
 )
 
-func TestManagedMaterializationRecoveryRequiresDrainAndExactAliases(t *testing.T) {
-	b, root, image := managedPublicationFixture(t)
-	setFixtureBuilderStart(t, root)
-	a := Artifact{BuildKey: strings.Repeat("a", 64), BuildInputDigest: strings.Repeat("b", 64),
-		Platform: "linux/amd64", Generation: 1, Claimant: b.OwnerScope}
-	recipe := LocalMaterializationRecipe{Artifact: a, Directory: root}
-	var dispatched *MaterializationAttempt
-	ctx := context.WithValue(t.Context(), materializationSinkKey{}, materializationSink(func(attempt *MaterializationAttempt) error {
-		if dispatched == nil && attempt.Dispatched {
-			copy := *attempt
-			dispatched = &copy
-		}
-		return nil
-	}))
-	if _, err := b.materializeLocal(ctx, recipe); err != nil || dispatched == nil || dispatched.BuilderContainerID != currentManagedID {
-		t.Fatalf("dispatch did not preserve the exact managed builder: %+v, %v", dispatched, err)
-	}
-	recipe.Artifact.Attempt = dispatched
-	local, err := b.materializeLocal(t.Context(), recipe)
-	if err != nil || local.ImageID != image {
-		t.Fatalf("canonical output could not be recovered: %+v, %v", local, err)
-	}
-	// Observe a different interrupted attempt without publishing a result.
-	missing := *dispatched
-	missing.Candidate = nil
-	missing.ID = strings.Repeat("c", 64)
-	missing.Locator = "pandbox-artifact:" + missing.ID
-	recipe.Artifact.Attempt = &missing
-	assertPending := func(drained bool) {
-		t.Helper()
-		_, err := b.materializeLocal(t.Context(), recipe)
-		var pending *materializationPending
-		if !errors.As(err, &pending) || pending.drained != drained {
-			if pending != nil {
-				t.Fatalf("recovery drained=%t, want %t: %v", pending.drained, drained, pending.cause)
-			}
-			t.Fatalf("missing typed recovery result: %v", err)
-		}
-	}
-	history := filepath.Join(root, "history")
-	if err := os.WriteFile(history, []byte("broken"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	assertPending(false)
-	if err := os.WriteFile(history, []byte("empty"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(root, "aliases", managedOutputAlias(&missing))
-	if err := os.WriteFile(alias, []byte(image), 0600); err != nil {
-		t.Fatal(err)
-	}
-	assertPending(false)
-	if _, err := os.Stat(alias); err != nil {
-		t.Fatalf("foreign staging tag was touched: %v", err)
-	}
-	imageFixture := filepath.Join(root, "local-image-fixture.json")
-	raw, err := os.ReadFile(imageFixture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	matching := strings.Replace(string(raw), dispatched.ID, missing.ID, 1)
-	if err := os.WriteFile(imageFixture, []byte(matching), 0600); err != nil {
-		t.Fatal(err)
-	}
-	assertPending(true)
-	if _, err := os.Stat(alias); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("drained owned staging tag remains: %v", err)
-	}
-	log, err := os.ReadFile(filepath.Join(root, "publications"))
-	if err != nil || strings.TrimSpace(string(log)) != dispatched.Locator {
-		t.Fatalf("recovery started a new Solve or adopted staging: %q, %v", log, err)
-	}
-}
-
-func TestExpiredManagedBuildCleanupRequiresExactDrain(t *testing.T) {
-	b, root, image := managedPublicationFixture(t)
-	setFixtureBuilderStart(t, root)
-	a := Artifact{BuildKey: strings.Repeat("a", 64), BuildInputDigest: strings.Repeat("b", 64),
-		Platform: "linux/amd64", Generation: 2, Claimant: b.OwnerScope}
-	var dispatched *MaterializationAttempt
-	ctx := context.WithValue(t.Context(), materializationSinkKey{}, materializationSink(func(attempt *MaterializationAttempt) error {
-		if dispatched == nil && attempt.Dispatched {
-			copy := *attempt
-			dispatched = &copy
-		}
-		return nil
-	}))
-	if _, err := b.materializeLocal(ctx, LocalMaterializationRecipe{Artifact: a, Directory: root}); err != nil || dispatched == nil {
-		t.Fatalf("fixture did not dispatch a managed attempt: %v", err)
-	}
-	// The exporter and publication left both aliases before their reply
-	// reached the original worker. Only the old dispatch was durable.
-	staged := filepath.Join(root, "aliases", managedOutputAlias(dispatched))
-	if err := os.WriteFile(staged, []byte(image), 0600); err != nil {
-		t.Fatal(err)
-	}
-	final := filepath.Join(root, "aliases", dispatched.Locator)
-	history := filepath.Join(root, "history")
-	if err := os.WriteFile(history, []byte("broken"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	a.Status, a.UpdatedAt, a.Attempt = ArtifactFailed, time.Now(), dispatched
-	a.CycleDeadline = a.UpdatedAt.Add(-time.Second)
-	foreign := b
-	foreign.EngineID = "different-engine"
-	var waiting *CleanupPendingError
-	if err := foreign.cleanupUnpublishedAttempt(t.Context(), a); !errors.As(err, &waiting) ||
-		waiting.Error() != ManagedCleanupDrainUnconfirmed {
-		t.Fatalf("foreign Engine escaped the conservative drain policy: %v", err)
-	}
-	if err := b.cleanupUnpublishedAttempt(t.Context(), a); !errors.As(err, &waiting) ||
-		waiting.Error() != ManagedCleanupDrainUnconfirmed || waiting.Until.After(time.Now()) {
-		t.Fatalf("unconfirmed drain did not back off: %v", err)
-	}
-	lastTry := a
-	lastTry.CleanupAttempts = ArtifactCleanupMaxAttempts - 1
-	if err := b.cleanupUnpublishedAttempt(t.Context(), lastTry); !errors.As(err, &waiting) ||
-		!waiting.Until.Equal(a.UpdatedAt.Add(abandonedAttemptQuietPeriod)) {
-		t.Fatalf("budget exhaustion bypassed the quiet fallback: %v", err)
-	}
-	for _, alias := range []string{final, staged} {
-		if _, err := os.Stat(alias); err != nil {
-			t.Fatalf("unconfirmed drain touched %s: %v", alias, err)
-		}
-	}
-	if err := os.WriteFile(history, []byte("empty"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.cleanupUnpublishedAttempt(t.Context(), a); err != nil {
-		t.Fatalf("exact drained cleanup did not finish: %v", err)
-	}
-	for _, alias := range []string{final, staged} {
-		if _, err := os.Stat(alias); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("owned alias survived %s: %v", alias, err)
-		}
-	}
-	if out, err := os.ReadFile(filepath.Join(root, "publications")); err != nil || strings.TrimSpace(string(out)) != dispatched.Locator {
-		t.Fatalf("terminal cleanup dispatched or published another image: %s %v", out, err)
-	}
-}
-
 func setFixtureBuilderStart(t *testing.T, root string) {
 	t.Helper()
 	path := filepath.Join(root, "new-running")
@@ -164,48 +23,166 @@ func setFixtureBuilderStart(t *testing.T, root string) {
 	}
 }
 
-type interruptedBuildQueue struct {
-	dependencyBudgetRepository
-	pending, failed int
-}
-
-func (r *interruptedBuildQueue) DeferArtifactMaterialization(_ context.Context, a Artifact, drained bool, _ time.Time) (bool, error) {
-	if a.Attempt.ID != r.artifact.Attempt.ID || a.ExecutionAttempts != r.artifact.ExecutionAttempts || drained {
-		return false, errors.New("recovery replaced the attempt or its budget")
+func TestOrphanManagedSolveNeedsAuthorityAndConfirmedStop(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		authorize, ambiguous bool
+	}{
+		{name: "confirmed stop", authorize: true},
+		{name: "ambiguous stop", authorize: true, ambiguous: true},
+		{name: "no authority"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, root := managedLifecycleFixture(t, "new-running", "always", true)
+			setFixtureBuilderStart(t, root)
+			setStoppedFixtureStart(t, root)
+			prependRecoveryDockerFixture(t, b, `case "$1 $2" in
+'container stop') if [ -f "${0%/*}/lose-stop" ]; then
+ printf 'stop %s\n' "$5" >> "${0%/*}/operations"
+ printf new-stopped > "${0%/*}/state"
+ exit 1; fi;;
+esac`)
+			if tc.ambiguous {
+				if err := os.WriteFile(filepath.Join(root, "lose-stop"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := interruptedManagedArtifact(currentManagedID)
+			ctx := context.WithValue(t.Context(), managedRecoveryAuthorityKey{}, managedRecoveryAuthority(func(context.Context, Artifact) error {
+				if !tc.authorize {
+					return ErrWorkerOwnership
+				}
+				return nil
+			}))
+			started := time.Now()
+			if gone := b.managedAttemptStopped(ctx, a); gone != (tc.authorize && !tc.ambiguous) || time.Since(started) > 30*time.Second {
+				t.Fatalf("orphan recovery settled=%t, elapsed=%s", gone, time.Since(started))
+			}
+			calls := managedFixtureOperations(t, root)
+			if strings.Contains(calls, "stop "+currentManagedID) != tc.authorize ||
+				strings.Contains(calls, "remove ") || strings.Contains(calls, "create ") || strings.Contains(calls, "start ") {
+				t.Fatalf("unexpected builder mutations: %s", calls)
+			}
+			if tc.authorize && !tc.ambiguous {
+				m, current, _, err := b.managedContainer(ctx)
+				if err != nil || current == nil || current.ID != currentManagedID || current.State.Running || !current.usesState(m) {
+					t.Fatalf("stopped container did not preserve the cache volume: %+v %v", current, err)
+				}
+			}
+		})
 	}
-	r.pending++
-	return true, nil
 }
 
-func (r *interruptedBuildQueue) FailArtifact(context.Context, string, string, int64, string) (bool, error) {
-	r.failed++
-	return true, nil
-}
-
-type interruptedBuild struct{ calls int }
-
-func (b *interruptedBuild) Build(context.Context, Artifact) (string, string, error) {
-	b.calls++
-	return "", "", &materializationPending{cause: errors.New("unconfirmed output")}
-}
-
-func TestWorkerRecoversDispatchedBuildAtExecutionLimit(t *testing.T) {
-	r := &interruptedBuildQueue{dependencyBudgetRepository: dependencyBudgetRepository{
-		artifact: Artifact{BuildKey: strings.Repeat("a", 64), Generation: 5, ExecutionAttempts: ArtifactMaxAttempts,
-			Status: ArtifactBuilding, CycleDeadline: time.Now().Add(time.Minute),
-			Attempt: &MaterializationAttempt{ID: strings.Repeat("b", 64), Dispatched: true}},
-	}}
-	b := &interruptedBuild{}
-	w, err := NewWorker(r, []ReleaseProvider{providerStub{}}, b, WorkerConfig{})
+func setStoppedFixtureStart(t *testing.T, root string) {
+	t.Helper()
+	path := filepath.Join(root, "new-stopped")
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		if err := w.BuildOne(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+	data := strings.Replace(string(raw), `"State":{`, `"State":{"StartedAt":"2026-11-27T23:50:00Z",`, 1)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if b.calls != 3 || r.started != 0 || r.deferred != 0 || r.failed != 0 || r.pending != 3 {
-		t.Fatalf("pending observations spent execution or dependency budget: %+v, builds=%d", r, b.calls)
+}
+
+func prependRecoveryDockerFixture(t *testing.T, b BuildxBuilder, commands string) {
+	t.Helper()
+	fixture, err := os.ReadFile(b.DockerBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" + commands + "\n" + strings.TrimPrefix(string(fixture), "#!/bin/sh\n")
+	if err := os.WriteFile(b.DockerBinary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func interruptedManagedArtifact(builderID string) Artifact {
+	id := strings.Repeat("c", 64)
+	return Artifact{BuildKey: strings.Repeat("a", 64), BuildInputDigest: strings.Repeat("b", 64), Platform: "linux/amd64",
+		Attempt: &MaterializationAttempt{ID: id, Locator: "pandbox-artifact:" + id, EngineID: "lifecycle-engine", BuilderContainerID: builderID, Dispatched: true}}
+}
+
+func TestManagedRecoveryRequiresExactAbsence(t *testing.T) {
+	for _, test := range []struct {
+		name, state, response string
+		gone                  bool
+	}{
+		{"exact ID absent", "new-running", `echo "Error: No such container: $5" >&2; exit 1`, true},
+		{"other ID reported absent", "new-running", `echo 'Error: No such container: other' >&2; exit 1`, false},
+		{"inspect timeout", "new-running", `echo 'Error: context deadline exceeded' >&2; exit 1`, false},
+		{"saved builder still exists", "absent", `echo "$5"; exit 0`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b, _, root := managedLifecycleFixture(t, test.state, "always", true)
+			setFixtureBuilderStart(t, root)
+			prependRecoveryDockerFixture(t, b, `case "$1 $2 $5" in
+"container inspect `+previousManagedID+`") `+test.response+`;;
+esac`)
+			if gone := b.managedAttemptStopped(t.Context(), interruptedManagedArtifact(previousManagedID)); gone != test.gone {
+				t.Fatalf("managed attempt stopped = %t, want %t", gone, test.gone)
+			}
+			if calls := managedFixtureOperations(t, root); strings.Contains(calls, "stop ") || strings.Contains(calls, "remove ") {
+				t.Fatalf("absence check mutated a builder: %s", calls)
+			}
+		})
+	}
+}
+
+func TestRetiredManagedAttemptKeepsLateAliasUntilCleanupIsDue(t *testing.T) {
+	b, _, root := managedLifecycleFixture(t, "new-stopped", "always", true)
+	b.OwnerScope = "installation"
+	a := interruptedManagedArtifact(previousManagedID)
+	a.Status, a.CleanupPending, a.CleanupFailure = ArtifactFailed, true, ManagedSolveStopped
+	a.Attempt.Finished = true
+	due := time.Now().Add(time.Hour)
+	a.CleanupNextAttemptAt = &due
+	alias := managedOutputAlias(a.Attempt)
+	image := "sha256:" + strings.Repeat("e", 64)
+	path := filepath.Join(root, "late-alias")
+	if err := os.WriteFile(path, []byte(image), 0600); err != nil {
+		t.Fatal(err)
+	}
+	imageJSON := `{"Id":"` + image + `","Os":"linux","Architecture":"amd64","Config":{"Labels":{` +
+		`"io.pandbox.artifact-owner":"` + b.OwnerScope + `","io.pandbox.artifact-attempt":"` + a.Attempt.ID +
+		`","io.pandbox.artifact-build-key":"` + a.BuildKey + `","io.pandbox.artifact-input":"` + a.BuildInputDigest + `"}}}`
+	prependRecoveryDockerFixture(t, b, `case "$1 $2" in
+'ps -aq') exit 0;;
+'image inspect')
+ if [ "$5" != '`+alias+`' ] || [ ! -f "${0%/*}/late-alias" ]; then echo 'Error: no such image' >&2; exit 1; fi
+ if [ "$4" = '{{.Id}}' ]; then cat "${0%/*}/late-alias"; else echo '`+imageJSON+`'; fi
+ exit 0;;
+'image rm')
+ test "$3" = '`+alias+`' || exit 80
+ if [ -f "${0%/*}/cleanup-refused" ]; then echo 'fixture cleanup refused' >&2; exit 1; fi
+ rm "${0%/*}/late-alias"; exit 0;;
+esac`)
+	var pending *CleanupPendingError
+	if err := b.CleanupArtifactResources(t.Context(), a); !errors.As(err, &pending) || !pending.Until.Equal(due) {
+		t.Fatalf("cleanup must leave the late alias until its deadline: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("late alias did not survive the quiet interval: %v", err)
+	}
+	due = time.Now().Add(-time.Second)
+	denied := filepath.Join(root, "cleanup-refused")
+	if err := os.WriteFile(denied, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CleanupArtifactResources(t.Context(), a); err == nil {
+		t.Fatal("failed removal was acknowledged")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != image {
+		t.Fatalf("late alias did not survive a failed removal: %s %v", data, err)
+	}
+	if err := os.Remove(denied); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CleanupArtifactResources(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("due alias was not removed: %v", err)
 	}
 }

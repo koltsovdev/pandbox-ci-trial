@@ -34,6 +34,8 @@ export type Editor = {
   initial: string;
   apiConnectionIDs: string[];
   resolution?: EnvironmentResolution;
+  // Set once a create has saved the profile and only its connections remain.
+  created?: boolean;
 };
 export function startEditor(
   profile: EnvironmentProfile | undefined,
@@ -143,8 +145,11 @@ export function ProfileEditor({
   connectionList,
   dialogActions,
   discardConfirmation,
+  onCreateBasedOn,
 }: {
   connectionList?: APIConnectionList;
+  // Opens Create with this profile's components; offered for Default.
+  onCreateBasedOn?: () => void;
   dialogActions?: ReactNode;
   discardConfirmation?: ReactNode;
   editor: Editor;
@@ -171,7 +176,11 @@ export function ProfileEditor({
     if (confirmingDelete && !suspended) keepProfile.current?.focus({ preventScroll: true });
   }, [confirmingDelete, suspended]);
   const busy = saving || deleting;
-  const readOnlyDefinition = editor.base?.id === "default";
+  // Pandbox maintains Default's components; only its API connections are the user's.
+  const systemProfile = editor.base?.id === "default";
+  // Default's view and "Create a profile based on Default" both show the live
+  // recipe; a pending upgrade is reported by the candidate status below.
+  const systemComponents = systemProfile ? components(editor.base!.definition) : [];
   // The draft keeps its base; candidate state follows the latest observation.
   const candidate = current && current.id === editor.base?.id ? current.candidate : editor.base?.candidate;
   const closeDelete = () => {
@@ -204,8 +213,9 @@ export function ProfileEditor({
   const [latest, setLatest] = useState<Record<string, string>>({});
   const [catalog, setCatalog] = useState<Component[]>([]);
   const form = useRef<HTMLFormElement>(null);
+  const createBasedOn = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    nameInput.current?.focus({ preventScroll: true });
+    (nameInput.current ?? createBasedOn.current)?.focus({ preventScroll: true });
   }, []);
   const [fullResolution, setFullResolution] = useState<EnvironmentResolution>();
   useEffect(() => {
@@ -351,7 +361,7 @@ export function ProfileEditor({
   );
   // Without a loaded list the assignment write is skipped, so only a changed
   // selection has to wait; definition-only edits can still be saved.
-  const assignmentsUnavailable = Boolean(editor.base && connectionList && connectionList.phase !== "ready" && assignmentsChanged(editor));
+  const assignmentsUnavailable = Boolean(connectionList && connectionList.phase !== "ready" && assignmentsChanged(editor));
   const diagnosticDisabled = !editor.name.trim() || invalid || busy || assignmentsUnavailable;
   const diagnosticReason = busy
     ? "submitting"
@@ -405,7 +415,7 @@ export function ProfileEditor({
       }
     />
   );
-  const connections = editor.base && connectionList && (
+  const connections = connectionList && (
     <ProfileAPIConnections name={editor.name || "New profile"} selected={editor.apiConnectionIDs}
       onChange={apiConnectionIDs => onChange({...editor, apiConnectionIDs})}
       list={connectionList} disabled={busy || suspended} />
@@ -431,7 +441,7 @@ export function ProfileEditor({
         if (!diagnosticDisabled && !discardConfirmation && !confirmingDelete) onSave();
       }}
     >
-      <div className="design-name">
+      {!systemProfile && <div className="design-name">
         <Field label="Profile name" htmlFor={nameId} />
         <Input
           ref={nameInput}
@@ -442,7 +452,7 @@ export function ProfileEditor({
           maxLength={80}
           autoComplete="off"
           value={editor.name}
-          disabled={busy || readOnlyDefinition}
+          disabled={busy}
           onChange={(event) =>
             onChange({ ...editor, name: event.target.value })
           }
@@ -450,144 +460,156 @@ export function ProfileEditor({
         {!editor.base && <p className="design-hint" data-based-on>
           Based on {editor.basedOn}. Add or remove components to make it yours.
         </p>}
-      </div>
+      </div>}
       <section className="design-section" data-component-section="components">
         <div className="design-section-heading">
           <h2>Components</h2>
-          <span className="design-count">{items.length || ""}</span>
+          <span className="design-count">{(systemProfile ? systemComponents : items).length || ""}</span>
         </div>
-        <div className="design-component-list" data-list="components">
-          {items.map(item => {
-            const { choice, kind, key } = item;
-            const version = componentVersion(item, latest, resolution);
-            const tool = metadata(choice.id, kind, catalog);
-            const componentName = profileComponentName(tool);
-            const isExpanded = expanded === key;
-            const settingsId = `${nameId}-${key}-settings`;
-            const hasVersionPicker = picker?.type === "versions" && picker.choice.id === choice.id && picker.kind === kind;
-            return (
-              <div
-                key={key}
-                data-key={key}
-                data-id={choice.id}
-                data-kind={kind}
-                className="design-component-row"
-              >
-                <div className="design-component-main">
-                  <DisclosureTrigger
-                    className="design-component-name"
-                    appearance="plain"
-                    aria-label={"Settings for " + componentName}
-                    expanded={isExpanded}
-                    controls={settingsId}
-                    disabled={busy || readOnlyDefinition}
-                    onClick={() => setExpanded(isExpanded ? null : key)}
-                  >
-                    <span
-                      className="design-component-symbol"
-                      aria-hidden="true"
+        {systemProfile ? <>
+          <EnvironmentSummary definition={editor.base!.definition} latest={latest} resolution={resolution} catalog={catalog}
+            layout="profile-row" label="Default components" />
+          <p className="design-hint" data-system-profile>
+            Pandbox maintains Default's components and keeps them up to date. To change them, create a profile based on Default.
+          </p>
+          {onCreateBasedOn && <Button ref={createBasedOn} appearance="editor" variant="secondary" className="design-create-based-on"
+            disabled={busy} onClick={onCreateBasedOn}>
+            Create a profile based on Default
+          </Button>}
+        </> : <>
+          <div className="design-component-list" data-list="components">
+            {items.map(item => {
+              const { choice, kind, key } = item;
+              const version = componentVersion(item, latest, resolution);
+              const tool = metadata(choice.id, kind, catalog);
+              const componentName = profileComponentName(tool);
+              const isExpanded = expanded === key;
+              const settingsId = `${nameId}-${key}-settings`;
+              const hasVersionPicker = picker?.type === "versions" && picker.choice.id === choice.id && picker.kind === kind;
+              return (
+                <div
+                  key={key}
+                  data-key={key}
+                  data-id={choice.id}
+                  data-kind={kind}
+                  className="design-component-row"
+                >
+                  <div className="design-component-main">
+                    <DisclosureTrigger
+                      className="design-component-name"
+                      appearance="plain"
+                      aria-label={"Settings for " + componentName}
+                      expanded={isExpanded}
+                      controls={settingsId}
+                      disabled={busy}
+                      onClick={() => setExpanded(isExpanded ? null : key)}
                     >
-                      {tool.symbol}
-                    </span>
-                    <span>
-                      <strong>{componentName}</strong>
-                      <small>
-                        {choice.id === "mongo" && kind === "services"
-                          ? choice.mongo_mode === "replica_set"
-                            ? "Replica set"
-                            : "Standalone"
-                          : tool.purpose}
-                      </small>
-                    </span>
-                  </DisclosureTrigger>
-                  <Button
-                    appearance="editor"
-                    variant="secondary"
-                    className="design-version-trigger"
-                    aria-label={"Version for " + componentName + ": " + version}
-                    aria-expanded={hasVersionPicker}
-                    disabled={busy || readOnlyDefinition}
-                    onClick={() => {
-                      if (hasVersionPicker) closePicker();
-                      else setPicker({ type: "versions", kind, choice, name: componentName });
-                    }}
-                  >
-                    {version + " ▾"}
-                  </Button>
-                  <Button
-                    appearance="icon"
-                    variant="danger"
-                    aria-label={"Remove " + componentName}
-                    disabled={busy || readOnlyDefinition}
-                    onClick={() => {
-                      onChange({
-                        ...editor,
-                        definition: changeComponent(
-                          editor.definition,
-                          kind,
-                          null,
-                          choice.id,
-                        ),
-                      });
-                      if (hasVersionPicker) setPicker(null);
-                    }}
-                  >
-                    ×
-                  </Button>
-                </div>
-                <div className="design-component-settings" id={settingsId} hidden={!isExpanded}>
-                  {choice.id === "mongo" && kind === "services" ? (
-                    <Field unstyled label="Mode">
-                      <select
-                        aria-label="Mongo mode"
-                        disabled={busy || readOnlyDefinition}
-                        value={choice.mongo_mode}
-                        onChange={(event) =>
-                          onChange({
-                            ...editor,
-                            definition: changeComponent(
-                              editor.definition,
-                              kind,
-                              {
-                                ...choice,
-                                mongo_mode: event.target.value as
-                                  | "standalone"
-                                  | "replica_set",
-                              },
-                              choice.id,
-                            ),
-                          })
-                        }
+                      <span
+                        className="design-component-symbol"
+                        aria-hidden="true"
                       >
-                        <option value="standalone">Standalone</option>
-                        <option value="replica_set">Replica set</option>
-                      </select>
-                    </Field>
-                  ) : (
-                    <p>{tool.description}</p>
-                  )}
+                        {tool.symbol}
+                      </span>
+                      <span>
+                        <strong>{componentName}</strong>
+                        <small>
+                          {choice.id === "mongo" && kind === "services"
+                            ? choice.mongo_mode === "replica_set"
+                              ? "Replica set"
+                              : "Standalone"
+                            : tool.purpose}
+                        </small>
+                      </span>
+                    </DisclosureTrigger>
+                    <Button
+                      appearance="editor"
+                      variant="secondary"
+                      className="design-version-trigger"
+                      aria-label={"Version for " + componentName + ": " + version}
+                      aria-expanded={hasVersionPicker}
+                      disabled={busy}
+                      onClick={() => {
+                        if (hasVersionPicker) closePicker();
+                        else setPicker({ type: "versions", kind, choice, name: componentName });
+                      }}
+                    >
+                      {version + " ▾"}
+                    </Button>
+                    <Button
+                      appearance="icon"
+                      variant="danger"
+                      aria-label={"Remove " + componentName}
+                      disabled={busy}
+                      onClick={() => {
+                        onChange({
+                          ...editor,
+                          definition: changeComponent(
+                            editor.definition,
+                            kind,
+                            null,
+                            choice.id,
+                          ),
+                        });
+                        if (hasVersionPicker) setPicker(null);
+                      }}
+                    >
+                      ×
+                    </Button>
+                  </div>
+                  <div className="design-component-settings" id={settingsId} hidden={!isExpanded}>
+                    {choice.id === "mongo" && kind === "services" ? (
+                      <Field unstyled label="Mode">
+                        <select
+                          aria-label="Mongo mode"
+                          disabled={busy}
+                          value={choice.mongo_mode}
+                          onChange={(event) =>
+                            onChange({
+                              ...editor,
+                              definition: changeComponent(
+                                editor.definition,
+                                kind,
+                                {
+                                  ...choice,
+                                  mongo_mode: event.target.value as
+                                    | "standalone"
+                                    | "replica_set",
+                                },
+                                choice.id,
+                              ),
+                            })
+                          }
+                        >
+                          <option value="standalone">Standalone</option>
+                          <option value="replica_set">Replica set</option>
+                        </select>
+                      </Field>
+                    ) : (
+                      <p>{tool.description}</p>
+                    )}
+                  </div>
+                  <div className="design-version-host">
+                    {hasVersionPicker ? pickerView : null}
+                  </div>
                 </div>
-                <div className="design-version-host">
-                  {hasVersionPicker ? pickerView : null}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-        <Button
-          appearance="editor"
-          variant="dashed"
-          className="design-add"
-          aria-expanded={picker?.type === "components"}
-          hidden={picker?.type === "components"}
-          disabled={busy || readOnlyDefinition}
-          onClick={() => setPicker({ type: "components" })}
-        >
-          + Add component
-        </Button>
-        <div className="design-picker-host" data-picker="components">
-          {picker?.type === "components" ? pickerView : null}
-        </div>
+              );
+            })}
+          </div>
+          <Button
+            appearance="editor"
+            variant="dashed"
+            className="design-add"
+            aria-expanded={picker?.type === "components"}
+            hidden={picker?.type === "components"}
+            disabled={busy}
+            onClick={() => setPicker({ type: "components" })}
+          >
+            + Add component
+          </Button>
+          <div className="design-picker-host" data-picker="components">
+            {picker?.type === "components" ? pickerView : null}
+          </div>
+        </>}
       </section>
       {editor.base &&
         current &&
@@ -608,7 +630,7 @@ export function ProfileEditor({
               ? "Change was not applied: " + (candidate.reason || "verification failed.")
               : "Change is being verified; sandboxes keep using the current environment."}
           </p>
-          {!readOnlyDefinition && onDiscardCandidate && (
+          {!systemProfile && onDiscardCandidate && (
             <Button
               variant="link"
               disabled={busy}
@@ -637,6 +659,7 @@ export function ProfileEditor({
             ? "Choose an available version for each component."
             : !editor.name.trim()
               ? "Give your profile a name to save it."
+              : systemProfile ? "Save to update Default's API connections."
               : editor.base ? "Save your changes. Updated components start a new build."
                 : "Save this reusable profile and prepare its environment."}
         </p>
@@ -650,7 +673,7 @@ export function ProfileEditor({
         </Button>
       </DialogActions>}
 
-      {editor.base && editor.base.id !== "default" && onDelete && (
+      {editor.base && !systemProfile && onDelete && (
         <div className="design-profile-delete" data-profile-delete>
           <Button
             ref={deleteTrigger}
