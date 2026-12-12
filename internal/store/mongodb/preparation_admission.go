@@ -4,8 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"github.com/koltsovdev/pandbox/internal/tools"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
 func (s *Store) AcquirePreparationSlot(ctx context.Context, worker string, lease time.Duration) (tools.PreparationSlot, bool, error) {
@@ -31,7 +32,11 @@ func (s *Store) AcquirePreparationSlot(ctx context.Context, worker string, lease
 		if !admitted {
 			return tools.PreparationSlot{}, false, nil
 		}
-		saved, err := s.savePreparationSlots(ctx, pool, slots)
+		requiredWorker := ""
+		if pool.WorkerID == worker {
+			requiredWorker = worker
+		}
+		saved, err := s.savePreparationSlots(ctx, pool, slots, requiredWorker)
 		if err != nil {
 			return tools.PreparationSlot{}, false, err
 		}

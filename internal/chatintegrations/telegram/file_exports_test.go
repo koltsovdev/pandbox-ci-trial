@@ -74,7 +74,7 @@ func TestTelegramFileExportExactAckHoldsCheckpointOnUncertainty(t *testing.T) {
 						return f.request(r)
 					}
 					sends++
-					checkDocumentRequest(t, r)
+					checkDocumentRequest(t, r, false)
 					result := message{ID: 72, Chat: chat{ID: testGroup}, Document: &document{fileID: fileID{ID: "uploaded"}}}
 					switch scenario {
 					case "another chat":
@@ -150,7 +150,53 @@ func TestTelegramSlowDocumentExportConfirmsBeforeAdvancing(t *testing.T) {
 	})
 }
 
-func checkDocumentRequest(t *testing.T, request *http.Request) {
+func TestTelegramMarkedDocumentKeepsSizeBasedUploadBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 4 << 20
+		event := fileExportEvent()
+		event.Data["size"] = int64(size)
+		f := setupChatFixture(t, event, agentText(2, "after file"))
+		f.source.current.SessionID = "sandbox"
+		f.worker.service.deps.Exports = &exportFixture{open: true, read: func(string, conversation.FileExportRef, int64) ([]byte, error) {
+			return make([]byte, size), nil
+		}}
+		sends := 0
+		acknowledged := false
+		f.worker.client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasSuffix(r.URL.Path, "/sendDocument") {
+				return f.request(r)
+			}
+			sends++
+			if sends == 1 {
+				return nil, errors.New("initial upload acknowledgment lost")
+			}
+			if !strings.HasPrefix(r.FormValue("caption"), possibleDuplicatePrefix) {
+				t.Fatal("upload recovery omitted the duplicate mark")
+			}
+			defer r.MultipartForm.RemoveAll()
+			if !wait(r.Context(), filePreparationTime+requestTimeout+time.Second) {
+				return nil, r.Context().Err()
+			}
+			if f.links.seq.Load() != 0 {
+				t.Fatal("checkpoint advanced before the upload acknowledgment")
+			}
+			acknowledged = true
+			return botOK(message{ID: 72, Chat: chat{ID: testGroup}, Document: &document{fileID: fileID{ID: "uploaded"}}})
+		})
+		sink := testOutputSink(f)
+		reader := testReader(f, sink)
+		cp := delivery.Checkpoint{Generation: sink.generation, Seeded: true}
+		var blocked *delivery.Blocked
+		if err := reader.Run(t.Context(), cp); !errors.As(err, &blocked) || blocked.Outcome != delivery.Unconfirmed || blocked.Seq != 1 {
+			t.Fatalf("initial upload did not leave an uncertain head: %v", err)
+		}
+		if err := reader.Run(t.Context(), cp); err != nil || sends != 2 || !acknowledged || f.links.seq.Load() != 2 || f.count("after file", testGroup) != 1 {
+			t.Fatalf("slow marked upload was not confirmed: sends=%d ack=%t seq=%d err=%v", sends, acknowledged, f.links.seq.Load(), err)
+		}
+	})
+}
+
+func checkDocumentRequest(t *testing.T, request *http.Request, marked bool) {
 	t.Helper()
 	if err := request.ParseMultipartForm(session.MaxUploadBytes); err != nil {
 		t.Fatal(err)
@@ -163,13 +209,17 @@ func checkDocumentRequest(t *testing.T, request *http.Request) {
 	defer file.Close()
 	data, err := io.ReadAll(file)
 	const label = "Codex · GPT-6.1 Sol"
+	captionPrefix := ""
+	if marked {
+		captionPrefix = possibleDuplicatePrefix
+	}
 	var entities []agentTextEntity
 	if err := json.Unmarshal([]byte(request.FormValue("caption_entities")), &entities); err != nil ||
-		len(entities) != 1 || entities[0] != (agentTextEntity{Type: "bold", Length: textWidth(label)}) {
+		len(entities) != 1 || entities[0] != (agentTextEntity{Type: "bold", Offset: textWidth(captionPrefix), Length: textWidth(label)}) {
 		t.Fatalf("caption entities: %+v, %v", entities, err)
 	}
 	if err != nil || string(data) != "data" || header.Filename != "report.txt" ||
-		request.FormValue("chat_id") != idString(testGroup) || request.FormValue("caption") != label+"\n\nShared a file." {
+		request.FormValue("chat_id") != idString(testGroup) || request.FormValue("caption") != captionPrefix+label+"\n\nShared a file." {
 		t.Error("multipart request did not identify the expected destination, role and verified bytes")
 	}
 }

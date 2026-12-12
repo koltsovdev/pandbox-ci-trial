@@ -1,15 +1,13 @@
 import type { ReactNode, SVGProps } from "react";
 
+export { IconCheck as CheckIcon, IconChevronDown as ChevronDownIcon, IconPaperclip as PaperclipIcon, IconSend as SendIcon } from "@tabler/icons-react";
+
 function Icon({ children, className = "", ...props }: SVGProps<SVGSVGElement> & { children: ReactNode }) {
   return <svg className={`icon ${className}`.trim()} viewBox="0 0 24 24" aria-hidden="true" {...props}>{children}</svg>;
 }
 
 export function PlusIcon() {
   return <Icon><path d="M12 5v14M5 12h14" /></Icon>;
-}
-
-export function PencilIcon() {
-  return <Icon><path d="m4 20 4.2-1 10.9-10.9a2.1 2.1 0 0 0-3-3L5.2 16Z" /><path d="m14.8 6.4 3 3" /></Icon>;
 }
 
 export function CloseIcon() {

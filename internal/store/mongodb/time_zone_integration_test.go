@@ -7,7 +7,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/installation"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -50,11 +49,7 @@ func TestOwnerTimeZoneCASAndRollback(t *testing.T) {
 	if err := previous.Initialize(ctx); err != nil {
 		t.Fatal(err)
 	}
-	pair := conversation.DefaultSettings()
-	pair.IdleSeconds = 60
-	if got, err := previous.SaveSettings(ctx, owner, pair, 0); err != nil || got.Revision != 1 {
-		t.Fatalf("Pair save from the previous release = %+v: %v", got, err)
-	}
+	pair := seedRetiredPairSettings(t, previous, owner, 60)
 	if got, err := store.LoadTimeZone(ctx, owner); err != nil || got != expected {
 		t.Fatalf("time zone after previous release writes = %+v: %v", got, err)
 	}
@@ -62,7 +57,5 @@ func TestOwnerTimeZoneCASAndRollback(t *testing.T) {
 	if got, err := store.SaveTimeZone(ctx, owner, 1, expected.TimeZone); err != nil || got != expected {
 		t.Fatalf("revisioned save = %+v: %v", got, err)
 	}
-	if got, err := store.LoadSettings(ctx, owner); err != nil || got.IdleSeconds != 60 || got.Revision != 1 {
-		t.Fatalf("Pair settings after time zone save = %+v: %v", got, err)
-	}
+	assertRetiredPairSettings(t, store, owner, pair)
 }

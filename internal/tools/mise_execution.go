@@ -81,23 +81,29 @@ func miseOperation(args []string) (stage, backend string) {
 	}
 }
 
-func (m LocalMiseCommand) run(ctx context.Context, invocation miseInvocation) ([]byte, map[string][]byte, error) {
+// run returns stdout, or for a configured invocation the lock bundle it
+// wrote, with mise's stderr when the invocation asked for diagnostics.
+func (m LocalMiseCommand) run(ctx context.Context, invocation miseInvocation) ([]byte, MiseLockBundle, error) {
 	if !filepath.IsAbs(m.Binary) {
-		return nil, nil, invocation.launchFailure(errors.New("mise binary path is not absolute"), "mise")
+		return nil, MiseLockBundle{}, invocation.launchFailure(errors.New("mise binary path is not absolute"), "mise")
 	}
 	workspace, err := invocation.workspace(m.CacheRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, MiseLockBundle{}, err
 	}
 	defer workspace.cleanup()
-	output, err := invocation.execute(ctx, m, workspace)
+	output, stderr, err := invocation.execute(ctx, m, workspace)
 	if err != nil {
-		return nil, nil, err
+		return nil, MiseLockBundle{}, err
 	}
-	if invocation.Config != nil {
-		return workspace.frozenResult(invocation)
+	if invocation.Config == nil {
+		return output, MiseLockBundle{}, nil
 	}
-	return output, nil, nil
+	bundle, err := workspace.frozenResult(invocation)
+	if invocation.Diagnostics {
+		bundle.Diagnostics = stderr
+	}
+	return nil, bundle, err
 }
 
 type boundedMiseOutput struct {

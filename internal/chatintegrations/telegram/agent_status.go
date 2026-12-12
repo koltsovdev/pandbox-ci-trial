@@ -24,48 +24,63 @@ const waitingNoticeState = "waiting"
 
 // Routine telemetry must not split a Thinking run or replace its anchor.
 func (s *outputSink) sendAgentStatus(ctx context.Context, current conversation.Conversation, event conversation.Event) delivery.Result {
-	role := event.Role
-	if !role.Valid() || (role == conversation.Peer && !current.Paired()) {
-		return delivery.Result{Outcome: delivery.Ignored}
-	}
 	history := s.activity()
-	previous := history.status[role]
-	turn, _ := history.placement.OpenTurn(role)
-	if event.Generation > 0 && event.Generation < max(previous.generation, turn.Generation) {
+	next, text := history.agentStatusChange(current, event)
+	if next.key.state == "" {
 		return delivery.Result{Outcome: delivery.Ignored}
 	}
-	name := chatintegrations.AgentDisplayName(current.View(role).Spec)
-	key, text := statusNotice(event, name, previous.key)
-	if key.state == "" {
-		return delivery.Result{Outcome: delivery.Ignored}
-	}
-	next := agentNotice{key: key, generation: max(event.Generation, previous.generation)}
-	if next.key == previous.key {
-		history.status[role] = next
-		return delivery.Result{Outcome: delivery.Ignored}
-	}
-
-	activity := event.AnchorEvent()
 	result := delivery.Result{Outcome: delivery.Ignored}
-	if text != "" {
+	if text != "" && next.key != history.status[event.Role].key {
 		result = s.sendFeedNotice(ctx, current, event, text, nil)
 		if result.Outcome != delivery.Delivered {
 			return result
 		}
 	}
+	history.applyAgentStatus(event, next, text)
+	return result
+}
+
+func (history *activityHistory) observeAgentStatus(current conversation.Conversation, event conversation.Event) {
+	next, text := history.agentStatusChange(current, event)
+	if next.key.state != "" {
+		history.applyAgentStatus(event, next, text)
+	}
+}
+
+func (history *activityHistory) agentStatusChange(current conversation.Conversation, event conversation.Event) (agentNotice, string) {
+	role := event.Role
+	if !role.Valid() || (role == conversation.Peer && !current.Paired()) {
+		return agentNotice{}, ""
+	}
+	previous := history.status[role]
+	turn, _ := history.placement.OpenTurn(role)
+	if event.Generation > 0 && event.Generation < max(previous.generation, turn.Generation) {
+		return agentNotice{}, ""
+	}
+	name := chatintegrations.AgentDisplayName(current.View(role).Spec)
+	key, text := statusNotice(event, name, previous.key)
+	return agentNotice{key: key, generation: max(event.Generation, previous.generation)}, text
+}
+
+func (history *activityHistory) applyAgentStatus(event conversation.Event, next agentNotice, text string) {
+	role := event.Role
 	if history.status == nil {
 		history.status = make(map[conversation.Role]agentNotice, 2)
 	}
+	previous := history.status[role]
 	history.status[role] = next
+	if next.key == previous.key {
+		return
+	}
+	activity := event.AnchorEvent()
 	if activity.Kind == anchorplacement.RoleReset {
 		history.placement.ApplyBoundary(activity)
 	} else if text != "" {
 		history.placement.Observe(activity)
 	}
-	if key.state == waitingNoticeState || key.state == string(conversation.AgentStarting) {
+	if next.key.state == waitingNoticeState || next.key.state == string(conversation.AgentStarting) {
 		history.placement.ClearAnchor(role)
 	}
-	return result
 }
 
 func statusNotice(event conversation.Event, name string, previous agentNoticeKey) (agentNoticeKey, string) {

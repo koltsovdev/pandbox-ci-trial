@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 import time
 
-from release import ReleaseExpectation, BUILDKIT_IMAGE, COMPONENTS, atomic_json, assets, digest, manifest, verify
+from release import ReleaseExpectation, COMPONENTS, atomic_json, assets, digest, manifest, verify
 from coordination import deployment_lease, exclusive_lease_held, state_root
 from desktop_binds import (DESKTOP_SOCKET_ALIAS, DOCKER_SOCKET, SocketAliasProof, canonical_source, desktop_source,
                            local_desktop, normalize_worker_binds)
@@ -30,6 +30,14 @@ from update_diagnostics import readiness_events, readiness_versions, service_sna
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORT = None
+OUTDATED_PIPELINE_EXIT = 11
+
+
+class OutdatedPipeline(Refusal):
+    def __init__(self):
+        super().__init__('outdated pipeline cannot overwrite a newer confirmed release', code='outdated_pipeline')
+
+
 SERVICES = ('pandbox', 'tool-worker')
 PROBE_VOLUME = 'pandbox-probe-ipc'
 PROBE_MOUNT = '/var/lib/pandbox/ipc'
@@ -121,7 +129,7 @@ def stored_engine(state):
     context=read_json(state/'installation.json').get('docker_context')
     if not isinstance(context,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',context):
         raise Refusal('existing installation Docker context is missing or invalid')
-    if os.environ.get('CI_JOB_NAME') == 'deploy:v1':
+    if os.environ.get('CI_JOB_NAME') in ('deploy:v1', 'deploy:v1:manual'):
         try:
             started = datetime.datetime.fromisoformat(os.environ['CI_JOB_STARTED_AT'].replace('Z', '+00:00'))
             script_seconds = json.loads((ROOT/'ci/job-policy.json').read_text())['script_seconds']
@@ -782,16 +790,6 @@ def release_images(engine, value, installation=None, producer=None, *, prefer_lo
     return images
 
 
-def prepare_buildkit_image(engine, platform):
-    try:
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    except CommandFailure:
-        engine.call(['pull', '--platform', platform, BUILDKIT_IMAGE], timeout=60)
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    if item['Os'] + '/' + item['Architecture'] != platform or BUILDKIT_IMAGE not in item.get('RepoDigests', []):
-        raise Refusal('pinned BuildKit platform or digest mismatch')
-
-
 def baseline_release(engine, installation, settings, root):
     inventory = observe(engine, installation)
     values = environment(inventory['pandbox'])
@@ -1450,7 +1448,7 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
         if any(observed[service]['Image'] != current['images'][component] for service,component in SERVICES_TO_COMPONENTS.items()):
             raise Refusal('running release changed outside the prepared update receipt')
     if current.get('pipeline_id', 0) > envelope['pipeline_id']:
-        raise Refusal('outdated pipeline cannot overwrite a newer confirmed release')
+        raise OutdatedPipeline()
     if submitted:
         if recover_submitted(state, engine, installation, settings, receipt):
             return 'updated'
@@ -1482,11 +1480,6 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
         verify_running(engine, installation, settings, desired, probe_volume=probe_volume)
         return 'already_current'
     candidate_deadline = engine.deadline - ROLLBACK_SECONDS
-    require_cutover_time(candidate_deadline)
-    # Prefetch before the smoke while the old release is still running.
-    # The rollback reserve stays out of reach even on a cold pull.
-    with bounded_deadline(engine, candidate_deadline):
-        prepare_buildkit_image(engine, installation['platform'])
     require_cutover_time(candidate_deadline)
     # The old release is still running. Give preflight a separate, bounded
     # window, then ensure that the whole rollback reserve still fits.
@@ -1988,7 +1981,10 @@ def main():
     parser.add_argument('--lock-fd', type=int)
     parser.add_argument('--output', choices=('json', 'human'), default='human')
     parser.add_argument('--diagnostics', type=Path, help='bounded sanitized deployment evidence')
+    parser.add_argument('--skip-outdated', action='store_true', help='skip a pipeline older than the confirmed release')
     args = parser.parse_args()
+    if args.skip_outdated and not (args.update and args.expected_pipeline):
+        parser.error('--skip-outdated requires an update with an expected pipeline')
     REPORT = Diagnostics(args.diagnostics)
     REPORT.record(phase='entry', check='prepared_update', outcome='started')
     if args.discover_state:
@@ -2017,8 +2013,15 @@ def main():
         if args.update:
             if args.component_manifest is None or args.component_manifest.name != 'installer.env':
                 raise Refusal('update requires the packaged installer.env')
-            result = update(state, engine, args.component_manifest.resolve().parent,
-                            args.expected_project, args.expected_pipeline, args.expected_sha)
+            try:
+                result = update(state, engine, args.component_manifest.resolve().parent,
+                                args.expected_project, args.expected_pipeline, args.expected_sha)
+            except OutdatedPipeline as error:
+                if not args.skip_outdated:
+                    raise
+                REPORT.record(phase='complete', check='prepared_update', outcome='skipped', reason=error.code)
+                print(json.dumps(dict(status='skipped', reason=error.code)))
+                raise SystemExit(OUTDATED_PIPELINE_EXIT)
         elif args.abandon_rollback:
             result = abandon_rollback(state, engine)
         else:
@@ -2028,7 +2031,7 @@ def main():
     print(json.dumps(dict(status=result, state_dir=str(state))))
 
 
-if __name__ == '__main__':
+def cli():
     try:
         main()
     except (Refusal, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
@@ -2038,3 +2041,7 @@ if __name__ == '__main__':
             REPORT.record(phase='complete', check='prepared_update', outcome='failed', reason=message, details=details)
         print(json.dumps(dict(status='failed', reason=message, details=details),separators=(',',':')), file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == '__main__':
+    cli()
