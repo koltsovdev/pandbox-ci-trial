@@ -36,18 +36,19 @@ func (o *lifecycleEvents) ObserveLifecycle(event LifecycleObservation) {
 	o.events = append(o.events, event)
 }
 
-func (o *lifecycleEvents) failed() *LifecycleObservation {
+func (o *lifecycleEvents) action(name string) *LifecycleObservation {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for index := range o.events {
-		if o.events[index].Action == "provisioning_failed" {
+		if o.events[index].Action == name {
 			return &o.events[index]
 		}
 	}
 	return nil
 }
 
-// timeOutService drives the fixture's service past its readiness budget.
+// timeOutService drives the fixture's service past its readiness budget. The
+// service alone is settled; the sandbox does not fail.
 func timeOutService(t *testing.T, runtime appRuntime.ProvisioningRuntime) (Record, *lifecycleEvents) {
 	t.Helper()
 	base, repo, budget, now := budgetFixture(t)
@@ -74,10 +75,15 @@ func timeOutService(t *testing.T, runtime appRuntime.ProvisioningRuntime) (Recor
 	}
 	*now = record.Lifecycle.Provision.StepStartedAt.Add(2 * time.Minute)
 	record, _ = controller.DriveAccepted(context.Background(), "budget")
-	if record.Status != StateFailed || record.Lifecycle.Retry.Reason != "service_health_timeout" {
-		t.Fatalf("service timeout was not reached: status=%s reason=%s", record.Status, record.Lifecycle.Retry.Reason)
+	failure := record.Lifecycle.Provision.Spec.ServiceSteps[0].StartFailure
+	if record.Status == StateFailed || failure == nil || failure.ReasonCode != "service_health_timeout" || events.action("provisioning_failed") != nil {
+		t.Fatalf("service timeout was not settled on its own: status=%s failure=%+v", record.Status, failure)
 	}
 	return record, events
+}
+
+func startFailureMessage(record Record) string {
+	return record.Lifecycle.Provision.Spec.ServiceSteps[0].StartFailure.Message
 }
 
 func TestServiceHealthTimeoutNamesTheDiagnosedCause(t *testing.T) {
@@ -85,15 +91,15 @@ func TestServiceHealthTimeoutNamesTheDiagnosedCause(t *testing.T) {
 	runtime := &diagnosingRuntime{diagnosis: appRuntime.ServiceDiagnosis{ContainerState: "running", RestartCount: 1, ReadinessExit: &exit, ReadinessOutput: "MongoServerError: no replset config has been received", LogTail: []string{"waiting for replica set config"}}}
 	record, events := timeOutService(t, runtime)
 	want := "MongoDB 8.0.34 (replica set) did not become ready within 2 minutes: the readiness check exited with code 1: MongoServerError: no replset config has been received"
-	if record.Failure != want {
-		t.Fatalf("failure = %q, want %q", record.Failure, want)
+	if got := startFailureMessage(record); got != want || record.Failure != "" {
+		t.Fatalf("service failure = %q (sandbox failure %q), want %q", got, record.Failure, want)
 	}
 	if len(runtime.asked) != 1 || runtime.asked[0].Manifest.ID != "mongo" || runtime.asked[0].SessionID != "budget" {
 		t.Fatalf("diagnosed specs = %+v", runtime.asked)
 	}
-	failed := events.failed()
-	if failed == nil || failed.Reason != "service_health_timeout" || failed.Service == nil {
-		t.Fatalf("provisioning_failed event = %+v", failed)
+	failed := events.action("service_start_failed")
+	if failed == nil || failed.Reason != "service_health_timeout" || failed.Outcome != "degraded" || failed.Service == nil {
+		t.Fatalf("service_start_failed event = %+v", failed)
 	}
 	service := failed.Service
 	if service.ID != "mongo" || service.Image != "mongo@sha256:fixture" || service.Version != "8.0.34" || service.Mode != "replica_set" || service.Diagnosis.ReadinessOutput != runtime.diagnosis.ReadinessOutput || len(service.Diagnosis.LogTail) != 1 || service.Diagnosis.RestartCount != 1 {
@@ -121,10 +127,10 @@ func TestServiceHealthTimeoutCauses(t *testing.T) {
 
 func TestServiceHealthTimeoutWithoutDiagnoserStillNamesTheService(t *testing.T) {
 	record, events := timeOutService(t, nil)
-	if record.Failure != "MongoDB 8.0.34 (replica set) did not become ready within 2 minutes: the cause could not be diagnosed" {
-		t.Fatalf("failure = %q", record.Failure)
+	if got := startFailureMessage(record); got != "MongoDB 8.0.34 (replica set) did not become ready within 2 minutes: the cause could not be diagnosed" {
+		t.Fatalf("service failure = %q", got)
 	}
-	if failed := events.failed(); failed == nil || failed.Service == nil || failed.Service.DiagnosisError != "diagnosis_unsupported" {
-		t.Fatalf("provisioning_failed event = %+v", failed)
+	if failed := events.action("service_start_failed"); failed == nil || failed.Service == nil || failed.Service.DiagnosisError != "diagnosis_unsupported" {
+		t.Fatalf("service_start_failed event = %+v", failed)
 	}
 }

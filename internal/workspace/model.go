@@ -108,6 +108,7 @@ type CodexConnectionStatus struct {
 
 type Session struct {
 	SessionIntegration chatintegrations.ConversationIntegration `json:"session_integration,omitempty"`
+	creationOrigin     session.CreationOrigin
 
 	SessionMode            string                             `json:"session_mode,omitempty"`
 	ConversationActivity   *ConversationActivity              `json:"conversation_activity"`

@@ -74,6 +74,49 @@ func dispatchRoomCommand(w *worker, m message) <-chan struct{} {
 	return done
 }
 
+func TestTelegramNewGroupCommandWithPrivacyEnabled(t *testing.T) {
+	const generic = "Pandbox could not confirm your access to the chat. Check the chat before resending."
+	for _, tc := range []struct {
+		name, botStatus, notice string
+		ownerLookupFails        bool
+	}{
+		{name: "regular bot", botStatus: memberRegular,
+			notice: "Make the Pandbox bot an administrator in this group, then resend your message. The bot has privacy mode enabled."},
+		{name: "administrator bot and group creator", botStatus: memberAdministrator},
+		{name: "failed owner lookup", botStatus: memberAdministrator, ownerLookupFails: true, notice: generic},
+		{name: "bot removed from group", botStatus: "left", notice: generic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupChatFixture(t)
+				f.links.link = Link{}
+				w := f.worker
+				setupWizardFixture(t, w)
+				w.config.PrivacyOff = false
+				w.config.Username = "pandboxappbot"
+				f.groupStatus, f.ownerStatus = tc.botStatus, memberCreator
+				f.memberLookupUnavailable = tc.ownerLookupFails
+
+				m := telegramCommand(1, time.Now(), "/new@pandboxappbot")
+				m.Chat.Type, m.Chat.Title = chatGroup, "Project group"
+				<-dispatchRoomCommand(w, m)
+				synctest.Wait()
+
+				if tc.notice == "" {
+					if f.count("set the switches, then Next.", testGroup) != 1 || f.count("", testOwner) != 0 {
+						t.Fatalf("expected the group wizard and no direct message, got %+v", f.posted)
+					}
+					return
+				}
+				want := "Message in “Project group”. " + tc.notice
+				if len(f.posted) != 1 || f.posted[0].ChatID != testOwner || f.posted[0].Text != want {
+					t.Fatalf("expected only a direct message %q, got %+v", want, f.posted)
+				}
+			})
+		})
+	}
+}
+
 type priorityCommandFixture struct {
 	*outputSource
 	entered, release chan struct{}
@@ -341,18 +384,21 @@ func TestTelegramScopedCommandsOnBindingAndDisconnect(t *testing.T) {
 		}
 		f.source.current.Participants = append(f.source.current.Participants, conversation.Participant{Role: conversation.Peer})
 		w.installBoundCommands()
-		if len(f.commandWrites) != 2 {
+		if len(f.commandWrites) != 3 {
 			t.Fatalf("registered scopes = %+v", f.commandWrites)
 		}
-		assertCommandWrite(t, f.commandWrites[0], "setMyCommands", testGroup, true)
-		if got := f.commandWrites[1]; got.method != "setMyCommands" || got.Scope.Type != "chat" ||
+		if got := f.commandWrites[0]; got.method != "setMyCommands" || got.Scope != (botCommandScope{Type: "all_group_chats"}) || !slices.Equal(got.Commands, unlinkedOwnerCommands) {
+			t.Fatalf("unexpected unlinked group commands: %+v", got)
+		}
+		assertCommandWrite(t, f.commandWrites[1], "setMyCommands", testGroup, true)
+		if got := f.commandWrites[2]; got.method != "setMyCommands" || got.Scope.Type != "chat" ||
 			got.Scope.ChatID != testOwner || !slices.Equal(got.Commands, unlinkedOwnerCommands) {
 			t.Fatalf("unexpected unlinked private room commands: %+v", got)
 		}
 		for i, commands := range f.commandWrites {
 			for _, word := range []string{"peer", "model_peer", "cancel_peer", "resume"} {
 				got := slices.ContainsFunc(commands.Commands, func(c botCommand) bool { return c.Command == word })
-				if want := i == 0 && word != "resume"; got != want {
+				if want := i == 1 && word != "resume"; got != want {
 					t.Errorf("scope %+v contains %q = %t, want %t", commands.Scope, word, got, want)
 				}
 			}
@@ -362,11 +408,14 @@ func TestTelegramScopedCommandsOnBindingAndDisconnect(t *testing.T) {
 		if err := s.Disconnect(w.ctx, w.owner); err != nil {
 			t.Fatal(err)
 		}
-		if len(f.commandWrites) != 4 {
+		if len(f.commandWrites) != 6 {
 			t.Fatalf("disconnection did not clear the prior scopes: %+v", f.commandWrites)
 		}
-		assertCommandWrite(t, f.commandWrites[2], "deleteMyCommands", testOwner, false)
-		assertCommandWrite(t, f.commandWrites[3], "deleteMyCommands", testGroup, false)
+		if got := f.commandWrites[3]; got.method != "deleteMyCommands" || got.Scope != (botCommandScope{Type: "all_group_chats"}) {
+			t.Fatalf("unbinding did not remove the generic group commands: %+v", got)
+		}
+		assertCommandWrite(t, f.commandWrites[4], "deleteMyCommands", testOwner, false)
+		assertCommandWrite(t, f.commandWrites[5], "deleteMyCommands", testGroup, false)
 	})
 }
 

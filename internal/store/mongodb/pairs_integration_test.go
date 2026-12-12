@@ -3,6 +3,7 @@
 package mongodb
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"slices"
@@ -14,7 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-func TestPairSessionsEventsAndSettingsPersist(t *testing.T) {
+func TestPairSessionsAndEventsPersist(t *testing.T) {
 	store := pairMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -69,24 +70,6 @@ func TestPairSessionsEventsAndSettingsPersist(t *testing.T) {
 		t.Fatalf("missing = %v", err)
 	}
 
-	settings, err := store.LoadSettings(ctx, "owner")
-	if err != nil || settings != conversation.DefaultSettings() {
-		t.Fatalf("default settings = %+v %v", settings, err)
-	}
-	settings.IdleSeconds = 0 // stop at the first safe moment
-	saved, err := store.SaveSettings(ctx, "owner", settings, 0)
-	if err != nil || saved.Revision != 1 {
-		t.Fatalf("save = %+v %v", saved, err)
-	}
-	if _, err := store.SaveSettings(ctx, "owner", settings, 0); !errors.Is(err, conversation.ErrSettingsConflict) {
-		t.Fatalf("stale settings save = %v", err)
-	}
-	if loaded, err := store.LoadSettings(ctx, "owner"); err != nil || loaded.IdleSeconds != 0 || loaded.Revision != 1 {
-		t.Fatalf("loaded settings = %+v %v", loaded, err)
-	}
-	if other, err := store.LoadSettings(ctx, "another"); err != nil || other != conversation.DefaultSettings() {
-		t.Fatalf("settings are per owner: %+v %v", other, err)
-	}
 }
 
 // pairMongoStore owns one isolated, initialized database with an
@@ -130,22 +113,6 @@ func TestPausedPairDocumentFromBeforeTheMessageLimitRemovalLoads(t *testing.T) {
 		if _, kept := raw[field]; kept {
 			t.Fatalf("%s survived the write: %v", field, raw)
 		}
-	}
-}
-
-// Owner settings saved with the removed message_limit still load
-// and stay valid.
-func TestPairSettingsWithTheRemovedMessageLimitLoad(t *testing.T) {
-	store := pairMongoStore(t)
-	key := conversationSettingsField + "." + pairSettingsKey("owner")
-	if _, err := store.database.Collection(InstallationsCollection).UpdateOne(t.Context(), bson.M{"_id": "installation"}, bson.M{"$set": bson.M{key: bson.M{
-		"revision": 3, "message_limit": 30, "idle_minutes": 45, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10,
-	}}}); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := store.LoadSettings(t.Context(), "owner")
-	if err != nil || !settings.Valid() || settings.IdleSeconds != 45*60 || settings.Revision != 3 {
-		t.Fatalf("settings = %+v %v", settings, err)
 	}
 }
 
@@ -229,41 +196,53 @@ func TestConversationOutboxAndSaveIDPersist(t *testing.T) {
 	}
 }
 
-// Owner settings saved in minutes are converted to seconds once,
-// at startup; the revision stays, and the conversion runs only once.
-func TestPairIdleMinutesAreMigratedToSecondsOnce(t *testing.T) {
+// Manager initialization preserves retired settings so an older release
+// can still read the original document on rollback.
+func TestRetiredPairSettingsSurviveInitialization(t *testing.T) {
 	store := pairMongoStore(t)
 	ctx := t.Context()
+	owners := bson.D{
+		{Key: pairSettingsKey("old"), Value: bson.D{{Key: "revision", Value: int64(4)}, {Key: "idle_minutes", Value: 45}}},
+		{Key: pairSettingsKey("current"), Value: bson.D{{Key: "revision", Value: int64(2)}, {Key: "idle_seconds", Value: 0}}},
+	}
 	installations := store.database.Collection(InstallationsCollection)
-	old := bson.M{"revision": 4, "idle_minutes": 1440, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10}
-	current := bson.M{"revision": 2, "idle_seconds": 30, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10}
-	if _, err := installations.UpdateOne(ctx, bson.M{"_id": "installation"}, bson.M{"$set": bson.M{
-		conversationSettingsField + "." + pairSettingsKey("old"): old, conversationSettingsField + "." + pairSettingsKey("current"): current}}); err != nil {
+	if _, err := installations.UpdateOne(ctx, bson.M{"_id": "installation"}, bson.M{"$set": bson.M{conversationSettingsField: owners}}); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := store.Initialize(ctx); err != nil {
-			t.Fatal(err)
-		}
+	if err := store.Initialize(ctx); err != nil {
+		t.Fatal(err)
 	}
-	var raw struct {
-		PairSettings map[string]bson.M `bson:"conversation_settings"`
-	}
+	var raw bson.Raw
 	if err := installations.FindOne(ctx, bson.M{"_id": "installation"}).Decode(&raw); err != nil {
 		t.Fatal(err)
 	}
-	migrated := raw.PairSettings[pairSettingsKey("old")]
-	if _, kept := migrated["idle_minutes"]; kept || migrated["idle_seconds"] != int64(86400) && migrated["idle_seconds"] != int32(86400) {
-		t.Fatalf("migrated = %v", migrated)
+	want, err := bson.Marshal(owners)
+	if err != nil || !bytes.Equal(raw.Lookup(conversationSettingsField).Value, want) {
+		t.Fatalf("initialization changed retired settings: %v", err)
 	}
-	for owner, want := range map[string]int{"old": 86400, "current": 30} {
-		settings, err := store.LoadSettings(ctx, owner)
-		if err != nil || !settings.Valid() || settings.IdleSeconds != want {
-			t.Fatalf("%s = %+v %v", owner, settings, err)
-		}
+}
+
+func seedRetiredPairSettings(t *testing.T, store *Store, owner string, seconds int) bson.D {
+	t.Helper()
+	settings := bson.D{{Key: "revision", Value: int64(1)}, {Key: "idle_seconds", Value: seconds},
+		{Key: "max_message_chars", Value: 20_000}, {Key: "queue_limit", Value: 10}, {Key: "messages_per_minute", Value: 10}}
+	path := conversationSettingsField + "." + pairSettingsKey(owner)
+	if _, err := store.database.Collection(InstallationsCollection).UpdateOne(t.Context(), bson.M{"_id": "installation"}, bson.M{"$set": bson.M{path: settings}}); err != nil {
+		t.Fatal(err)
 	}
-	if settings, _ := store.LoadSettings(ctx, "old"); settings.Revision != 4 {
-		t.Fatalf("the conversion must keep the revision: %+v", settings)
+	return settings
+}
+
+func assertRetiredPairSettings(t *testing.T, store *Store, owner string, settings bson.D) {
+	t.Helper()
+	var raw bson.Raw
+	if err := store.database.Collection(InstallationsCollection).FindOne(t.Context(), bson.M{"_id": "installation"}).Decode(&raw); err != nil {
+		t.Fatal(err)
+	}
+	want, err := bson.Marshal(settings)
+	got, ok := raw.Lookup(conversationSettingsField, pairSettingsKey(owner)).DocumentOK()
+	if err != nil || !ok || !bytes.Equal(got, want) {
+		t.Fatalf("stored settings changed: %v", err)
 	}
 }
 
@@ -495,7 +474,7 @@ func TestCanonicalConversationClaimOutlivesTheOpenClaim(t *testing.T) {
 	if inserted, err := store.InsertConversation(t.Context(), reopened); err != nil || !inserted {
 		t.Fatalf("insert the record written by the prior Manager: %t %v", inserted, err)
 	}
-	service := conversation.NewService(store, store, nil, nil, nil)
+	service := conversation.NewService(store, nil, nil, nil)
 	defer service.Close()
 	if err := service.Start(t.Context()); err != nil {
 		t.Fatal(err)

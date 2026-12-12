@@ -9,7 +9,7 @@ import (
 // rpcPending is a Codex request of the handshake or of a notice; a
 // message's request is known by its SendDescriptor instead.
 type rpcPending struct {
-	purpose string // initialize | thread | start | steer | terminals
+	purpose string // initialize | thread | inject | start | steer | terminals
 	// method is the request's JSON-RPC method (codexSend sets it).
 	method   string
 	message  queuedMessage
@@ -79,7 +79,8 @@ func startPhase(method string) string {
 	switch method {
 	case "thread/start":
 		return "thread_start"
-	case "thread/resume":
+	case "thread/resume", codexInjectMethod:
+		// A messenger notice is part of the resume.
 		return "thread_resume"
 	}
 	return "initialize"
@@ -146,14 +147,17 @@ func (r *runner) codexResponse(role Role, message *rpcMessage) {
 		stopHandshake(live)
 	}
 	switch pending.purpose {
-	case "initialize", "thread":
+	case "initialize", "thread", "inject":
 		if r.conv.Participant(role).Ending != nil {
 			return // Ending suppresses new work
 		}
-		if pending.purpose == "initialize" {
+		switch pending.purpose {
+		case "initialize":
 			r.codexInitialized(role, id, message)
-		} else {
+		case "thread":
 			r.codexThreadOpened(role, startFailure{phase: startPhase(pending.method), request: id}, message)
+		default:
+			r.codexNoticeInjected(role, message)
 		}
 	case "steer", "start":
 		r.codexNoticeAnswered(role, message, pending)
@@ -237,7 +241,9 @@ func (r *runner) codexThreadOpened(role Role, failure startFailure, message *rpc
 		(a.ConversationID == "" || result.Thread.ID == a.ConversationID) {
 		a.ConversationID, a.ConversationStarted = result.Thread.ID, true
 		a.Confirmed = Confirmation{Model: reported(result.Model), Effort: reported(result.ReasoningEffort), ServiceTier: reported(result.ServiceTier)}
-		r.becomeReady(role, a.StateReason)
+		if !r.injectCodexNotice(role) {
+			r.becomeReady(role, a.StateReason)
+		}
 		return
 	}
 	r.service.logger.Warn("pair Codex thread did not open", "pair_id", r.conv.ID, "role", role, "error", message.Error)
@@ -400,12 +406,14 @@ func (r *runner) inputWaits(role Role) bool {
 }
 
 // codexHandshakeTimeout bounds each Codex handshake request (initialize,
-// thread/start or thread/resume): an app-server that does not answer is
-// restarted within the restart budget (endCodexStart), then the agent is
-// unavailable instead of starting forever.
+// thread/start or thread/resume, a messenger notice): an app-server that
+// does not answer is restarted within the restart budget (endCodexStart),
+// then the agent is unavailable instead of starting forever.
 const codexHandshakeTimeout = 60 * time.Second
 
-func (p rpcPending) handshake() bool { return p.purpose == "initialize" || p.purpose == "thread" }
+func (p rpcPending) handshake() bool {
+	return p.purpose == "initialize" || p.purpose == "thread" || p.purpose == "inject"
+}
 
 // armHandshake starts the reply deadline of one handshake request.
 func (r *runner) armHandshake(role Role, live *liveAgent, id int64) {

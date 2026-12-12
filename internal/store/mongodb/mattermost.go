@@ -292,3 +292,9 @@ func (s *Store) MattermostCreatedRooms(ctx context.Context, owner string, bindin
 func (s *Store) InsertMattermostCreatedLink(ctx context.Context, link mattermost.Link, seq uint64, position mattermost.InputPosition) error {
 	return s.insertMattermostLink(ctx, mattermostDeliveryRecord{Link: link, DeliveredSeq: &seq, ReadPosition: &position})
 }
+
+func (s *Store) InsertMattermostConnectedLink(ctx context.Context, link mattermost.Link, seq uint64, position mattermost.InputPosition) (string, error) {
+	id := bson.NewObjectID()
+	err := s.insertMattermostLink(ctx, mattermostDeliveryRecord{ID: id, Link: link, DeliveredSeq: &seq, ReadPosition: &position})
+	return id.Hex(), classifyChatInsert(err)
+}

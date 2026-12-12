@@ -1,11 +1,21 @@
+.settings-integration-section {
+  scroll-margin-block-start: 3.25rem;
+  font-family: "Geist Sans", "Geist Fallback", system-ui, sans-serif;
+}
+.settings-integration-section + .settings-integration-section {
+  margin-top: 24px;
+  padding-top: 24px;
+  border-top: 1px solid var(--color-divider);
+}
+
 /* Services shares Settings alignment and the prototype's field styles. */
 .services-design, .integration-dialog.service-dialog {
   --service-panel: var(--color-surface);
   --service-divider: var(--color-divider);
   --service-muted: var(--color-secondary);
 }
-.services-heading { margin-bottom: .9rem; }
-.settings-integration-section .services-design .services-heading > h2 { margin: 0; font-size: 1.25rem; }
+.services-heading { margin-bottom: 16px; }
+.services-heading > h2 { margin: 0; font-size: 1.25rem; }
 
 .services-list {
   max-width: 54rem;
@@ -13,7 +23,7 @@
   padding: 0;
   list-style: none;
   border: 1px solid var(--service-divider);
-  border-radius: .8rem;
+  border-radius: 12px;
   background: var(--service-panel);
 }
 
@@ -23,7 +33,7 @@
   gap: .75rem;
   align-items: center;
   min-height: 4.2rem;
-  padding: .68rem .85rem;
+  padding: 16px;
 }
 .service-row + .service-row { border-top: 1px solid var(--service-divider); }
 .service-icon {
@@ -33,6 +43,9 @@
   border-radius: .5rem;
   background: var(--color-subtle);
   object-fit: contain;
+}
+.service-icon[data-paper] {
+  background: var(--neutral-paper);
 }
 .service-identity { min-width: 0; }
 .service-identity h3, .service-identity p { margin: 0; line-height: 1.35; overflow-wrap: anywhere; }
@@ -45,7 +58,6 @@
   overflow-wrap: anywhere;
 }
 .services-design [data-tone="connected"] { color: var(--color-success); }
-.services-design [data-tone="pending"] { color: var(--color-accent); }
 .services-design [data-tone="alert"] { color: var(--color-danger); }
 .services-design .service-action-button {
   min-width: 5.3rem;
@@ -60,12 +72,6 @@
   line-height: 1.2;
 }
 .services-design .service-action-button:hover { background: var(--color-hover); }
-.services-design .service-action-button[data-primary="true"] {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-tint);
-  color: var(--color-accent);
-}
-.services-design .service-action-button[data-primary="true"]:hover { background: var(--color-accent-hover); }
 
 .service-dialog .connection { justify-self: start; background: var(--color-subtle); }
 .service-dialog p, .service-dialog small { margin: 0; color: var(--service-muted); overflow-wrap: anywhere; }
@@ -257,4 +263,10 @@
 .telegram-poll-recovery {
   display: grid;
   gap: .65rem;
+}
+
+.integration-message-sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 8px;
 }

@@ -238,8 +238,6 @@ class FakeEngine:
 
     def inspect(self, kind, value):
         if kind == 'image':
-            if value == u.BUILDKIT_IMAGE:
-                return dict(Os='linux', Architecture='arm64', RepoDigests=[value])
             return copy.deepcopy(self.fixture.images[value])
         if kind == 'volume':
             return copy.deepcopy(self.fixture.volumes[value])
@@ -473,9 +471,9 @@ class UpdateTests(unittest.TestCase):
         self.preview.start()
         self.addCleanup(self.preview.stop)
 
-    def write_bundle(self):
+    def write_bundle(self, pipeline=2):
         (self.root/'installer.env').write_text(''.join(k+'='+v+'\n' for k,v in self.value.items()))
-        (self.root/'release.json').write_text(json.dumps(dict(schema=1,project_id=1,pipeline_id=2,job_id=3,source_sha=self.value['source_sha'],platform='linux/arm64',manifest_sha256=release.digest(self.root/'installer.env'))))
+        (self.root/'release.json').write_text(json.dumps(dict(schema=1,project_id=1,pipeline_id=pipeline,job_id=3,source_sha=self.value['source_sha'],platform='linux/arm64',manifest_sha256=release.digest(self.root/'installer.env'))))
 
     def test_real_cli_failure_keeps_component_and_provenance_before_any_cutover(self):
         cli = self.state/'docker-fixture'
@@ -1477,11 +1475,12 @@ class UpdateTests(unittest.TestCase):
         policy.parent.mkdir()
         policy.write_text(json.dumps({'script_seconds': 720}))
         started = datetime.datetime.fromtimestamp(10000, datetime.timezone.utc).isoformat()
-        with patch.dict(os.environ, {'CI_JOB_NAME': 'deploy:v1', 'CI_JOB_STARTED_AT': started}), \
-             patch.object(u.time, 'time', return_value=10640), patch.object(u.time, 'monotonic', return_value=5000), \
-             patch.object(u, 'ROOT', self.root), patch.object(u, 'Engine') as engine:
-            u.stored_engine(self.state)
-        engine.assert_called_once_with(context='default', deadline=5070)
+        for job in ('deploy:v1', 'deploy:v1:manual'):
+            with self.subTest(job=job), patch.dict(os.environ, {'CI_JOB_NAME': job, 'CI_JOB_STARTED_AT': started}), \
+                 patch.object(u.time, 'time', return_value=10640), patch.object(u.time, 'monotonic', return_value=5000), \
+                 patch.object(u, 'ROOT', self.root), patch.object(u, 'Engine') as engine:
+                u.stored_engine(self.state)
+                engine.assert_called_once_with(context='default', deadline=5070)
 
     def test_crash_loop_rollback_does_not_start_a_previously_stopped_worker(self):
         self.containers['tool-worker']['State'].update(Running=False, Status='exited')
@@ -1905,22 +1904,28 @@ class UpdateTests(unittest.TestCase):
             recorded = u.capture(self.state, self.engine, overwrite=True, initial_install=True)
         self.assertEqual(recorded['baseline']['worker_mounts'][u.DOCKER_SOCKET], socket)
 
-    def test_buildkit_prefetch_preserves_the_candidate_floor(self):
-        clock = [1000.0]
+    def test_preflight_preserves_cutover_budget_without_inspecting_buildkit(self):
+        clock = [1012.0]
         self.engine.deadline = 1180.0
-
-        def prefetch(engine, platform):
-            self.assertEqual(platform, self.installation['platform'])
-            self.assertEqual(engine.deadline, 1060.0)
-            clock[0] += 12
 
         def smoke(*args):
             self.assertEqual(len(args), 5)
-            self.assertEqual(clock[0], 1012.0)
             clock[0] += 4
 
+        inspect = self.engine.inspect
+        call = self.engine.call
+
+        def inspect_without_buildkit(kind, reference):
+            self.assertNotEqual(reference, release.BUILDKIT_IMAGE)
+            return inspect(kind, reference)
+
+        def call_without_buildkit(args, **kwargs):
+            self.assertNotIn(release.BUILDKIT_IMAGE, args)
+            return call(args, **kwargs)
+
         with patch.object(u.time, 'monotonic', side_effect=lambda: clock[0]), \
-             patch.object(u, 'prepare_buildkit_image', side_effect=prefetch), \
+             patch.object(self.engine, 'inspect', side_effect=inspect_without_buildkit), \
+             patch.object(self.engine, 'call', side_effect=call_without_buildkit), \
              patch.object(u, 'probe_preflight', side_effect=smoke) as preflight:
             with self.assertRaises(u.Refusal) as caught:
                 self.apply()
@@ -1930,43 +1935,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIsNone(u.deploy_hold(self.state))
         self.assertFalse(any(call[0] == 'compose' and 'stop' in call for call in self.engine.calls))
 
-    def test_unavailable_buildkit_refuses_before_cutover(self):
-        inspect = self.engine.inspect
-        call = self.engine.call
-
-        def missing(kind, reference):
-            if kind == 'image' and reference == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is missing')
-            return inspect(kind, reference)
-
-        def unavailable(args, **kwargs):
-            if args[:1] == ['pull'] and args[-1] == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is unavailable')
-            return call(args, **kwargs)
-
-        with patch.object(self.engine, 'inspect', side_effect=missing), patch.object(self.engine, 'call', side_effect=unavailable) as calls:
-            with self.assertRaisesRegex(u.CommandFailure, 'pinned BuildKit is unavailable'):
-                self.apply()
-        self.assertTrue(any(args[0][-1] == u.BUILDKIT_IMAGE for args, _ in calls.call_args_list))
-        self.assertFalse(any(request[0] == 'compose' and 'stop' in request for request in self.engine.calls))
-        self.assertFalse((self.state / 'deployment.json').exists())
-
-    def test_buildkit_prefetch_pulls_missing_image_and_checks_its_identity(self):
-        matching = dict(Os='linux', Architecture='arm64', RepoDigests=[u.BUILDKIT_IMAGE])
-        engine = Mock()
-        engine.inspect.side_effect = [u.CommandFailure('pinned BuildKit is missing'), matching]
-        u.prepare_buildkit_image(engine, 'linux/arm64')
-        engine.call.assert_called_once_with(['pull', '--platform', 'linux/arm64', u.BUILDKIT_IMAGE], timeout=60)
-        self.assertEqual(engine.inspect.call_count, 2)
-        for mismatch in (dict(matching, Architecture='amd64'), dict(matching, RepoDigests=[])):
-            with self.subTest(mismatch=mismatch):
-                engine = Mock()
-                engine.inspect.return_value = mismatch
-                with self.assertRaisesRegex(u.Refusal, 'pinned BuildKit platform or digest mismatch'):
-                    u.prepare_buildkit_image(engine, 'linux/arm64')
-                engine.call.assert_not_called()
-
-    def test_worker_and_release_prefetch_use_the_same_buildkit_pin(self):
+    def test_legacy_drain_and_rollback_fixture_use_the_same_buildkit_pin(self):
         worker = Path(__file__).resolve().parents[1] / 'internal/tools/local_managed_builder.go'
         pins = re.findall(r'^\s*managedBuildkitImage\s*=\s*"([^"]+)"', worker.read_text(), re.MULTILINE)
         self.assertEqual(pins, [release.BUILDKIT_IMAGE])
@@ -2688,14 +2657,42 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.receipt()['rollback']['source_sha'],'b'*40)
         self.assertEqual(self.containers['pandbox']['Image'],image(1))
 
+    def run_update_cli(self, *extra):
+        report = self.state/'v1-deployment.json'
+        output, errors = io.StringIO(), io.StringIO()
+        args = ['prepared-update.py', '--update', '--state-dir', str(self.state),
+                '--component-manifest', str(self.root/'installer.env'), '--expected-project', '1',
+                '--expected-pipeline', '2', '--expected-sha', 'a'*40, '--diagnostics', str(report), *extra]
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(u, 'REPORT', None), \
+             patch.object(u, 'stored_engine', return_value=self.engine), \
+             patch.object(u, 'operation_locks', return_value=contextlib.nullcontext()), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            try:
+                u.cli()
+            except SystemExit as error:
+                status = error.code
+        message = json.loads(output.getvalue() or errors.getvalue())
+        return status, message, json.loads(report.read_text())['events'][-1]
+
     def test_newer_confirmed_pipeline_blocks_old_button(self):
-        with patch.object(u,'verify_running'): self.apply()
-        receipt=self.receipt();receipt['current']['pipeline_id']=3
-        provenance=Path(receipt['current']['root'])/'release.json'
-        value=json.loads(provenance.read_text());value['pipeline_id']=3
-        provenance.write_text(json.dumps(value))
-        release.atomic_json(self.state/'deployment.json',receipt)
-        with self.assertRaisesRegex(u.Refusal,'outdated pipeline'): self.apply()
+        self.write_bundle(pipeline=3)
+        with patch.object(u, 'verify_running'):
+            self.assertEqual(u.update(self.state, self.engine, self.root, '1', '3', 'a'*40), 'updated')
+        before = (self.state/'deployment.json').read_bytes()
+        self.assertEqual(self.receipt()['current']['pipeline_id'], 3)
+        self.write_bundle()
+        status, message, event = self.run_update_cli('--skip-outdated')
+        self.assertEqual((status, message), (11, {'status': 'skipped', 'reason': 'outdated_pipeline'}))
+        self.assertEqual((event['outcome'], event['reason']), ('skipped', 'outdated_pipeline'))
+        status, message, _ = self.run_update_cli()
+        self.assertEqual((status, message['reason']), (1, 'outdated_pipeline'))
+        self.assertEqual((self.state/'deployment.json').read_bytes(), before)
+
+    def test_automatic_deploy_still_fails_for_genuine_refusals(self):
+        with patch.object(u, 'verify', side_effect=u.Refusal('manifest verification failed')):
+            status, message, event = self.run_update_cli('--skip-outdated')
+        self.assertEqual((status, message['status'], event['outcome']), (1, 'failed', 'failed'))
 
     def test_completed_intent_does_not_block_next_candidate(self):
         with patch.object(u,'verify_running'): self.apply()

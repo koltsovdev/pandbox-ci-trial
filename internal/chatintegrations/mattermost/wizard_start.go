@@ -48,7 +48,7 @@ func (w *worker) wizardStartGroups(r *room, draft wizard, recent wizardRecentLis
 		groups = append(groups, w.wizardRecentGroup(r, draft, recent))
 	}
 	agents := controlGroup{title: "Agents", selected: "Solo",
-		text: "**New conversation** (experimental): one agent in a Sandbox, or with Partner on, a primary agent that changes files and a read-only peer that reviews and argues."}
+		text: "**New conversation**: one agent in a Sandbox, or with Partner on, a primary agent that changes files and a read-only peer that reviews and argues."}
 	if draft.pair {
 		agents.selected = "Pair"
 		agents.text += "\nPartner is **on**: a read-only peer reviews and argues with the agent that changes files."
