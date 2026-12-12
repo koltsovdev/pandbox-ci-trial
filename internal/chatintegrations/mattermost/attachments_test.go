@@ -163,7 +163,7 @@ func TestFilesRequireProofAndACompleteUpload(t *testing.T) {
 		{name: "eleven files", files: make([]string, 11), noticeSubstring: "at most 10 files"},
 		{name: "large metadata", files: []string{"large-metadata"}, noticeSubstring: "10 MiB"},
 		{name: "underreported body", files: []string{"large-body"}, downloads: 1, noticeSubstring: "10 MiB"},
-		{name: "broken body", files: []string{"broken-body"}, downloads: 1, noticeSubstring: "not sent"},
+		{name: "broken body", files: []string{"broken-body"}, downloads: 3, noticeSubstring: "upload the files in Pandbox"},
 		{name: "wrong room", files: []string{"file-a"}, wrongRoom: true, noticeSubstring: "not sent"},
 		{name: "wrong post channel", files: []string{"file-a"}, wrongPost: true, noticeSubstring: "not sent"},
 		{name: "non-member", files: []string{"file-a"}, nonMember: true},

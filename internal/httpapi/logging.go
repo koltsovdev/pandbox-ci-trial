@@ -17,13 +17,6 @@ import (
 
 type loggerContextKey struct{}
 
-type repositoryAuthKindKey struct{}
-
-const (
-	repositoryBrowser = "browser_cookie"
-	repositoryService = "service_bearer"
-)
-
 func requestLogging(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw := make([]byte, 12)
@@ -41,8 +34,8 @@ func observeRepositoryRequests(r *http.Request, route string) *http.Request {
 	if !ok {
 		return r
 	}
-	authKind, _ := r.Context().Value(repositoryAuthKindKey{}).(string)
-	if authKind != repositoryBrowser && authKind != repositoryService {
+	authKind := requestAuthKind(r.Context())
+	if authKind != authBrowser && authKind != authService {
 		authKind = "unknown"
 	}
 	ctx := gitlab.WithRepositoryRequestObserver(r.Context(), func(event gitlab.RepositoryRequestEvent) {

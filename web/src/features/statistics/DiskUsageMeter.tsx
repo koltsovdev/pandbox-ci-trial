@@ -4,6 +4,7 @@ import type { DiskUsage } from "./types";
 
 const diskParts: Record<string, { label: string; color: string }> = {
   sandbox_data: { label: "Sandbox data", color: "var(--color-chart-ram)" },
+  tool_units: { label: "Tool installations", color: "var(--statistics-selection-color)" },
   build_cache: { label: "Build cache", color: "var(--color-chart-disk)" },
   prepared_images: { label: "Prepared images", color: "var(--statistics-selection-color)" },
   images: { label: "Images and shared layers", color: "var(--color-chart-cpu)" },

@@ -39,11 +39,12 @@ func TestWorkspaceMaterializesOnlySelectedCredentialsAndClonesWithoutShell(t *te
 	if got := credentials.requested; !reflect.DeepEqual(got, []string{"gitlab/default"}) {
 		t.Fatalf("requested credentials = %v", got)
 	}
-	if len(runtime.files) != 1 || runtime.files[0].name != "/home/sandbox/.netrc" || runtime.files[0].mode != 0o600 {
+	if len(runtime.files) != 2 || runtime.files[0].name != "/home/sandbox/.netrc" || runtime.files[0].mode != 0o600 || runtime.files[1].name != "/home/sandbox/.gitconfig" {
 		t.Fatalf("materialized files = %+v", runtime.files)
 	}
 	assertWorkspaceIdentities(t, runtime.sandboxes, "container", "session")
-	want := []string{"git", "clone", "--branch", "main", "--single-branch", "--", "https://gitlab.example/group/repo.git", "/workspace/repo"}
+	// Without --single-branch the clone fetches every branch.
+	want := []string{"git", "clone", "--branch", "main", "--", "https://gitlab.example/group/repo.git", "/workspace/repo"}
 	if got := runtime.runs[1].Argv; !reflect.DeepEqual(got, want) {
 		t.Fatalf("clone argv = %q, want %q", got, want)
 	}
@@ -94,10 +95,11 @@ func TestBuildPreparationPlanCarriesGitLabRetryAfterToProvisioning(t *testing.T)
 func TestWorkspacePreparesEmptySandboxWithoutIntegrations(t *testing.T) {
 	runtime := &workspaceRuntime{}
 	workspace := Workspace{Runtime: runtime}
-	if err := workspace.Prepare(context.Background(), session.Record{OwnerID: "owner", ContainerID: "container"}); err != nil {
+	if err := workspace.Prepare(context.Background(), session.Record{ID: "session", OwnerID: "owner", ContainerID: "container"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(runtime.files) != 0 || len(runtime.runs) != 0 {
+	// Only the Git identity: an empty sandbox can still commit.
+	if len(runtime.files) != 1 || runtime.files[0].name != "/home/sandbox/.gitconfig" || len(runtime.runs) != 0 || len(runtime.identityChecks) != 2 {
 		t.Fatalf("empty sandbox provisioning used integrations: files=%+v runs=%+v", runtime.files, runtime.runs)
 	}
 }
@@ -109,7 +111,7 @@ func TestWorkspaceMaterializesCodexWithoutGitLabOrRepository(t *testing.T) {
 	if err := workspace.Prepare(context.Background(), session.Record{ID: "session", OwnerID: "owner", ContainerID: "container", Capabilities: []string{"codex"}, Tools: []session.Tool{{Name: "codex", Version: "0.153.1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(credentials.requested) != 0 || len(runtime.files) != 1 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || len(runtime.runs) != 0 {
+	if len(credentials.requested) != 0 || len(runtime.files) != 2 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || len(runtime.runs) != 0 {
 		t.Fatalf("Codex-only provisioning: requested=%v files=%+v runs=%+v", credentials.requested, runtime.files, runtime.runs)
 	}
 	if config := string(fileContent(runtime.files, "/home/sandbox/.codex/config.toml")); !strings.Contains(config, `approval_policy = "on-request"`) || !strings.Contains(config, `sandbox_mode = "workspace-write"`) || !strings.Contains(config, "check_for_update_on_startup = false") || strings.Contains(config, "hide_full_access_warning") {
@@ -140,7 +142,7 @@ func TestWorkspaceMaterializesGitLabForConfiguredHostWithoutRepository(t *testin
 	if err := workspace.Prepare(context.Background(), session.Record{ID: "session", OwnerID: "owner", ContainerID: "container", Capabilities: []string{"gitlab"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(runtime.files) != 1 || string(runtime.files[0].content) != "machine gitlab.example\nlogin oauth2\npassword token\n" || len(runtime.runs) != 0 {
+	if len(runtime.files) != 2 || string(runtime.files[0].content) != "machine gitlab.example\nlogin oauth2\npassword token\n" || len(runtime.runs) != 0 {
 		t.Fatalf("GitLab-only provisioning: files=%+v runs=%+v", runtime.files, runtime.runs)
 	}
 	assertWorkspaceIdentities(t, runtime.sandboxes, "container", "session")
@@ -161,7 +163,7 @@ func TestWorkspaceConfiguresSelectedGitLabCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := string(fileContent(runtime.files, "/home/sandbox/.config/glab-cli/config.yml"))
-	if len(runtime.files) != 2 || !strings.Contains(config, `"gitlab.example"`) || !strings.Contains(config, `token: "token"`) || !hasWrittenFile(runtime.files, "/home/sandbox/.netrc") {
+	if len(runtime.files) != 3 || !strings.Contains(config, `"gitlab.example"`) || !strings.Contains(config, `token: "token"`) || !hasWrittenFile(runtime.files, "/home/sandbox/.netrc") {
 		t.Fatalf("GitLab CLI files=%+v config=%q", runtime.files, config)
 	}
 	assertWorkspaceIdentities(t, runtime.sandboxes, "container", "session")
@@ -174,7 +176,7 @@ func TestWorkspaceCodexCredentialIsSelectedAndRetryDoesNotCloneAgain(t *testing.
 	if err := workspace.Prepare(context.Background(), session.Record{ID: "session", OwnerID: "owner", ContainerID: "container", RepositoryID: "1", Capabilities: []string{"gitlab", "codex"}, Tools: []session.Tool{{Name: "codex", Version: "0.153.1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(runtime.files) != 2 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || !hasWrittenFile(runtime.files, "/home/sandbox/.netrc") {
+	if len(runtime.files) != 3 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || !hasWrittenFile(runtime.files, "/home/sandbox/.netrc") {
 		t.Fatalf("materialized files = %+v", runtime.files)
 	}
 	if len(runtime.runs) != 1 {
@@ -242,10 +244,16 @@ type writtenFile struct {
 	mode    int64
 }
 type workspaceRuntime struct {
-	files         []writtenFile
-	sandboxes     []appRuntime.Sandbox
-	runs          []appRuntime.RunRequest
-	alreadyCloned bool
+	files     []writtenFile
+	sandboxes []appRuntime.Sandbox
+	// runs are the repository commands; identityChecks are the git var
+	// commands that prove Git sees the commit identity.
+	runs           []appRuntime.RunRequest
+	identityChecks []appRuntime.RunRequest
+	filesAtCheck   int
+	identityExit   int
+	identityErr    error
+	alreadyCloned  bool
 }
 
 func TestMaterializeWorkspaceUsesBoundToolConfigurationDirectories(t *testing.T) {
@@ -287,11 +295,21 @@ func (r *workspaceRuntime) PutFile(_ context.Context, sandbox appRuntime.Sandbox
 	return nil
 }
 func (r *workspaceRuntime) Run(_ context.Context, request appRuntime.RunRequest) (appRuntime.RunResult, error) {
-	r.runs = append(r.runs, request)
-	if len(r.runs) == 1 && r.alreadyCloned {
-		return appRuntime.RunResult{ExitCode: 0, Stdout: []byte("true\n")}, nil
+	if len(request.Argv) == 3 && request.Argv[0] == "git" && request.Argv[1] == "var" {
+		if len(r.identityChecks) == 0 {
+			r.filesAtCheck = len(r.files)
+		}
+		r.identityChecks = append(r.identityChecks, request)
+		if r.identityErr != nil || r.identityExit != 0 {
+			return appRuntime.RunResult{ExitCode: r.identityExit}, r.identityErr
+		}
+		return appRuntime.RunResult{Stdout: []byte("Pandbox Agent <agent@pandbox.invalid> 1796679411 +0000\n")}, nil
 	}
-	if len(r.runs) == 1 {
+	r.runs = append(r.runs, request)
+	if strings.Contains(strings.Join(request.Argv, " "), "rev-parse --is-inside-work-tree") {
+		if r.alreadyCloned {
+			return appRuntime.RunResult{ExitCode: 0, Stdout: []byte("true\n")}, nil
+		}
 		return appRuntime.RunResult{ExitCode: 128}, nil
 	}
 	return appRuntime.RunResult{ExitCode: 0}, nil
@@ -319,7 +337,7 @@ func TestDefaultToolsWithoutRepositoryDoNotRequireGitLabAuthorization(t *testing
 	if err := workspace.Prepare(context.Background(), record); err != nil {
 		t.Fatalf("empty Default workspace: %v", err)
 	}
-	if len(runtime.files) != 1 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || len(runtime.runs) != 0 {
+	if len(runtime.files) != 2 || !hasWrittenFile(runtime.files, "/home/sandbox/.codex/config.toml") || len(runtime.runs) != 0 {
 		t.Fatalf("unauthorized workspace wrote credentials or cloned: files=%+v runs=%+v", runtime.files, runtime.runs)
 	}
 	for _, test := range []struct {
@@ -337,7 +355,7 @@ func TestDefaultToolsWithoutRepositoryDoNotRequireGitLabAuthorization(t *testing
 			if err := guarded.Prepare(context.Background(), request); err == nil {
 				t.Fatal("required/unavailable credential was ignored")
 			}
-			if len(guardRuntime.files) != 0 || len(guardRuntime.runs) != 0 {
+			if len(guardRuntime.files) != 0 || len(guardRuntime.runs) != 0 || len(guardRuntime.identityChecks) != 0 {
 				t.Fatal("failed authorization mutated the workspace")
 			}
 		})

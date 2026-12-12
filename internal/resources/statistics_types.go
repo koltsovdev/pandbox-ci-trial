@@ -95,6 +95,7 @@ type ComputeSample struct {
 	Point     ComputePoint               `bson:",inline"`
 	Sandboxes map[string]*SandboxCompute `bson:"sandboxes,omitempty"`
 	sessions  []appRuntime.SessionResources
+	ranks     *resourceRanks
 }
 
 type DiskStream string

@@ -4,11 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrSandboxClosing: a close of the sandbox is under way, so no
 // new conversation claims it.
 var ErrSandboxClosing = errors.New("sandbox is closing")
+
+const (
+	ReasonSandboxClosed           = "sandbox_closed"
+	ReasonSandboxDeleteIncomplete = "sandbox_delete_incomplete"
+	ReasonProcessStopped          = "process_stopped"
+
+	// Two attempts and the pause fit within the lifecycle controller's budget.
+	deletionPreparationAttemptTimeout = time.Second
+	deletionPreparationRetryPause     = 150 * time.Millisecond
+)
 
 // SessionFence serializes a new conversation's claim of a sandbox with the
 // acceptance of that sandbox's close; the terminal service is
@@ -49,6 +60,49 @@ func (s *Service) holdSession(ctx context.Context, ownerID, sessionID string) (f
 // claim), "" when there is none. A failed read is an error, never "none".
 func (s *Service) OpenConversationID(ctx context.Context, ownerID, sessionID string) (string, error) {
 	return s.repository.OpenConversationIDOn(ctx, ownerID, sessionID)
+}
+
+// PrepareSandboxDeletion tries to save the conversation's stop intent before
+// runtime removal. Retry recovery or a timed-out attempt once within the
+// controller's preparation budget.
+func (s *Service) PrepareSandboxDeletion(ctx context.Context, ownerID, sessionID string) error {
+	for attempt := 0; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, deletionPreparationAttemptTimeout)
+		err := s.prepareSandboxDeletion(attemptCtx, ownerID, sessionID)
+		cancel()
+		if attempt == 1 || (!errors.Is(err, ErrRecovering) && !errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(deletionPreparationRetryPause):
+		}
+	}
+}
+
+func (s *Service) prepareSandboxDeletion(ctx context.Context, ownerID, sessionID string) error {
+	id, err := s.OpenConversationID(ctx, ownerID, sessionID)
+	if err != nil || id == "" {
+		return err
+	}
+	r, err := s.liveRunner(id)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = r.call(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return r.saveStopIntent(StatusStopped, ReasonSandboxClosed)
+	})
+	if errors.Is(err, ErrStopped) {
+		return nil // the runner ended after the lookup
+	}
+	return err
 }
 
 // StopConversation makes sure the stop intent of the owner's conversation
