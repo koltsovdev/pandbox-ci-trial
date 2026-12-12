@@ -42,9 +42,9 @@ func (w *worker) showWizardStep(ctx context.Context, r *room, draft wizard, text
 }
 
 func wizardStep(draft wizard, text string, choices []choice) controlGroup {
-	header := "**New conversation** (experimental): one agent in a Sandbox."
+	header := "**New conversation**: one agent in a Sandbox."
 	if draft.pair {
-		header = "**New pair** (experimental): a primary agent that changes files and a read-only peer that reviews and argues."
+		header = "**New pair**: a primary agent that changes files and a read-only peer that reviews and argues."
 	}
 	text = header + "\n" + text
 	if draft.messenger.Enabled() {
@@ -64,7 +64,8 @@ func wizardSelection(draft wizard) any {
 }
 
 func wizardHasAgent(profile environment.Profile, agent agents.Agent) bool {
-	return slices.ContainsFunc(profile.Ready.Tools, func(tool environment.Tool) bool { return tool.ID == agent.ToolID })
+	_, release := profile.Admit(time.Now())
+	return release != nil && slices.ContainsFunc(release.Tools, func(tool environment.Tool) bool { return tool.ID == agent.ToolID })
 }
 
 func wizardAgentAvailable(profile environment.Profile, status integrations.Status, agent agents.Agent) bool {

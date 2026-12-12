@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"time"
 )
 
 // save writes the full conversation state, then stores the events it
@@ -18,10 +19,25 @@ func (r *runner) save() error {
 		r.dirty = true
 		return nil
 	}
-	if err := r.writeState(); err != nil {
+	timing := r.admission
+	if !timing.timeSave() {
+		timing = nil
+	} else {
+		defer timing.endSave()
+	}
+	step := time.Now()
+	err := r.writeState()
+	if timing != nil {
+		timing.stateWrite += since(step)
+		step = time.Now()
+	}
+	if err != nil {
 		return err
 	}
 	r.publish()
+	if timing != nil {
+		timing.publish += since(step)
+	}
 	if r.fenced {
 		return ErrConflict
 	}
@@ -36,7 +52,11 @@ func (r *runner) save() error {
 		// write empties its outbox, so the runner can end.
 		r.writeState()
 	}
+	step = time.Now()
 	r.runSaved()
+	if timing != nil {
+		timing.wake += since(step)
+	}
 	return nil
 }
 

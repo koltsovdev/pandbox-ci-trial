@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,7 +60,7 @@ func TestComponentCatalogHTTPReadsAndCommandsAcrossManagers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := tools.ServiceConfig{BaseImage: "base", Platform: tools.DefaultPlatform}
+	cfg := tools.ServiceConfig{BaseImage: "sha256:" + strings.Repeat("a", 64), Platform: tools.DefaultPlatform}
 	newManager := func(store *mongodb.Store) *httptest.Server {
 		service, err := tools.NewCatalogService(store, cfg)
 		if err != nil {
@@ -142,8 +143,26 @@ func TestComponentCatalogHTTPReadsAndCommandsAcrossManagers(t *testing.T) {
 	}))
 	defer provider.Close()
 	request(a, "POST", "/v1/environment-profiles", `{"name":"Catalog consumer","definition":{"tools":[],"services":[{"id":"mongo","selector":{"kind":"latest"},"mongo_mode":"standalone"}]}}`, token, 201)
+	docker := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(docker, fmt.Appendf(nil, `#!/bin/sh
+case "$*" in
+  'info --format {{json .}}') echo '{"ID":"catalog-fixture","OSType":"linux","Architecture":"amd64","NCPU":1,"CgroupVersion":"2"}' ;;
+  'image inspect --format {{json .}} %s') echo '{"Id":"%s","Os":"linux","Architecture":"amd64"}' ;;
+  'image inspect --format {{json .Config.Labels}} %s') echo '{"io.pandbox.tool-unit.abi":"catalog-fixture","io.pandbox.runtime.contract":"34184fd3cbdb21e4eab987bbb76cf3309f8c7e02c389e60f49c782066859f1b1"}' ;;
+  *) exit 1 ;;
+esac
+`, cfg.BaseImage, cfg.BaseImage, cfg.BaseImage), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	startWorker := func(store *mongodb.Store) func() {
-		worker, err := tools.NewWorker(store, []tools.ReleaseProvider{tools.NewCodexProvider(provider.URL)}, catalogHTTPBlockedBuilder{}, tools.WorkerConfig{Service: cfg, PollEvery: 20 * time.Millisecond, RefreshEvery: time.Hour, Mise: catalogHTTPMise{}, ServiceImages: tools.ServiceImageResolver{Endpoint: provider.URL}})
+		worker, err := tools.NewWorker(store, nil, tools.BuildxBuilder{DockerBinary: docker, EngineID: "catalog-fixture"},
+			tools.WorkerConfig{Service: cfg, UnitVolumes: true, PollEvery: 20 * time.Millisecond, RefreshEvery: time.Hour, Mise: catalogHTTPMise{},
+				ServiceImages: tools.ServiceImageResolver{Endpoint: provider.URL, EnsureCachedImage: func(_ context.Context, image, platform string) (string, error) {
+					if image != "docker.io/library/mongo@sha256:"+strings.Repeat("a", 64) || platform != cfg.Platform {
+						return "", fmt.Errorf("unexpected catalog service image: %s (%s)", image, platform)
+					}
+					return image, nil
+				}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,10 +196,13 @@ func TestComponentCatalogHTTPReadsAndCommandsAcrossManagers(t *testing.T) {
 	result := await(b, tools.CatalogFailed)
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		profiles, _ := second.ListEnvironmentProfiles(ctx, "owner")
+		profiles, err := second.ListEnvironmentProfiles(ctx, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
 		ready := false
 		for _, p := range profiles {
-			ready = ready || p.Name == "Catalog consumer" && p.Desired != nil
+			ready = ready || p.Name == "Catalog consumer" && p.UnitDesired != nil
 		}
 		if ready {
 			break
@@ -210,7 +232,7 @@ func TestComponentCatalogHTTPReadsAndCommandsAcrossManagers(t *testing.T) {
 	var resolution *environment.Resolution
 	for _, profile := range profiles {
 		if profile.Name == "Catalog consumer" {
-			resolution = profile.Desired
+			resolution = profile.UnitDesired
 		}
 	}
 	if resolution == nil || len(resolution.Services) != 1 || resolution.Services[0].Version != "8.0.4" || resolution.Services[0].PlatformDigest != "sha256:"+strings.Repeat("b", 64) {
@@ -244,13 +266,4 @@ func (catalogHTTPMise) Versions(context.Context, tools.MiseRegistryEntry) (tools
 }
 func (catalogHTTPMise) FreezeInput(context.Context, []environment.Tool, string) (tools.MiseFrozenInput, error) {
 	return tools.MiseFrozenInput{Config: []byte("[tools]\n"), Lock: []byte("[tools]\n")}, nil
-}
-
-type catalogHTTPBlockedBuilder struct{}
-
-func (catalogHTTPBlockedBuilder) Preflight(context.Context) error {
-	return &tools.ClassifiedError{Class: tools.FailureConfiguration, Code: "builder_unavailable", Stage: "dependency_check", Message: "Build fixture is intentionally unavailable."}
-}
-func (catalogHTTPBlockedBuilder) Build(context.Context, tools.Artifact) (string, string, error) {
-	panic("negative control: metadata attempted a build")
 }

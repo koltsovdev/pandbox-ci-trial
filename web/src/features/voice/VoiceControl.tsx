@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { MicrophoneIcon } from "../../WorkspaceIcons";
-import type { VoiceController } from "./voiceController";
-import { VOICE_PRIVACY_NOTE, type VoiceAvailability } from "./voiceSupport";
+import { NOTICE_MS, type VoiceController } from "./voiceController";
+import type { VoiceAvailability } from "./voiceSupport";
 import type { VoiceResult, VoiceSnapshot, VoiceTarget } from "./voiceTypes";
 import { VoicePanel } from "./VoicePanel";
 import { useElapsed, useTransientFlag, useVoiceSnapshot } from "./useVoice";
@@ -22,15 +22,11 @@ type Props = {
 export function VoiceControl(props: Props) {
   const { controller, availability, terminalId, onControlAction } = props;
   const snapshot = useVoiceSnapshot(controller);
-  const [notReady, setNotReady] = useTransientFlag(4000);
+  const [notReady, setNotReady] = useTransientFlag(NOTICE_MS);
   useEffect(() => controller.attachControl(), [controller]);
   const active = snapshot.phase !== "idle";
   if (!availability.enabled && !active && !snapshot.results.length)
-    return (
-      <button type="button" className="terminal-header-action" disabled aria-label={availability.reason} title={availability.reason}>
-        <MicrophoneIcon /><span>Voice</span>
-      </button>
-    );
+    return <VoiceButton label="Voice" title={availability.reason} disabled />;
   const start = () => {
     const target = availability.enabled ? props.capture() : null;
     setNotReady(!target);
@@ -59,24 +55,23 @@ function PrimaryButton({ controller, availability, ready, snapshot, start, onCon
     transcribing: { label: "Transcribing…", title: "Transcribing", action: () => {}, disabled: true },
   }[snapshot.phase as "recording" | "permission" | "transcribing"] ?? {
     label: "Voice",
-    title: availability.enabled ? `Dictate into this terminal. ${VOICE_PRIVACY_NOTE}` : availability.reason,
+    title: availability.enabled ? "Dictate into this terminal" : availability.reason,
     action: start,
     disabled: !availability.enabled || !ready,
   };
-  return (
-    <button
-      type="button"
-      className={`terminal-header-action${snapshot.phase === "recording" ? " voice-recording" : ""}`}
-      disabled={primary.disabled}
-      aria-label={primary.title}
-      title={primary.title}
-      onClick={() => {
-        primary.action();
-        onControlAction();
-      }}
-    >
-      <MicrophoneIcon /><span>{primary.label}</span>
-      {snapshot.results.length ? <b>{snapshot.results.length}</b> : null}
-    </button>
-  );
+  return <VoiceButton label={primary.label} title={primary.title} disabled={primary.disabled}
+    recording={snapshot.phase === "recording"} results={snapshot.results.length} onClick={() => {
+      primary.action();
+      onControlAction();
+    }} />;
+}
+
+function VoiceButton({ label, title, disabled, recording, results, onClick }: {
+  label: string; title: string; disabled: boolean; recording?: boolean; results?: number; onClick?: () => void;
+}) {
+  const state = recording ? "voice-recording" : undefined;
+  return <button type="button" className={["terminal-header-action", state].filter(Boolean).join(" ")}
+    disabled={disabled} aria-label={title} title={title} onClick={onClick}>
+    <MicrophoneIcon /><span>{label}</span>{results ? <b>{results}</b> : null}
+  </button>;
 }

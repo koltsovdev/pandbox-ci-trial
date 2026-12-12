@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -9,10 +10,50 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	mounttypes "github.com/moby/moby/api/types/mount"
 
 	"github.com/koltsovdev/pandbox/internal/artifact"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
+
+func TestToolUnitMountsAreReadOnlyAndCarryTheFrozenManifest(t *testing.T) {
+	unit := artifact.ToolUnit{QueueKey: strings.Repeat("a", 64), InstallKey: strings.Repeat("b", 64),
+		AttemptID: "frozen-generation", EngineID: "engine", Volume: "pandbox-fixture-codex",
+		ManifestSHA256: strings.Repeat("c", 64), Verification: strings.Repeat("d", 64), CodexAuthOwner: true,
+		Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"codex"}}}
+	for _, role := range []string{appRuntime.RoleWorkspace, appRuntime.RoleLogin} {
+		t.Run(role, func(t *testing.T) {
+			spec := appRuntime.SandboxSpec{SessionID: "fixture", Image: "base", Role: role,
+				AgentRuntime: true, ToolUnits: []artifact.ToolUnit{unit}}
+			options, err := buildCreateOptions(spec, "fixture-installation")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mounts := options.HostConfig.Mounts
+			index := slices.IndexFunc(mounts, func(mount mounttypes.Mount) bool { return mount.Target == unit.Root() })
+			if index < 0 {
+				t.Fatal("the frozen unit was not mounted")
+			}
+			mount := mounts[index]
+			if !options.HostConfig.ReadonlyRootfs || !mount.ReadOnly || mount.Source != unit.Volume ||
+				mount.Type != mounttypes.TypeVolume || mount.VolumeOptions == nil || !mount.VolumeOptions.NoCopy {
+				t.Fatalf("unexpected tool mount: %+v", mount)
+			}
+			var launch artifact.ToolLaunch
+			for _, entry := range options.Config.Env {
+				if payload, ok := strings.CutPrefix(entry, "PANDBOX_TOOL_LAUNCH="); ok {
+					if err := json.Unmarshal([]byte(payload), &launch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if len(launch.Mounts) != 1 || launch.Mounts[0] != (artifact.ToolMount{Path: unit.Root(), ManifestSHA256: unit.ManifestSHA256}) ||
+				!slices.Equal(launch.Path, []string{unit.Root() + "/bin"}) {
+				t.Fatalf("unexpected initializer input: %+v", launch)
+			}
+		})
+	}
+}
 
 func TestFreezeProvisioningSpecIncludesRuntimeAndRoleEnvironment(t *testing.T) {
 	runtime := &Runtime{agentEnvironment: []string{"PANDBOX_RUNTIME_MAX_EXECUTIONS=7"}}

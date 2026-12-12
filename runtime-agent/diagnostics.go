@@ -26,6 +26,9 @@ var ClaudeProviderFixture []byte
 //go:embed src/claude-probe-process.mjs
 var ClaudeProbeProcess []byte
 
+//go:embed src/claude-probe-cleanup.mjs
+var ClaudeProbeCleanup []byte
+
 //go:embed src/claude-tui-probe.mjs
 var ClaudeTUIProbe []byte
 

@@ -28,10 +28,11 @@ func TestDefaultClaudeMigrationIsIdempotent(t *testing.T) {
 		name    string
 		missing []string
 	}{
-		// A Default from before github-cli gets it once, through one candidate.
-		{name: "before github-cli", missing: []string{"github-cli"}},
-		// A Default from before Claude Code gets both in the same upgrade.
-		{name: "before claude", missing: []string{"claude", "github-cli"}},
+		// A Default from before Python gets it once, through one candidate.
+		{name: "before python", missing: []string{"python"}},
+		// Older Defaults get every missing tool in the same upgrade.
+		{name: "before github-cli", missing: []string{"github-cli", "python"}},
+		{name: "before claude", missing: []string{"claude", "github-cli", "python"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			old := environment.DefaultDefinition()
@@ -46,7 +47,7 @@ func TestDefaultClaudeMigrationIsIdempotent(t *testing.T) {
 				}
 			}
 			profile, err := store.EnvironmentProfile(ctx, "owner", environment.DefaultProfileID)
-			if err != nil || profile.Revision != 4 || profile.Status != "preparing" || len(profile.Definition.Tools) != 4 || !slices.ContainsFunc(profile.TargetDefinition().Tools, func(tool environment.ToolChoice) bool { return tool.ID == "github-cli" }) {
+			if err != nil || profile.Revision != 4 || profile.Status != "preparing" || !slices.Equal(profile.TargetDefinition().Tools, environment.DefaultDefinition().Tools) {
 				t.Fatal(profile, err)
 			}
 		})

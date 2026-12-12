@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"slices"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/session"
 )
 
 // RecentConfigurationLimit is how many of an owner's recent configurations
@@ -165,4 +167,17 @@ func (s *Service) RecentConfigurations(ctx context.Context, ownerID string) ([]R
 		return nil, ErrInvalidInput
 	}
 	return s.repository.RecentConfigurations(ctx, ownerID, RecentConfigurationLimit)
+}
+
+func (s *Service) RecentAgentModels(ctx context.Context, ownerID string) ([]session.RecentAgentModel, error) {
+	if ownerID == "" {
+		return nil, ErrInvalidInput
+	}
+	store, ok := s.repository.(interface {
+		RecentAgentModels(context.Context, string) ([]session.RecentAgentModel, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	return store.RecentAgentModels(ctx, ownerID)
 }
