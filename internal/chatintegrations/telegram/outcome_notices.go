@@ -3,14 +3,13 @@ package telegram
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
-const deliveryNoticeReadTimeout = 10 * time.Second
+const deliveryNoticeKind = "outcome"
 
 var errDeliveryNoticeLookup = errors.New("could not read conversation message for its delivery notice")
 
@@ -19,7 +18,10 @@ func (s *outputSink) sendDeliveryOutcome(ctx context.Context, current conversati
 	if id == "" || !chatintegrations.NeedsOwnerDeliveryNotice(event) {
 		return delivery.Result{Outcome: delivery.Ignored}
 	}
-	read, cancel := context.WithTimeout(ctx, deliveryNoticeReadTimeout)
+	if pending := s.activity().plain; event.Seq != 0 && pending.seq == event.Seq && pending.kind == deliveryNoticeKind {
+		return s.writePlain(ctx, event.Seq, deliveryNoticeKind, pending.request, false)
+	}
+	read, cancel := context.WithTimeout(ctx, chatintegrations.DeliveryMessageReadTimeout)
 	input, err := s.worker.service.deps.Conversations.Message(read, s.worker.owner, current.ID, id)
 	cancel()
 	if errors.Is(err, conversation.ErrNotFound) {
@@ -33,12 +35,9 @@ func (s *outputSink) sendDeliveryOutcome(ctx context.Context, current conversati
 	if text == "" {
 		return delivery.Result{Outcome: delivery.Ignored}
 	}
-	request := sendMessage{ChatID: s.room.id, Text: fitText(cardPlainText.Replace(text), textLimit)}
+	request := sendMessage{Text: fitText(cardPlainText.Replace(text), deliveryTextLimit)}
 	if messageID := s.marks.messageID(id); input.Outside == nil && messageID > 0 {
 		request.Reply = &replyParameters{MessageID: messageID, AllowWithoutReply: true}
 	}
-	return s.writeRPC(ctx, false, func(ctx context.Context) error {
-		_, err := s.worker.client.send(ctx, request)
-		return err
-	})
+	return s.writePlain(ctx, event.Seq, deliveryNoticeKind, request, false)
 }

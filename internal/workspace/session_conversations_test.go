@@ -82,7 +82,7 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 	at := time.Now().UTC()
 	source := &memorySource{sessions: []session.Record{
 		{ID: "pair", LaunchMode: session.LaunchHeadless, Status: session.StateReady, CreatedAt: at},
-		{ID: "standalone", LaunchMode: session.LaunchHeadless, Status: session.StateReady, CreatedAt: at.Add(time.Second)},
+		{ID: "standalone", LaunchMode: session.LaunchHeadless, CreationOrigin: session.CreationOriginAPI, Status: session.StateReady, CreatedAt: at.Add(time.Second)},
 		{ID: "terminal", Status: session.StateReady, CreatedAt: at.Add(2 * time.Second)},
 		{ID: "deleted", LaunchMode: session.LaunchHeadless, Status: session.StateDeleted, CreatedAt: at.Add(3 * time.Second)},
 	}}
@@ -119,6 +119,37 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 	assertMetadata(manager.load(t.Context(), "owner", first))
 	if calls != 2 {
 		t.Fatalf("reads = %d, want 1 each inventory load", calls)
+	}
+}
+
+func TestHeadlessSandboxIntegrationUsesCreationOriginAcrossLinkChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin session.CreationOrigin
+		want   chatintegrations.ConversationIntegration
+	}{
+		{"web", session.CreationOriginWeb, chatintegrations.IntegrationNone},
+		{"historical", "", chatintegrations.IntegrationNone},
+		{"api", session.CreationOriginAPI, chatintegrations.IntegrationAPI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := projectSession(session.Record{ID: "sandbox", LaunchMode: session.LaunchHeadless, CreationOrigin: tc.origin})
+			for _, step := range []struct {
+				name  string
+				links chatintegrations.ConversationLinks
+				want  chatintegrations.ConversationIntegration
+			}{
+				{name: "before connect", want: tc.want},
+				{name: "connected", links: chatintegrations.ConversationLinks{Telegram: map[string]bool{"conversation": true}}, want: chatintegrations.IntegrationTelegram},
+				{name: "after disconnect", want: tc.want},
+			} {
+				metadata := SessionConversation{Mode: SessionModeSolo, Integration: step.links.Integration("conversation")}
+				applySessionConversation(&value, sessionConversationRead{values: map[string]SessionConversation{value.ID: metadata}})
+				if value.SessionIntegration != step.want {
+					t.Errorf("%s: integration = %q, want %q", step.name, value.SessionIntegration, step.want)
+				}
+			}
+		})
 	}
 }
 

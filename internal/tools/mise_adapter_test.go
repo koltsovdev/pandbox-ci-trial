@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -97,19 +98,22 @@ url = "https://example.invalid/python.tar.gz"
 provenance = "github-attestations"
 `)
 	for _, tc := range []struct {
-		name string
-		lock []byte
+		name, issue string
+		lock        []byte
 	}{
-		{name: "empty lock", lock: []byte("lockfile_version = 3\n\n[tools]\n")},
-		{name: "different version", lock: []byte(strings.ReplaceAll(string(validLock), "3.13.12", "3.13.0"))},
-		{name: "different target platform", lock: []byte(strings.ReplaceAll(string(validLock), "linux-x64", "linux-arm64"))},
-		{name: "missing checksum", lock: []byte(strings.ReplaceAll(string(validLock), "checksum = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n", ""))},
+		{name: "empty lock", issue: "selection_missing", lock: []byte("lockfile_version = 3\n\n[tools]\n")},
+		{name: "different version", issue: "selection_missing", lock: []byte(strings.ReplaceAll(string(validLock), "3.13.12", "3.13.0"))},
+		{name: "different target platform", issue: "platform_missing", lock: []byte(strings.ReplaceAll(string(validLock), "linux-x64", "linux-arm64"))},
+		{name: "missing URL", issue: "url_missing", lock: bytes.ReplaceAll(validLock, []byte("url = \"https://example.invalid/python.tar.gz\"\n"), nil)},
+		{name: "invalid URL", issue: "url_invalid", lock: bytes.ReplaceAll(validLock, []byte("https://"), []byte("http://"))},
+		{name: "missing checksum", issue: "checksum_missing", lock: bytes.ReplaceAll(validLock, []byte("checksum = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"), nil)},
+		{name: "invalid checksum", issue: "checksum_invalid", lock: bytes.ReplaceAll(validLock, []byte("sha256:"), []byte("sha512:"))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			selected := append([]environment.Tool(nil), selection...)
 			_, err := (MiseAdapter{Command: fixtureMiseLockCommand{lock: tc.lock}}).FreezeInput(t.Context(), selected, "linux/amd64")
 			var typed *MiseCommandError
-			if !errors.As(err, &typed) || typed.Kind != miseFailureUnsupported || typed.Stage != "lock" || typed.Backend != "core:python" || typed.Version != selected[0].Version || typed.TargetPlatform != "linux/amd64" {
+			if !errors.As(err, &typed) || typed.Kind != miseFailureUnsupported || typed.Stage != "lock" || typed.Backend != "core:python" || typed.Version != selected[0].Version || typed.TargetPlatform != "linux/amd64" || typed.LockIssue != tc.issue {
 				t.Fatalf("unavailable Python artifact was not classified by selection and platform: %+v, %v", typed, err)
 			}
 			if strings.Contains(err.Error(), "example.invalid") || strings.Contains(err.Error(), "012345") {
@@ -121,6 +125,182 @@ provenance = "github-attestations"
 	selected := []environment.Tool{{ID: "python", Version: "3.13.12", Backend: "core:python"}}
 	if _, err := (MiseAdapter{Command: fixtureMiseLockCommand{lock: validLock}}).FreezeInput(t.Context(), selected, "linux/amd64"); err != nil {
 		t.Fatalf("verified Python artifact lock was rejected: %v", err)
+	}
+}
+
+type diagnosedMiseLockCommand struct{ lock, diagnostics string }
+
+func (diagnosedMiseLockCommand) Run(context.Context, []string) ([]byte, error) {
+	return nil, errors.New("unexpected mise invocation")
+}
+
+func (c diagnosedMiseLockCommand) Lock(context.Context, []byte, string) (MiseLockBundle, error) {
+	return MiseLockBundle{Lock: []byte(c.lock), Diagnostics: []byte(c.diagnostics)}, nil
+}
+
+// Excerpts of the pinned mise's own debug log for a Python lock on
+// linux-arm64, as captured (each starts with mise's version line): the
+// GitHub attestation lookup answered with the anonymous rate limit, or could
+// not be reached. The run without a build was captured for python@2.7.18,
+// which has none for linux-arm64, and is shown here for 3.15.2.
+const (
+	misePythonRateLimited = `DEBUG Version: 2026.9.16 linux-arm64 (2026-09-28)
+DEBUG failed to resolve python for linux-arm64: GitHub artifact attestations verification failed for python@3.15.2: API error: GitHub API returned 403 Forbidden: {"message":"API rate limit exceeded for 0.0.0.0. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}
+To disable attestation verification, set MISE_PYTHON_GITHUB_ATTESTATIONS=false
+or add ` + "`" + `python.github_attestations = false` + "`" + ` under [settings] in mise.toml
+INFO  lock            python@3.15.2 linux-arm64
+INFO  lock          ✓ 0 platform entries
+`
+	misePythonUnreachable = `DEBUG Version: 2026.9.16 linux-arm64 (2026-09-28)
+DEBUG failed to resolve python for linux-arm64: GitHub artifact attestations verification failed for python@3.15.2: HTTP error: error sending request for url (https://api.github.com/repos/astral-sh/python-build-standalone/attestations/sha256:ed8f7de4fd83959d83d58b520ef1eba66362215f391b57dc0f06e531053af66d?per_page=30)
+To disable attestation verification, set MISE_PYTHON_GITHUB_ATTESTATIONS=false
+or add ` + "`" + `python.github_attestations = false` + "`" + ` under [settings] in mise.toml
+INFO  lock            python@3.15.2 linux-arm64
+INFO  lock          ✓ 0 platform entries
+`
+	misePythonWithoutBuild = `DEBUG Version: 2026.9.16 linux-arm64 (2026-09-28)
+DEBUG GET https://mise-versions.jdx.dev/tools/python-precompiled-aarch64-unknown-linux-gnu.gz 200 OK
+INFO  lock            python@3.15.2 linux-arm64
+INFO  lock          ✓ 0 platform entries
+`
+)
+
+// miseCapturedVersion is the mise version a captured log names first.
+func miseCapturedVersion(t *testing.T, captured string) string {
+	t.Helper()
+	fields := strings.Fields(strings.SplitN(captured, "\n", 2)[0])
+	if len(fields) < 3 || fields[0] != "DEBUG" || fields[1] != "Version:" {
+		t.Fatalf("captured mise log has no version line: %q", captured)
+	}
+	return fields[2]
+}
+
+// An empty Python lock is a wait for its source when mise could not reach
+// it, and a wait for the build when the platform has none yet and only
+// Latest wants it. Every other reason stays the selection's own failure.
+func TestMisePythonLockWaitsOnlyForASourceOrALatestBuild(t *testing.T) {
+	const (
+		sourceWait  = "source"
+		buildWait   = "build"
+		ownFailure  = "failure"
+		emptyLock   = "lockfile_version = 3\n\n[tools]\n"
+		attestation = "GitHub artifact attestations verification failed for python@3.15.2: "
+	)
+	for _, captured := range []string{misePythonRateLimited, misePythonUnreachable, misePythonWithoutBuild} {
+		if version := miseCapturedVersion(t, captured); version != miseInstallerVersion {
+			t.Fatalf("the Python lock lines were captured with mise %s, the Worker pins %s: capture them again", version, miseInstallerVersion)
+		}
+	}
+	const locked = "INFO  lock            python@3.15.2 linux-arm64\nINFO  lock          ✓ 0 platform entries\n"
+	skip := func(reason string) string {
+		return "DEBUG failed to resolve python for linux-arm64: " + reason + "\n" + locked
+	}
+	for _, tc := range []struct {
+		name, diagnostics string
+		status            int
+		// outcome under an exact selection, and under Latest only.
+		exact, latest string
+	}{
+		{name: "anonymous rate limit", diagnostics: misePythonRateLimited, status: 403, exact: sourceWait, latest: sourceWait},
+		{name: "GitHub unreachable", diagnostics: misePythonUnreachable, exact: sourceWait, latest: sourceWait},
+		{name: "secondary rate limit", diagnostics: skip(attestation + "API error: GitHub API returned 429 Too Many Requests: {}"), status: 429, exact: sourceWait, latest: sourceWait},
+		{name: "GitHub outage", diagnostics: skip(attestation + "API error: GitHub API returned 503 Service Unavailable: "), status: 503, exact: sourceWait, latest: sourceWait},
+		{name: "release download outage", diagnostics: skip("HTTP status server error (502 Bad Gateway) for url (https://github.com/astral-sh/python-build-standalone/releases/download/20261201/SHA256SUMS)"), status: 502, exact: sourceWait, latest: sourceWait},
+		{name: "no build for the platform", diagnostics: misePythonWithoutBuild, exact: ownFailure, latest: buildWait},
+		{name: "another platform's skip", diagnostics: strings.Replace(misePythonRateLimited, "for linux-arm64", "for linux-x64", 1), exact: ownFailure, latest: ownFailure},
+		{name: "no diagnostics", diagnostics: "", exact: ownFailure, latest: ownFailure},
+		{name: "skip line in other words", diagnostics: strings.Replace(misePythonRateLimited, "failed to resolve python for", "could not lock python for", 1), exact: ownFailure, latest: ownFailure},
+		{name: "lock line without its entry count", diagnostics: strings.Replace(misePythonWithoutBuild, "✓ 0 platform entries", "done", 1), exact: ownFailure, latest: ownFailure},
+		{name: "lock line for another version", diagnostics: strings.ReplaceAll(misePythonWithoutBuild, "python@3.15.2", "python@3.15.1"), exact: ownFailure, latest: ownFailure},
+		{name: "no build, and an unknown line names the version", diagnostics: misePythonWithoutBuild + "WARN  python@3.15.2 is yanked\n", exact: ownFailure, latest: ownFailure},
+		{name: "attestation does not verify", diagnostics: skip("GitHub artifact attestations verification failed for python@3.15.2\nTo disable attestation verification, set MISE_PYTHON_GITHUB_ATTESTATIONS=false"), exact: ownFailure, latest: ownFailure},
+		{name: "no attestation published", diagnostics: skip("No GitHub artifact attestations found for python@3.15.2"), exact: ownFailure, latest: ownFailure},
+		{name: "attestation from another workflow", diagnostics: skip(attestation + "Workflow verification failed: unexpected signer"), exact: ownFailure, latest: ownFailure},
+		{name: "missing archive", diagnostics: skip("HTTP status client error (404 Not Found) for url (https://github.com/astral-sh/python-build-standalone/releases/download/20261201/x.tar.gz)"), exact: ownFailure, latest: ownFailure},
+	} {
+		for _, latest := range []bool{false, true} {
+			want := map[bool]string{false: tc.exact, true: tc.latest}[latest]
+			t.Run(fmt.Sprintf("%s/latest=%t", tc.name, latest), func(t *testing.T) {
+				selected := []environment.Tool{{ID: "python", Version: "3.15.2", Backend: "core:python"}}
+				_, err := (MiseAdapter{Command: diagnosedMiseLockCommand{lock: emptyLock, diagnostics: tc.diagnostics}}).FreezeInput(t.Context(), selected, "linux/arm64")
+				var mise *MiseCommandError
+				if !errors.As(err, &mise) || mise.LockIssue != "selection_missing" || mise.Version != "3.15.2" || mise.TargetPlatform != "linux/arm64" {
+					t.Fatalf("empty Python lock was not a typed lock failure: %+v, %v", mise, err)
+				}
+				var classified *ClassifiedError
+				if !errors.As(unitFreezeError(err, toolUnitSource("core:python"), latest), &classified) || classified.Stage != UnitFreeze {
+					t.Fatalf("unit freeze failure is unclassified: %+v, %v", classified, err)
+				}
+				switch want {
+				case sourceWait:
+					if mise.Kind != miseFailureUpstream || !mise.Transient || mise.HTTPStatus != tc.status || classified.Class != FailureInfrastructure ||
+						classified.Code != "unit_source_unavailable" || classified.Source != "Python releases" {
+						t.Fatalf("an unanswered source was not a wait: mise=%+v classified=%+v", mise, classified)
+					}
+				case buildWait:
+					// No Source: only this version waits, other Python versions keep working.
+					if mise.Kind != miseFailureNoBuild || classified.Class != FailureInfrastructure || classified.Code != "unit_platform_build_pending" ||
+						classified.Source != "" || classified.Message != "Python 3.15.2 has no build for linux/arm64 yet." {
+						t.Fatalf("a Latest Python without a build yet was not a wait: mise=%+v classified=%+v", mise, classified)
+					}
+				default:
+					if mise.Kind == miseFailureUpstream || classified.Class != FailureConfiguration || classified.Code != "unit_freeze_unsupported" {
+						t.Fatalf("the selection's own failure became a wait: mise=%+v classified=%+v", mise, classified)
+					}
+				}
+				if strings.Contains(err.Error(), "api.github.com") || strings.Contains(err.Error(), "rate limit exceeded") || strings.Contains(classified.Message, "github.com") {
+					t.Fatalf("mise output escaped the typed failure: %v / %q", err, classified.Message)
+				}
+			})
+		}
+	}
+}
+
+// Only a Python lock runs mise with its debug log and keeps it.
+func TestLocalMiseLockKeepsDiagnosticsOnlyForPython(t *testing.T) {
+	binary := writeMiseFixture(t, t.TempDir(), "#!/bin/sh\nprintf 'lockfile_version = 3\\n' > mise.lock\nprintf 'level=%s\\n' \"$MISE_LOG_LEVEL\" >&2\n", 0o700)
+	command := LocalMiseCommand{Binary: binary}
+	python, err := command.Lock(t.Context(), []byte("[tools]\n\"core:python\" = \"3.15.2\"\n"), "linux/arm64")
+	if err != nil || string(python.Diagnostics) != "level=debug\n" || string(python.Lock) != "lockfile_version = 3\n" {
+		t.Fatalf("Python lock diagnostics: %q %q %v", python.Diagnostics, python.Lock, err)
+	}
+	other, err := command.Lock(t.Context(), []byte("[tools]\n\"aqua:cli/cli\" = \"2.106.1\"\n"), "linux/arm64")
+	if err != nil || other.Diagnostics != nil || string(other.Lock) != "lockfile_version = 3\n" {
+		t.Fatalf("a non-Python lock kept diagnostics: %q %v", other.Diagnostics, err)
+	}
+}
+
+// A Python lock that fails is classified by the error mise reported, not by
+// the requests its debug log mentions on the way.
+func TestFailedPythonLockIsClassifiedWithoutItsDebugLog(t *testing.T) {
+	const logged = `DEBUG Version: 2026.9.16 linux-arm64 (2026-09-28)
+DEBUG retrying https://github.com/astral-sh/python-build-standalone/releases/download/20261201/SHA256SUMS after connection reset by peer
+DEBUG HTTP 503 from a mirror, trying the next one
+  continued: status 502
+`
+	for _, tc := range []struct {
+		name, reported string
+		kind           string
+		status         int
+	}{
+		{name: "local failure", reported: "mise ERROR failed to write ~/mise.lock: Permission denied (os error 13)\n", kind: miseFailureCommand},
+		{name: "upstream failure", reported: "mise ERROR HTTP status server error (503 Service Unavailable) for url (https://github.com/astral-sh/python-build-standalone/releases/download/20261201/SHA256SUMS)\n", kind: miseFailureUpstream, status: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			if err := os.WriteFile(filepath.Join(directory, "stderr"), []byte(logged+tc.reported), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			binary := writeMiseFixture(t, directory, "#!/bin/sh\ncat \""+filepath.Join(directory, "stderr")+"\" >&2\nexit 1\n", 0o700)
+			_, err := (LocalMiseCommand{Binary: binary}).Lock(t.Context(), []byte("[tools]\n\"core:python\" = \"3.15.2\"\n"), "linux/arm64")
+			var mise *MiseCommandError
+			if !errors.As(err, &mise) || mise.Kind != tc.kind || mise.HTTPStatus != tc.status || mise.Transient != (tc.status != 0) {
+				t.Fatalf("failed Python lock: %+v, %v", mise, err)
+			}
+		})
+	}
+	if got := string(withoutMiseDebug([]byte(logged + "WARN  kept\nmise ERROR kept too\n"))); got != "WARN  kept\nmise ERROR kept too\n" {
+		t.Fatalf("debug records were not dropped: %q", got)
 	}
 }
 

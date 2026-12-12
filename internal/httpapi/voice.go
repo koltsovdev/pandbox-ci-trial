@@ -12,12 +12,11 @@ import (
 )
 
 const (
-	openAICredentialKind  = "openai"
-	openAICredentialName  = "default"
+	openAICredentialKind  = openai.CredentialKind
+	openAICredentialName  = openai.CredentialName
 	voiceTranscriptPath   = "/api/v1/voice/transcriptions"
 	openAICheckTimeout    = 15 * time.Second
-	openAIResponseTimeout = 60 * time.Second
-	maxGlobalVoiceJobs    = 4
+	openAIResponseTimeout = openai.ResponseTimeout
 )
 
 type openAITranscriber interface {
@@ -37,7 +36,7 @@ type voiceAPI struct {
 	auth        authAPI
 	credentials openAICredentials
 	openai      openAITranscriber
-	slots       *voiceSlots
+	slots       *openai.Admission
 }
 
 func (api voiceAPI) register(mux *http.ServeMux) {
@@ -91,10 +90,10 @@ func (api voiceAPI) transcribe(w http.ResponseWriter, r *http.Request, principal
 // transcription admits the owner without queueing, then reads the upload and
 // forwards it once.
 func (api voiceAPI) transcription(w http.ResponseWriter, r *http.Request, ownerID string) (string, *apiFailure) {
-	if !api.slots.acquire(ownerID) {
+	if !api.slots.TryAcquire(ownerID) {
 		return "", errTranscriptionBusy
 	}
-	defer api.slots.release(ownerID)
+	defer api.slots.Release(ownerID)
 	key, failure := api.ownerKey(r, ownerID)
 	if failure != nil {
 		return "", failure
@@ -123,13 +122,13 @@ func (api voiceAPI) ownerKey(r *http.Request, ownerID string) ([]byte, *apiFailu
 func (api voiceAPI) recognize(r *http.Request, key []byte, audio openai.Audio) (string, *apiFailure) {
 	ctx, cancel := context.WithTimeout(r.Context(), openAIResponseTimeout)
 	defer cancel()
-	observation := startTranscriptionObservation(audio)
+	observation := openai.StartObservation(audio)
 	transcript, err := api.openai.Transcribe(ctx, string(key), audio)
-	observation.finish(transcript, err).log(r)
+	logTranscription(r, observation.Finish(transcript, err))
 	if err != nil {
 		return "", transcriptionFailure(err)
 	}
-	if !hasVisibleText(transcript.Text) {
+	if !openai.HasSpeech(transcript.Text) {
 		return "", errTranscriptionEmpty
 	}
 	return transcript.Text, nil

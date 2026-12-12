@@ -104,6 +104,7 @@ func TestTelegramWorkerBindsInDMAndJoinsPollingOnRotation(t *testing.T) {
 		var haveWebhook atomic.Bool
 		var active, bootstraps atomic.Int32
 		confirmations := make(chan sendMessage, 4)
+		var clearedGroupScopes []string
 		svc.newClient = func(token string) client {
 			cl := newClient(token)
 			cl.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -144,7 +145,18 @@ func TestTelegramWorkerBindsInDMAndJoinsPollingOnRotation(t *testing.T) {
 					case event := <-inbound:
 						return botOK([]update{event})
 					}
-				case "setMyCommands", "deleteMyCommands":
+				case "deleteMyCommands":
+					var input struct {
+						Scope botCommandScope `json:"scope"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+						t.Errorf("invalid command scope: %v", err)
+					}
+					if input.Scope == (botCommandScope{Type: "all_group_chats"}) {
+						clearedGroupScopes = append(clearedGroupScopes, token)
+					}
+					return botOK(true)
+				case "setMyCommands":
 					return botOK(true)
 				case "sendMessage":
 					var input sendMessage
@@ -248,6 +260,9 @@ func TestTelegramWorkerBindsInDMAndJoinsPollingOnRotation(t *testing.T) {
 		cfg, err = svc.Configure(t.Context(), owner, "1099511627777:different_bot")
 		if err != nil || cfg.BoundUserID != "" || cfg.BotID == idString(testBot) || cfg.StatusCardMode != credentials.ChannelHeaderOff {
 			t.Fatalf("replacement: %+v, %v", cfg, err)
+		}
+		if len(clearedGroupScopes) != 1 || clearedGroupScopes[0] != rotatedToken {
+			t.Fatal("replacement did not clear the group menu on the previous bot only")
 		}
 		<-listening
 		if err := svc.Disconnect(t.Context(), owner); err != nil || active.Load() != 0 || bootstraps.Load() != 3 {

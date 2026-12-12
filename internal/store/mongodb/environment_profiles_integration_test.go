@@ -67,7 +67,7 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	profile := environment.Profile{ID: "profile-1", OwnerID: "owner-a", Name: "Chat Wars", Revision: 1, Definition: environment.DefaultDefinition(), CreatedAt: now, UpdatedAt: now}
-	profile.Definition.ComponentOrder = []string{"tools:gitlab-cli", "tools:github-cli", "tools:codex", "tools:claude"}
+	profile.Definition.ComponentOrder = []string{"tools:gitlab-cli", "tools:github-cli", "tools:codex", "tools:claude", "tools:python"}
 	if err := store.CreateEnvironmentProfile(ctx, profile); err != nil {
 		t.Fatal(err)
 	}
@@ -113,21 +113,21 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 		t.Fatalf("component order lost after persisted profile update: %v", updated.Definition.ComponentOrder)
 	}
 	workspaceImage := "sha256:" + strings.Repeat("a", 64)
-	resolution := environment.Resolution{ResolvedAt: now, Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "go:1.19.13"}}, WorkspaceImage: workspaceImage, LocalImage: localTestImage(workspaceImage), Services: []environment.Service{}}
+	resolution := environment.Resolution{ResolvedAt: now, Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "go:1.19.13"}}, WorkspaceImage: workspaceImage, LocalImage: localTestImage(workspaceImage), Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, err = resolution.Identity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, 1, resolution, now); err != nil || applied {
+	if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, 1, resolution, now); err != nil || applied {
 		t.Fatalf("stale desired = %t, %v", applied, err)
 	}
-	if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, 2, resolution, now); err != nil || !applied {
+	if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, 2, resolution, now); err != nil || !applied {
 		t.Fatalf("current desired = %t, %v", applied, err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, "stale", resolution, now); err == nil || applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, "stale", resolution, now); err == nil || applied {
 		t.Fatalf("stale publication = %t, %v", applied, err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
 		t.Fatalf("ready publication = %t, %v", applied, err)
 	}
 	renewed := resolution
@@ -136,13 +136,13 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 	renewed.ObservedDesiredAt = &resolution.ResolvedAt
 	renewed.ObservedDesiredFingerprint = resolution.EnvironmentFingerprint
 	renewed.ObservedDesiredValidUntil = resolution.ValidUntil
-	if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, 2, renewed, renewed.ResolvedAt); err != nil || !applied {
+	if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, 2, renewed, renewed.ResolvedAt); err != nil || !applied {
 		t.Fatalf("renew current desired: %t %v", applied, err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, renewed.EnvironmentFingerprint, renewed, renewed.ResolvedAt); err != nil || !applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, renewed.EnvironmentFingerprint, renewed, renewed.ResolvedAt); err != nil || !applied {
 		t.Fatalf("same-image discovery renewal = %t, %v", applied, err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || applied {
 		t.Fatalf("older discovery replaced renewed authority = %t, %v", applied, err)
 	}
 	renewedProfile, err := store.EnvironmentProfile(ctx, profile.OwnerID, profile.ID)
@@ -163,12 +163,12 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 		corrected.ObservedDesiredAt = &renewed.ResolvedAt
 		corrected.ObservedDesiredFingerprint = renewed.EnvironmentFingerprint
 		corrected.ObservedDesiredValidUntil = renewed.ValidUntil
-		corrected.BuildContract = tools.WorkspaceBuildContract()
+		corrected.InstallerIdentity = "corrected-installer"
 		corrected.WorkspaceImage = ""
 		corrected.LocalImage = artifact.LocalImage{}
 		corrected.ResolvedAt = renewed.ResolvedAt.Add(time.Second)
 		corrected.WorkspaceBuildKey, corrected.EnvironmentFingerprint, _ = corrected.Identity()
-		if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, 2, corrected, corrected.ResolvedAt); err != nil || !applied {
+		if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, 2, corrected, corrected.ResolvedAt); err != nil || !applied {
 			t.Fatalf("refresh desired: %t %v", applied, err)
 		}
 		current, err := store.EnvironmentProfile(ctx, profile.OwnerID, profile.ID)
@@ -177,14 +177,14 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 		}
 		admitted, err := store.EnvironmentProfileForAdmission(ctx, profile.OwnerID, profile.ID)
 		if err != nil || admitted.ReadyForCreate(corrected.ResolvedAt) {
-			t.Fatalf("release of an older build contract remained admissible: %+v %v", admitted, err)
+			t.Fatalf("older release without a verified artifact remained admissible: %+v %v", admitted, err)
 		}
-		if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, renewed.EnvironmentFingerprint, renewed, renewed.ResolvedAt); err != nil || applied {
+		if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, renewed.EnvironmentFingerprint, renewed, renewed.ResolvedAt); err != nil || applied {
 			t.Fatalf("late old publication: %t %v", applied, err)
 		}
 		corrected.WorkspaceImage = "sha256:" + strings.Repeat("b", 64)
 		corrected.LocalImage = localTestImage(corrected.WorkspaceImage)
-		if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, corrected.EnvironmentFingerprint, corrected, corrected.ResolvedAt); err != nil || !applied {
+		if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, corrected.EnvironmentFingerprint, corrected, corrected.ResolvedAt); err != nil || !applied {
 			t.Fatalf("corrected publication: %t %v", applied, err)
 		}
 		current, err = store.EnvironmentProfile(ctx, profile.OwnerID, profile.ID)
@@ -215,13 +215,13 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 	changed.Tools = append([]environment.ToolChoice(nil), changed.Tools...)
 	changed.Tools[0].Selector = environment.Selector{Kind: environment.SelectExact, Version: "0.157.1"}
 	updated, err = store.UpdateEnvironmentProfileCAS(ctx, profile.OwnerID, profile.ID, 2, "Renamed", changed, now.Add(2*time.Second))
-	if err != nil || updated.Status != "preparing" || updated.Ready == nil || updated.Desired != nil {
+	if err != nil || updated.Status != "preparing" || updated.PendingDefinition == nil || updated.Ready == nil || updated.Desired != nil {
 		t.Fatalf("definition edit = %+v, %v", updated, err)
 	}
 	if !slices.Equal(updated.Definition.ComponentOrder, profile.Definition.ComponentOrder) {
 		t.Fatalf("component order lost after definition edit: %v", updated.Definition.ComponentOrder)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 2, resolution.EnvironmentFingerprint, resolution, now); err != nil || applied {
 		t.Fatalf("late ready publication = %t, %v", applied, err)
 	}
 	for _, attempt := range []struct {
@@ -241,7 +241,7 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 	if err := store.ArchiveEnvironmentProfileCAS(ctx, profile.OwnerID, profile.ID, 3, now); err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, 3, resolution.EnvironmentFingerprint, resolution, now.Add(3*time.Second)); err != nil || applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, 3, resolution.EnvironmentFingerprint, resolution, now.Add(3*time.Second)); err != nil || applied {
 		t.Fatalf("archived profile accepted late worker publication = %t, %v", applied, err)
 	}
 	preserved, err := store.SessionByID(ctx, accepted.ID)
@@ -261,7 +261,7 @@ func TestEnvironmentProfileOwnerCASAndPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := store.FailEnvironmentResolutionCAS(ctx, failedObservation, "unavailable version", now); err != nil || !applied {
+	if applied, err := store.failLegacyFixtureResolution(ctx, failedObservation, "unavailable version", now); err != nil || !applied {
 		t.Fatalf("mark failed profile: applied=%t err=%v", applied, err)
 	}
 	projected, err := store.ProjectEnvironmentProfiles(ctx, []environment.Profile{func() environment.Profile {
