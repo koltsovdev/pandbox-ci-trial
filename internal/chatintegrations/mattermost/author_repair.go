@@ -34,7 +34,9 @@ func (s *eventSender) confirmPostAuthor(ctx context.Context, sent post, result p
 		}
 		return partResult{outcome: deliveryConfirmed, post: p}
 	}
-	if sent.authorFallback == "" {
+	// The original post was acknowledged. If the optional repair can no
+	// longer be verified, settle the existing post without creating a copy.
+	if sent.authorFallback == "" || markedRecovery(ctx) {
 		return settle(result.post)
 	}
 	// A process restart between the stripped POST and this repair can leave
@@ -42,7 +44,7 @@ func (s *eventSender) confirmPostAuthor(ctx context.Context, sent post, result p
 	var repaired post
 	edit := func(ctx context.Context) (post, error) {
 		botID := s.worker.config.BotID
-		found, err := s.worker.client.getPost(ctx, result.post.ID)
+		found, err := s.worker.client.readPostForProof(ctx, result.post.ID)
 		if err != nil {
 			if hasPostError(err, http.StatusNotFound, missingPostError) {
 				return result.post, nil

@@ -6,13 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,8 +21,8 @@ import (
 )
 
 // A disposable image removal models an external loss on the actual Engine.
-// Reprobe and verification use the production read path. The replacement
-// builder supplies a small local fixture image through the normal queue.
+// Verify the missing legacy generation is evicted without reassigning any
+// saved session or login binding.
 func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 	if os.Getenv("PANDBOX_TOOL_WORKER_CRASH_TESTS") != "1" || os.Getenv("PANDBOX_REAL_TOOL_WORKER_CRASH_TESTS") != "1" {
 		t.Skip("real Docker tool-worker tests are disabled")
@@ -49,14 +46,14 @@ func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store, ctx, uri := catalogIntegrationStore(t)
 			now := time.Now().UTC().Truncate(time.Millisecond)
-			builder := &missingImageFixtureBuilder{reader: tools.BuildxBuilder{EngineID: engine.EngineID}}
+			builder := tools.BuildxBuilder{EngineID: engine.EngineID}
 			release := tools.ComponentRelease{Version: "0.160.0", Backend: "npm:@openai/codex", SourceIdentity: "fixture-codex", Integrity: "sha512-fixture"}
 			installer, err := tools.WorkspaceInstallerIdentity(engine.Platform)
 			if err != nil {
 				t.Fatal(err)
 			}
 			resolution := environment.Resolution{ResolvedAt: now, Platform: engine.Platform, BaseImage: baseID,
-				BuildContract: tools.WorkspaceBuildContract(), InstallerIdentity: installer,
+				BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: installer,
 				BuildInputDigest: fmt.Sprintf("%x", sha256.Sum256([]byte("frozen-fixture-input"))),
 				Tools: []environment.Tool{{ID: "codex", Version: release.Version, Backend: release.Backend,
 					SourceIdentity: release.SourceIdentity, SourceDigest: release.Integrity}}, Services: []environment.Service{}}
@@ -90,13 +87,8 @@ func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 			if _, err := store.database.Collection(ToolArtifactsCollection).InsertOne(ctx, record); err != nil {
 				t.Fatal(err)
 			}
-			if referenced {
-				builder.replacement = *missingImageFixtureAttempt(t, store, labels, engine, seed, record.BuildKey, "replacement").Candidate
-			}
-
-			newWorker := func(repository *Store, probe func(context.Context, environment.ProbeRequest) (environment.ProbeResult, error)) *tools.Worker {
-				w, err := tools.NewWorker(repository, []tools.ReleaseProvider{toolWorkerProvider{}}, builder,
-					tools.WorkerConfig{BuildTimeout: time.Minute, PollEvery: 25 * time.Millisecond, Service: config, EnvironmentProbe: probe})
+			newWorker := func(repository *Store) *tools.Worker {
+				w, err := tools.NewWorker(repository, nil, builder, tools.WorkerConfig{Service: config, UnitVolumes: true, Mise: tools.MiseAdapter{}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -120,10 +112,10 @@ func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 				if err := store.CreateEnvironmentProfile(ctx, profile); err != nil {
 					t.Fatal(err)
 				}
-				if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, profile.Revision, resolution, now); err != nil || !applied {
+				if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, profile.Revision, resolution, now); err != nil || !applied {
 					t.Fatalf("desired fixture: %t %v", applied, err)
 				}
-				if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, profile.Revision, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
+				if applied, err := store.PublishLegacyFixture(ctx, profile.ID, profile.Revision, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
 					t.Fatalf("ready fixture: %t %v", applied, err)
 				}
 				frozenSession = session.Record{ID: "frozen", OwnerID: profile.OwnerID, IdempotencyKey: "frozen-workspace", RequestFingerprint: resolution.EnvironmentFingerprint,
@@ -145,10 +137,8 @@ func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 			}
 
 			dockerRetentionRun(t, "image", "rm", old.Locator)
-			err = newWorker(store, nil).BuildOne(ctx)
-			requested := readArtifact(t, store, record.BuildKey)
-			if err == nil || !requested.VerificationRequested || requested.Status != tools.ArtifactReady || requested.CapabilityRetryClaimant != "" || builder.builds.Load() != 0 {
-				t.Fatalf("reprobe did not transfer missing image to verification: %+v %v", requested, err)
+			if err := store.ReportUnavailable(ctx, record.BuildKey, frozen); err != nil {
+				t.Fatal(err)
 			}
 
 			// A new worker and store take over the existing request.
@@ -157,78 +147,23 @@ func TestCapabilityMissingImagesRecoverOnDocker(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = replacement.Close(context.Background()) })
-			worker := newWorker(replacement, nil)
-			err = worker.BuildOne(ctx)
+			worker := newWorker(replacement)
+			err = worker.VerifyLegacyArtifacts(ctx)
 			evicted := readArtifact(t, replacement, record.BuildKey)
 			if err == nil || !evicted.Evicted() || evicted.Eviction.Reason != "image_missing" || evicted.LocalImage != (artifact.LocalImage{}) ||
-				evicted.Eviction.LocalImage != frozen || evicted.CapabilityRetryPending || evicted.CleanupPending || builder.builds.Load() != 0 {
+				evicted.Eviction.LocalImage != frozen || evicted.CapabilityRetryPending || evicted.CleanupPending {
 				t.Fatalf("recovered verification did not release the missing generation: %+v %v", evicted, err)
 			}
 			if !referenced {
-				for range 4 {
-					if err := worker.BuildOne(ctx); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if state := readArtifact(t, replacement, record.BuildKey); !state.Evicted() || state.Generation != 1 || builder.builds.Load() != 0 || builder.reprobes.Load() != 1 {
-					t.Fatalf("an orphan reentered the queue or retry loop: %+v", state)
-				}
 				return
 			}
 			if got, err := replacement.EnvironmentProfileForAdmission(ctx, profile.OwnerID, profile.ID); err != nil || got.Ready != nil {
 				t.Fatalf("the missing Ready was admitted: %+v %v", got.Ready, err)
 			}
 
-			probe := func(ctx context.Context, request environment.ProbeRequest) (environment.ProbeResult, error) {
-				a, err := replacement.Artifact(ctx, request.Artifact.BuildKey)
-				if err != nil {
-					return environment.ProbeResult{}, err
-				}
-				p, err := replacement.EnvironmentProfileForAdmission(ctx, profile.OwnerID, profile.ID)
-				if err != nil {
-					return environment.ProbeResult{}, err
-				}
-				if p.Ready != nil || p.Desired == nil || request.Artifact.Generation != 2 || request.Artifact.LocalImage != builder.replacement {
-					return environment.ProbeResult{}, errors.New("confirmation did not receive the new, still-unpublished generation")
-				}
-				result, err := tools.BindEnvironmentProbe(request, *p.Desired, a)
-				if err != nil {
-					return environment.ProbeResult{}, err
-				}
-				create := append([]string{"create"}, dockerRetentionLabels("--label", labels)...)
-				id, err := exec.CommandContext(ctx, "docker", append(create, a.LocalImage.ImageID, "true")...).Output()
-				if err != nil {
-					return environment.ProbeResult{}, err
-				}
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				if err := exec.CommandContext(cleanup, "docker", "rm", strings.TrimSpace(string(id))).Run(); err != nil {
-					return environment.ProbeResult{}, err
-				}
-				published, err := replacement.CompleteEnvironmentResolutionCAS(ctx, p.ID, p.Revision, request.Fingerprint, result, time.Now().UTC())
-				return environment.ProbeResult{Published: published}, err
-			}
-			runCtx, stop := context.WithCancel(ctx)
-			done := make(chan error, 1)
-			worker = newWorker(replacement, probe)
-			go func() { done <- worker.Run(runCtx) }()
-			defer func() { stop(); <-done }()
-			deadline := time.Now().Add(12 * time.Second)
-			for {
-				p, err := replacement.EnvironmentProfileForAdmission(ctx, profile.OwnerID, profile.ID)
-				if err == nil && p.Ready != nil && p.Ready.ArtifactGeneration == 2 && p.Ready.LocalImage == builder.replacement {
-					break
-				}
-				if time.Now().After(deadline) {
-					state := readArtifact(t, replacement, record.BuildKey)
-					t.Fatalf("current Desired did not recover and promote: generation=%d status=%s stage=%s builds=%d profile_work=%+v error=%v",
-						state.Generation, state.Status, state.Stage, builder.builds.Load(), p.Work, err)
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
 			after, err := replacement.SessionByID(ctx, frozenSession.ID)
-			if err != nil || !reflect.DeepEqual(after, frozenSession) || builder.builds.Load() != 1 {
-				t.Fatalf("recovery changed the frozen session or repeated preparation: %+v %v", after, err)
+			if err != nil || !reflect.DeepEqual(after, frozenSession) {
+				t.Fatalf("verification changed the frozen session: %+v %v", after, err)
 			}
 			credential, err := replacement.CredentialByID(ctx, "codex:fixture")
 			if err != nil || credential.ImageBinding == nil || *credential.ImageBinding != binding {
@@ -249,30 +184,6 @@ func missingImageFixtureAttempt(t *testing.T, store *Store, labels map[string]st
 	engine.ImageID = dockerRetentionRun(t, "image", "inspect", "--format", "{{.Id}}", locator)
 	return &tools.MaterializationAttempt{ID: id, Locator: locator, EngineID: engine.EngineID, Generation: 1,
 		Claimant: "fixture", Dispatched: true, Finished: true, Candidate: &engine}
-}
-
-type missingImageFixtureBuilder struct {
-	reader      tools.BuildxBuilder
-	replacement artifact.LocalImage
-	builds      atomic.Int64
-	reprobes    atomic.Int64
-}
-
-func (b *missingImageFixtureBuilder) ReprobeCapabilities(ctx context.Context, a tools.Artifact) (string, error) {
-	b.reprobes.Add(1)
-	return b.reader.ReprobeCapabilities(ctx, a)
-}
-
-func (b *missingImageFixtureBuilder) VerifyArtifact(ctx context.Context, a tools.Artifact) error {
-	return b.reader.VerifyArtifact(ctx, a)
-}
-
-func (b *missingImageFixtureBuilder) Build(_ context.Context, a tools.Artifact) (string, string, error) {
-	b.builds.Add(1)
-	if b.replacement.ImageID == "" {
-		return "", "", errors.New("orphan unexpectedly reached the builder")
-	}
-	return b.replacement.ImageID, missingImageFixtureProof(a, b.replacement, false), nil
 }
 
 func missingImageFixtureProof(a tools.Artifact, local artifact.LocalImage, pending bool) string {

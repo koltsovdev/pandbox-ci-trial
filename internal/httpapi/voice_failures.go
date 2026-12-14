@@ -17,41 +17,42 @@ type apiFailure struct {
 func (f *apiFailure) write(w http.ResponseWriter) { writeAPIError(w, f.status, f.code, f.message) }
 
 var (
-	errInvalidOpenAIKey     = &apiFailure{http.StatusBadRequest, "invalid_openai_key", "Enter an OpenAI API key without spaces"}
-	errOpenAIKeyRejected    = &apiFailure{http.StatusBadRequest, "openai_key_rejected", "OpenAI rejected this API key"}
-	errOpenAICheckFailed    = &apiFailure{http.StatusServiceUnavailable, "openai_check_unavailable", "OpenAI could not check the key. The key was not saved; try again"}
-	errOpenAIKeyNotSaved    = &apiFailure{http.StatusServiceUnavailable, "dependency_unavailable", "The OpenAI key could not be saved; try again"}
-	errTranscriptionBusy    = &apiFailure{http.StatusTooManyRequests, "transcription_busy", "Another transcription is running; try again when it finishes"}
-	errOpenAINotConnected   = &apiFailure{http.StatusConflict, "openai_not_connected", "Connect OpenAI in Settings to use voice input"}
-	errVoiceUnavailable     = &apiFailure{http.StatusServiceUnavailable, "dependency_unavailable", "Voice input is temporarily unavailable"}
-	errTranscriptionEmpty   = &apiFailure{http.StatusUnprocessableEntity, "transcription_empty", "No speech was recognized"}
-	errRecordingEmpty       = &apiFailure{http.StatusUnprocessableEntity, "transcription_empty", "The recording is empty"}
-	errAudioTooLarge        = &apiFailure{http.StatusRequestEntityTooLarge, "audio_too_large", "The recording exceeds 25 MB"}
-	errAudioUnsupported     = &apiFailure{http.StatusUnsupportedMediaType, "audio_unsupported", "This audio format is not supported"}
-	errOneAudioPart         = &apiFailure{http.StatusBadRequest, "invalid_request", "Send exactly one multipart audio part"}
-	errUploadInterrupted    = &apiFailure{http.StatusBadRequest, "invalid_request", "The audio upload was interrupted"}
-	errTranscriptionFailed  = &apiFailure{http.StatusBadGateway, "transcription_failed", "Transcription failed; try again"}
-	errTranscriptionTimeout = &apiFailure{http.StatusBadGateway, "transcription_timeout", "OpenAI did not answer in time; try again"}
+	errInvalidOpenAIKey    = &apiFailure{http.StatusBadRequest, "invalid_openai_key", "Enter an OpenAI API key without spaces"}
+	errOpenAIKeyRejected   = &apiFailure{http.StatusBadRequest, "openai_key_rejected", "OpenAI rejected this API key"}
+	errOpenAICheckFailed   = &apiFailure{http.StatusServiceUnavailable, "openai_check_unavailable", "OpenAI could not check the key. The key was not saved; try again"}
+	errOpenAIKeyNotSaved   = &apiFailure{http.StatusServiceUnavailable, "dependency_unavailable", "The OpenAI key could not be saved; try again"}
+	errTranscriptionBusy   = &apiFailure{http.StatusTooManyRequests, "transcription_busy", "Another transcription is running; try again when it finishes"}
+	errOpenAINotConnected  = &apiFailure{http.StatusConflict, "openai_not_connected", "Connect OpenAI in Settings to use voice input"}
+	errVoiceUnavailable    = &apiFailure{http.StatusServiceUnavailable, "dependency_unavailable", "Voice input is temporarily unavailable"}
+	errTranscriptionEmpty  = &apiFailure{http.StatusUnprocessableEntity, "transcription_empty", "No speech was recognized"}
+	errRecordingEmpty      = &apiFailure{http.StatusUnprocessableEntity, "transcription_empty", "The recording is empty"}
+	errAudioTooLarge       = &apiFailure{http.StatusRequestEntityTooLarge, "audio_too_large", "The recording exceeds 25 MB"}
+	errAudioUnsupported    = &apiFailure{http.StatusUnsupportedMediaType, "audio_unsupported", "This audio format is not supported"}
+	errOneAudioPart        = &apiFailure{http.StatusBadRequest, "invalid_request", "Send exactly one multipart audio part"}
+	errUploadInterrupted   = &apiFailure{http.StatusBadRequest, "invalid_request", "The audio upload was interrupted"}
+	errTranscriptionFailed = &apiFailure{http.StatusBadGateway, "transcription_failed", "Transcription failed; try again"}
 )
 
 // The browser treats 401 unauthorized and mfa_required as a lost Pandbox
-// session, so no OpenAI outcome maps to either.
-var openAIFailures = map[openai.Outcome]*apiFailure{
-	openai.OutcomeKeyRejected:      {http.StatusBadGateway, "openai_key_rejected", "OpenAI rejected your API key. Reconnect OpenAI in Settings"},
-	openai.OutcomePermissionDenied: {http.StatusBadGateway, "openai_permission_denied", "Your OpenAI key is not allowed to transcribe audio"},
-	openai.OutcomeRateLimited:      {http.StatusBadGateway, "openai_rate_limited", "OpenAI rate limit reached; wait and try again"},
-	openai.OutcomeQuotaExceeded:    {http.StatusBadGateway, "openai_quota_exceeded", "Your OpenAI quota or billing limit is exhausted"},
-	openai.OutcomeAudioTooLarge:    {http.StatusRequestEntityTooLarge, "audio_too_large", "The recording is too large for OpenAI"},
-	openai.OutcomeTimeout:          errTranscriptionTimeout,
-	openai.OutcomeUnavailable:      errTranscriptionTimeout,
+// session, so no OpenAI outcome maps to either. The message is the fact from
+// openai.FailureFact, shared with the chat bots, and the web's own remedy.
+var openAIFailureCodes = map[openai.Outcome]struct {
+	status       int
+	code, remedy string
+}{
+	openai.OutcomeKeyRejected:      {http.StatusBadGateway, "openai_key_rejected", ". Reconnect OpenAI in Settings"},
+	openai.OutcomePermissionDenied: {http.StatusBadGateway, "openai_permission_denied", ""},
+	openai.OutcomeRateLimited:      {http.StatusBadGateway, "openai_rate_limited", "; wait and try again"},
+	openai.OutcomeQuotaExceeded:    {http.StatusBadGateway, "openai_quota_exceeded", ""},
+	openai.OutcomeAudioTooLarge:    {http.StatusRequestEntityTooLarge, "audio_too_large", ""},
+	openai.OutcomeTimeout:          {http.StatusBadGateway, "transcription_timeout", "; try again"},
+	openai.OutcomeUnavailable:      {http.StatusBadGateway, "transcription_timeout", "; try again"},
 }
 
 func transcriptionFailure(err error) *apiFailure {
-	var failure *openai.Error
-	if errors.As(err, &failure) {
-		if mapped, ok := openAIFailures[failure.Outcome]; ok {
-			return mapped
-		}
+	outcome, fact := openai.FailureFact(err)
+	if mapped, ok := openAIFailureCodes[outcome]; ok && fact != "" {
+		return &apiFailure{mapped.status, mapped.code, fact + mapped.remedy}
 	}
 	return errTranscriptionFailed
 }
@@ -63,13 +64,4 @@ func keyCheckFailure(r *http.Request, err error) *apiFailure {
 	}
 	logRequestError(r, "check OpenAI key", err)
 	return errOpenAICheckFailed
-}
-
-func hasVisibleText(text string) bool {
-	for _, r := range text {
-		if r > ' ' && r != 0x7f {
-			return true
-		}
-	}
-	return false
 }

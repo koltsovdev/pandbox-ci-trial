@@ -241,13 +241,18 @@ func TestOpenAgentFailuresSurviveProductionGELF(t *testing.T) {
 					t.Fatalf("%s=%v want=%v event=%v", key, event[key], want, event)
 				}
 			}
-			if event["_error_type"] == nil || event["_cause_1_error_type"] == nil {
+			var chain struct{ Causes []map[string]any }
+			packed, _ := event["_cause_chain"].(string)
+			if err := json.Unmarshal([]byte(packed), &chain); err != nil {
+				t.Fatalf("invalid GELF cause_chain: %v", err)
+			}
+			if event["_error_type"] == nil || len(chain.Causes) < 2 || chain.Causes[1]["error_type"] == nil {
 				t.Fatal("concrete cause types missing")
 			}
 			if test.name == "create_and_inspect" {
 				found := false
-				for key, value := range event {
-					if strings.HasSuffix(key, "_failure_operation") && value == "docker_container_inspect" {
+				for _, cause := range chain.Causes {
+					if cause["failure_operation"] == "docker_container_inspect" {
 						found = true
 					}
 				}

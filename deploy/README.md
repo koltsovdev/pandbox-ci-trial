@@ -97,6 +97,29 @@ Workspace files, ordinary sandbox HOME and sidecar volumes are outside the
 copy. After restore their files may be newer than the records in Mongo or
 already gone. Save important workspace files separately before updating.
 
+### Upgrade to shared tool volumes
+
+Profile preparation now installs and verifies each tool version in a shared
+Docker volume. Sandboxes mount their selected versions read-only. A profile
+keeps serving its last verified workspace image while its first tool volumes
+prepare, provided the image uses the previous release's build contract. A
+legacy image under another contract waits for its tool volumes. A legacy profile
+without a publication stamp prepares its tools again on upgrade. A fresh Codex
+sign-in waits for the Default profile to publish its tools.
+
+Keep the old workspace images through the rollback window. This release
+retains them while a saved legacy profile, sandbox or sign-in references them.
+It also keeps the previous preparation builder and its cache. The former
+BuildKit garbage collection setting targeted 8 GB. A build still running at
+upgrade is drained before the new Worker uses the preparation slot.
+
+Use the saved backup to restore the previous public release. If the previous
+executables run against the newer database, unchanged profiles can still use
+their previous images. The previous Worker prepares edited or new profiles
+again before they can start new sandboxes. A running sandbox created with tool
+volumes can keep running, but the previous Manager cannot recreate it. A fresh
+Codex sign-in may also need to prepare its legacy tool image again.
+
 ### Public release notices
 
 On a signed public installation with a stable version, the Manager checks for
@@ -155,5 +178,7 @@ This replaces the permanent password and signs out the owner's browser sessions.
   pools keep their allocations.
 - Keep the installation's state directory and encryption key together in
   backups. See [Security](../SECURITY.md).
-- Workspace preparation stages two local input archives of up to 6 GiB each.
-  Allow additional space for build outputs and the Docker build cache.
+- Allow Docker storage for the sandbox base, the selected tool versions and
+  pinned service images. **Storage** counts each shared tool volume once.
+  During the rollback window, include the retained workspace images and
+  BuildKit cache in capacity planning.

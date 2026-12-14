@@ -48,9 +48,10 @@ func TestSessionFreezesAPIGrantsAndRefreshesDocumentationOnly(t *testing.T) {
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
 	service.SetAPIConnections(connections)
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(time.Hour)}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(time.Hour)}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "profile", OwnerID: "owner", Revision: 1, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectLatest}}}, Services: []environment.ServiceChoice{}}, Ready: &resolution, Desired: &resolution, APIConnectionIDs: []string{a, deleted}}}
+	profiles.profile.PublishedDefinition = profiles.profile.Definition.PublicationDefinition()
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "first", ProfileID: "profile", ProfileRevision: 1}
 	first, err := service.Create(t.Context(), request)
