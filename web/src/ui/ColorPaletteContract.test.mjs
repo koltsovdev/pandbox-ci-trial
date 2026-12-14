@@ -6,11 +6,6 @@ import { expect, test } from "vitest";
 
 const root = new URL("../", import.meta.url);
 const palette = "color-palette.css";
-const serviceArtwork = new Set([
-  "features/integrations/service-icons/gitlab.svg",
-  "features/integrations/service-icons/github.svg",
-  "features/integrations/service-icons/mattermost.svg",
-]);
 const hex = /#(?:[a-f\d]{8}|[a-f\d]{6}|[a-f\d]{4}|[a-f\d]{3})(?![\w-])/i;
 const colorFunction = /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i;
 const colorProperty = /^(?:c|bg|color|.*Color|background|border|outline|.*Shadow|fill|stroke|stop-color|stopColor)$/;
@@ -29,7 +24,7 @@ function namedColor(value) {
 }
 
 function violations(path, source) {
-  if (path === palette || serviceArtwork.has(path)) return [];
+  if (path === palette) return [];
   const errors = [];
   const reject = (value) => errors.push(`${path}: ${value}`);
   if (path.endsWith(".css")) {

@@ -129,3 +129,43 @@ func TestObserveServiceReadyStillDecidesOnTheExitCodeOnly(t *testing.T) {
 		}
 	}
 }
+
+// First start tells a container awaiting its first start from one whose
+// process exited after it started: only the first is started.
+func TestObserveServiceStartStartsOnlyAContainerThatNeverStarted(t *testing.T) {
+	starts := func(engine *diagnosisEngine) int {
+		count := 0
+		for _, event := range engine.containerEvents {
+			if event == "start" {
+				count++
+			}
+		}
+		return count
+	}
+	created := &diagnosisEngine{state: containertypes.State{Status: containertypes.StateCreated}}
+	runtime, spec := diagnosisFixture(created)
+	observed, err := runtime.ObserveServiceStart(context.Background(), spec)
+	if err != nil || observed.Ready || observed.Exited || starts(created) != 1 || observed.ObservedAt.IsZero() {
+		t.Fatalf("created: %+v err=%v starts=%d", observed, err, starts(created))
+	}
+	exited := &diagnosisEngine{state: containertypes.State{Status: containertypes.StateExited, ExitCode: 1}}
+	runtime, spec = diagnosisFixture(exited)
+	observed, err = runtime.ObserveServiceStart(context.Background(), spec)
+	if err != nil || !observed.Exited || observed.ExitCode != 1 || observed.Ready || starts(exited) != 0 || exited.execs != 0 {
+		t.Fatalf("exited: %+v err=%v starts=%d execs=%d", observed, err, starts(exited), exited.execs)
+	}
+	for _, exit := range []int{0, 1} {
+		running := &diagnosisEngine{state: containertypes.State{Status: containertypes.StateRunning, Running: true}, checkExit: exit}
+		runtime, spec = diagnosisFixture(running)
+		observed, err = runtime.ObserveServiceStart(context.Background(), spec)
+		if err != nil || observed.Ready != (exit == 0) || observed.Exited || starts(running) != 0 {
+			t.Fatalf("running, readiness exit %d: %+v err=%v", exit, observed, err)
+		}
+	}
+	// The recovery path still restarts an exited service on observation.
+	restarted := &diagnosisEngine{state: containertypes.State{Status: containertypes.StateExited, ExitCode: 1}}
+	runtime, spec = diagnosisFixture(restarted)
+	if result, err := runtime.ObserveServiceReady(context.Background(), spec); err != nil || result.Outcome != appRuntime.OutcomePending || starts(restarted) != 1 {
+		t.Fatalf("recovery observation: %+v err=%v starts=%d", result, err, starts(restarted))
+	}
+}

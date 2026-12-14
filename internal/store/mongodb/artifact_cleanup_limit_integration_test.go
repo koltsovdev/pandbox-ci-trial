@@ -4,6 +4,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -13,11 +14,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget covers the
+// TestArtifactCleanupBlocksTerminally covers the
 // production shape: a failed artifact with an unresolved attempt and a huge
-// historic cleanup counter becomes terminal, leaves the cleanup queue and can
-// still be retried explicitly.
-func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
+// historic cleanup counter becomes terminal and leaves the cleanup queue.
+func TestArtifactCleanupBlocksTerminally(t *testing.T) {
 	baseURI := os.Getenv("MONGO_TEST_URI")
 	if baseURI == "" {
 		if os.Getenv("REQUIRE_MONGO") == "1" {
@@ -39,7 +39,7 @@ func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
 	if _, _, err := store.EnsureArtifact(ctx, artifact, 2); err != nil {
 		t.Fatal(err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("claim=%t %v", ok, err)
 	}
@@ -73,12 +73,8 @@ func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
 	if deferred, err := store.DeferArtifactCleanup(ctx, key, claimed.Generation, 49_601, time.Second, "late"); err != nil || deferred {
 		t.Fatalf("late defer resurrected blocked cleanup: %t %v", deferred, err)
 	}
-	retried, err := store.RetryArtifact(ctx, key, claimed.Generation, "retry-after-block", 2)
-	if err != nil {
-		t.Fatalf("retry after blocked cleanup: %v", err)
-	}
-	if retried.Status != tools.ArtifactQueued || retried.CleanupBlocked || retried.CleanupBlockedAt != nil || retried.CleanupAttempts != 0 || retried.CleanupFailure != "" || retried.Attempt != nil {
-		t.Fatalf("retry kept cleanup state: %+v", retried)
+	if _, err := store.RetryArtifact(ctx, key, claimed.Generation, "retry-after-block", 2); !errors.Is(err, tools.ErrLegacyImageRetry) {
+		t.Fatalf("blocked legacy cleanup became fresh image work: %v", err)
 	}
 }
 
@@ -105,7 +101,7 @@ func TestArtifactCleanupCompletionClosesAttempt(t *testing.T) {
 		if _, _, err := store.EnsureArtifact(ctx, artifact, 4); err != nil {
 			t.Fatal(err)
 		}
-		claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
+		claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker", time.Minute)
 		if err != nil || !ok || claimed.BuildKey != key {
 			t.Fatalf("claim=%+v %t %v", claimed, ok, err)
 		}

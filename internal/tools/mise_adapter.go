@@ -91,16 +91,16 @@ func (m MiseAdapter) Registry(ctx context.Context) ([]MiseRegistryEntry, error) 
 	return entries, nil
 }
 
-// mise hides releases younger than its minimum_release_age (24 h) from both
-// ls-remote and latest. Claude Code lists every release, so the owner can pick
-// a young release as an exact version; its Latest stays gated because the
-// latest call keeps the default. Every other backend stays gated: the first
-// stable releases of the Codex and glab lists are prebuilt automatically.
-const claudeCodeBackend = "npm:@anthropic-ai/claude-code"
+// Allow an exact Codex or Claude Code selection before the default 24-hour
+// release age. The separate latest command keeps mise's default age.
+const (
+	claudeCodeBackend = "npm:@anthropic-ai/claude-code"
+	codexBackend      = "npm:@openai/codex"
+)
 
 func miseListArgs(backend string) []string {
 	args := []string{"ls-remote", "--json", "--no-versions-host"}
-	if backend == claudeCodeBackend {
+	if backend == claudeCodeBackend || backend == codexBackend {
 		args = append(args, "--minimum-release-age", "0s")
 	}
 	return append(args, backend)
@@ -123,7 +123,7 @@ func preferredMiseBackend(id string, backends []string) (backend, reason string)
 	}
 	if id == "codex" {
 		for _, candidate := range backends {
-			if candidate == "npm:@openai/codex" {
+			if candidate == codexBackend {
 				return candidate, ""
 			}
 		}

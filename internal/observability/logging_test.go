@@ -7,18 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-
-	"github.com/koltsovdev/pandbox/internal/config"
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/config"
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	gelf "gopkg.in/Graylog2/go-gelf.v2/gelf"
 )
 
@@ -95,6 +96,82 @@ func TestLoggingActualGELFAndLocalFields(t *testing.T) {
 	_ = receiver.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
 	if _, _, err := receiver.ReadFromUDP(make([]byte, 2048)); err == nil {
 		t.Fatal("default info level exported an extra debug GELF record")
+	}
+}
+
+func TestLoggingPacksCausesInGELFAndStdout(t *testing.T) {
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	var local bytes.Buffer
+	logger, exporter, err := NewLogging(LoggingConfig{Address: receiver.LocalAddr().String(), Component: "manager"}, &local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	failure := &diagnostics.OperationError{
+		Operation: "docker_exec_create", Reason: "exec_create_failed", Duration: 15 * time.Millisecond,
+		Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED},
+		Attrs: []slog.Attr{slog.Int("docker_http_status", 503),
+			slog.Group("request", slog.String("api_token", "PRIVATE_CANARY"))},
+	}
+	logger.Warn("Docker bridge failed", "error", failure)
+	wire := receiveGELF(t, receiver)
+	packed, _ := wire["_cause_chain"].(string)
+	var chain struct{ Causes []map[string]any }
+	if err := json.Unmarshal([]byte(packed), &chain); err != nil {
+		t.Fatalf("invalid GELF cause_chain: %v", err)
+	}
+	if len(chain.Causes) != 2 || chain.Causes[0]["docker_http_status"] != float64(503) ||
+		chain.Causes[0]["syscall"] != "connect" || chain.Causes[1]["error_type"] != "syscall.Errno" ||
+		wire["_failure_operation"] != "docker_exec_create" ||
+		wire["_error_code"] != "ECONNREFUSED" {
+		t.Fatalf("GELF cause metadata lost: %v", wire)
+	}
+	var stdout map[string]any
+	if err := json.Unmarshal(local.Bytes(), &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if stdout["cause_chain"] != packed || strings.Contains(packed, "PRIVATE_CANARY") ||
+		strings.Contains(local.String(), "PRIVATE_CANARY") {
+		t.Fatalf("packed causes did not survive redaction: %v", wire)
+	}
+	for key := range wire {
+		if strings.HasPrefix(key, "_cause_") && key != "_cause_code" && key != "_cause_chain" {
+			t.Fatalf("unexpected GELF field %q", key)
+		}
+	}
+	raw, _ := json.Marshal(wire)
+	t.Logf("GELF %s", raw)
+}
+
+func TestGELFTransportDiagnosticsStampUDPAtWrite(t *testing.T) {
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	logger, exporter, err := NewLogging(LoggingConfig{Address: receiver.LocalAddr().String()}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+
+	logger.Info("Unmarked record", "top_cpu_count", 1)
+	if event := receiveGELF(t, receiver); event["_exported_at"] != nil {
+		t.Fatalf("unmarked UDP event was stamped: %v", event["_exported_at"])
+	}
+
+	start := time.Now()
+	ctx := WithGELFTransportDiagnostics(t.Context())
+	logger.InfoContext(ctx, "Marked record")
+	event := receiveGELF(t, receiver)
+	stamp, _ := event["_exported_at"].(string)
+	exportedAt, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil || exportedAt.Before(start) || exportedAt.After(time.Now()) {
+		t.Fatalf("UDP export timestamp = %q, want time of write", stamp)
 	}
 }
 

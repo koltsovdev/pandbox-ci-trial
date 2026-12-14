@@ -19,3 +19,7 @@ export function Checkbox({ label, indeterminate = false, className, ...props }: 
     </label>
   );
 }
+
+export function CheckboxMark({ checked }: { checked: boolean }) {
+  return <span className="form-checkbox-mark" aria-hidden="true" data-checked={checked || undefined} />;
+}

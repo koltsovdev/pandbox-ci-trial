@@ -202,18 +202,18 @@ func TestPeerDecisionsBehindAPartialLineSurviveARestart(t *testing.T) {
 	// the runner is still saving.
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, "claude", "codex")
-		h.setSettings(func(s *Settings) { s.MessagesPerMinute = 120 })
 		primaryID := h.executionOf(Primary)
 		h.executions.push(primaryID, "stdout", `{"type":"system",`)
 		requests := maxPeerOutcomes + 1
 		// In waves inside the recipient's inbox bound: each is delivered first.
-		const wave = 16
+		const wave = messagesPerMinute
 		for start := 0; start < requests; start += wave {
 			for i := start; i < min(start+wave, requests); i++ {
 				h.executions.sendToPeer(primaryID, fmt.Sprintf("req-%d", i), fmt.Sprintf("message %d", i))
 			}
 			delivered := min(start+wave, maxPeerOutcomes)
 			h.eventually(fmt.Sprintf("%d delivered", delivered), func() bool { return len(h.eventsOf(EventMessageDelivered)) == delivered })
+			h.clock.Add(peerRateWindow + time.Second)
 		}
 		h.eventually("every request answered", func() bool { return len(h.executions.process(primaryID).replies) == requests })
 		h.eventually("decisions saved", func() bool { return len(h.stored().View(Primary).PeerOutcomes) == maxPeerOutcomes })

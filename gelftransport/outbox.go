@@ -47,6 +47,33 @@ type Outbox struct {
 	report        func(string)
 	syncDirectory func(string) error
 	turn          sync.Mutex // orders this outbox's own lease holders
+	syncMu        sync.Mutex
+	syncStats     SyncStats
+}
+
+// SyncStats counts completed filesystem Sync calls by this exporter process.
+type SyncStats struct {
+	Calls uint64
+	Total time.Duration
+	Max   time.Duration
+}
+
+func (o *Outbox) SyncStats() SyncStats {
+	o.syncMu.Lock()
+	defer o.syncMu.Unlock()
+	return o.syncStats
+}
+
+func (o *Outbox) syncFile(f *os.File) error {
+	started := time.Now()
+	err := f.Sync()
+	elapsed := time.Since(started)
+	o.syncMu.Lock()
+	o.syncStats.Calls++
+	o.syncStats.Total += elapsed
+	o.syncStats.Max = max(o.syncStats.Max, elapsed)
+	o.syncMu.Unlock()
+	return err
 }
 
 func NewHTTPOutbox(dir, endpoint string, limit int64, report func(string), namespaces ...string) (*Outbox, error) {
@@ -229,7 +256,7 @@ func (o *Outbox) store(r appendRequest) error {
 					continue
 				}
 				gap := diagnosticGap(old)
-				if err := replaceOutboxFile(o.dir, oldPath, gap); err != nil {
+				if err := o.replaceOutboxFile(oldPath, gap); err != nil {
 					return err
 				}
 				used -= int64(len(old) - len(gap))
@@ -247,7 +274,7 @@ func (o *Outbox) store(r appendRequest) error {
 		}
 		defer os.Remove(temporary.Name())
 		if _, err = temporary.Write(r.data); err == nil {
-			err = temporary.Sync()
+			err = o.syncFile(temporary)
 		}
 		closeErr := temporary.Close()
 		if err != nil {
@@ -266,16 +293,16 @@ func (o *Outbox) confirmDirectory() error {
 	if o.syncDirectory != nil {
 		return o.syncDirectory(o.dir)
 	}
-	return syncLogDirectory(o.dir)
+	return syncLogDirectory(o.dir, o.syncFile)
 }
 
-func syncLogDirectory(dir string) error {
+func syncLogDirectory(dir string, syncFile func(*os.File) error) error {
 	f, e := os.Open(dir)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	return f.Sync()
+	return syncFile(f)
 }
 func (o *Outbox) sendOne(ctx context.Context, path string) error {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -420,15 +447,15 @@ func readOutboxFile(path string) ([]byte, error) {
 	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, 64<<10+1))
 }
-func replaceOutboxFile(dir, path string, raw []byte) error {
-	f, err := os.CreateTemp(dir, ".append-")
+func (o *Outbox) replaceOutboxFile(path string, raw []byte) error {
+	f, err := os.CreateTemp(o.dir, ".append-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(raw)
 	if err == nil {
-		err = f.Sync()
+		err = o.syncFile(f)
 	}
 	closed := f.Close()
 	if err != nil {
@@ -440,5 +467,5 @@ func replaceOutboxFile(dir, path string, raw []byte) error {
 	if err = os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	return syncLogDirectory(dir)
+	return o.confirmDirectory()
 }

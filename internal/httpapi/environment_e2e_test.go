@@ -5,10 +5,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/coder/websocket"
 	terminalDomain "github.com/koltsovdev/pandbox/internal/terminal"
@@ -16,8 +13,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,9 +28,9 @@ import (
 	dockerRuntime "github.com/koltsovdev/pandbox/internal/runtime/docker"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/store/mongodb"
-	"github.com/koltsovdev/pandbox/internal/testutil/preparationmeasurement"
 	"github.com/koltsovdev/pandbox/internal/tools"
 	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/mount"
 	systemtypes "github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
 	"golang.org/x/mod/semver"
@@ -42,7 +39,7 @@ import (
 // The environment family calls this after setting up the same HTTP, Mongo, worker,
 // controller, and Docker boundaries as the API family. It deliberately ends
 // before the API family's long Codex login/browser journey.
-func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, token, ownerCookie string, store *mongodb.Store, sessions *session.Service, runtime *dockerRuntime.Runtime, worker *tools.Worker, probeSocket string, definition environment.Definition, gitFixture privateGitFixture, manager *installation.Manager, measurement preparationmeasurement.Observer, probes *measuredProbeSessions, limitCollector *resources.Service) {
+func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, token, ownerCookie string, store *mongodb.Store, sessions *session.Service, runtime *dockerRuntime.Runtime, worker *tools.Worker, definition environment.Definition, gitFixture privateGitFixture, manager *installation.Manager, limitCollector *resources.Service, imageOutage *serviceImageOutageProxy) {
 	t.Helper()
 	if !t.Run("service_subnet_independent_info", TestEnvironmentServiceSubnetReceiptDistinguishesUnknownFromIneligible) {
 		t.FailNow()
@@ -84,10 +81,13 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 		t.Fatalf("service subnet proof succeeded on an ineligible Engine %q with %s pools", version, pools)
 	}
 	extended := os.Getenv("PANDBOX_CI_EXTENDED") == "1"
-	sessions.SetEnvironmentProfiles(store, tools.WorkspaceBuildContract())
 	started := time.Now()
 	phase := func(name string) {
 		t.Logf("PANDBOX_ENV_PHASE phase=%s utc=%s elapsed=%s", name, time.Now().UTC().Format(time.RFC3339Nano), time.Since(started).Round(time.Millisecond))
+	}
+	loadProfile := func(id string) (environment.Profile, error) {
+		p, err := store.EnvironmentProfileForAdmission(ctx, "owner", id)
+		return p.PublicAt(time.Now().UTC()), err
 	}
 	var profile environment.Profile
 	var stopWorker context.CancelFunc
@@ -112,7 +112,7 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 			t.Fatalf("read representative Docker Engine capacity: %v", infoErr)
 		}
 		t.Logf("PANDBOX_PREPARATION_ENGINE cpus=%d memory_bytes=%d", info.Info.NCPU, info.Info.MemTotal)
-		phase("legacy-profile-admission")
+		phase("unit-profile-admission")
 		response := apiRequest(t, baseURL, token, http.MethodPost, "/v1/environment-profiles", "", map[string]any{"name": "Chat Wars", "definition": definition}, http.StatusCreated)
 		var created struct {
 			Profile environment.Profile `json:"profile"`
@@ -125,50 +125,32 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 		defer stopWatching()
 		startWorker()
 		deadline := time.Now().Add(7 * time.Minute)
-		lastStage := ""
 		for {
-			profile, err = store.EnvironmentProfile(ctx, "owner", created.Profile.ID)
+			profile, err = loadProfile(created.Profile.ID)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if profile.Desired != nil {
-				if artifact, readErr := store.Artifact(ctx, profile.Desired.WorkspaceBuildKey); readErr == nil && artifact.Stage != lastStage {
-					lastStage = artifact.Stage
-					phase("workspace-" + lastStage)
-				}
 			}
 			if profile.Status == "ready" {
 				break
 			}
 			if profile.Status == "failed" || time.Now().After(deadline) {
-				var status, stage string
-				var attempts, checks int64
-				if profile.Desired != nil {
-					if artifact, artifactErr := store.Artifact(ctx, profile.Desired.WorkspaceBuildKey); artifactErr == nil {
-						if artifact.LastFailure != nil {
-							logEnvironmentBuildFailure(t, artifact.BuildKey, *artifact.LastFailure)
-						}
-						status, stage = string(artifact.Status), artifact.Stage
-						attempts, checks = artifact.ExecutionAttempts, artifact.DependencyChecks
+				current, _ := store.EnvironmentProfile(ctx, "owner", created.Profile.ID)
+				if current.UnitDesired != nil && current.UnitDesired.Composition != nil {
+					units, _ := store.ListToolUnits(ctx, current.UnitDesired.Composition.Keys)
+					for key, unit := range units {
+						t.Logf("unit %s: status=%s", key, unit.Status)
 					}
 				}
-				t.Fatalf("fresh environment profile did not become Ready: status=%s failure=%s artifact_status=%s artifact_stage=%s attempts=%d dependency_checks=%d", profile.Status, profile.Failure, status, stage, attempts, checks)
+				t.Fatalf("fresh environment did not become Ready: status=%s failure=%s", profile.Status, profile.Failure)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
-		if profile.Ready == nil || profile.Ready.LocalImage.Validate() != nil || profile.Ready.WorkspaceImage != profile.Ready.LocalImage.ImageID || len(profile.Ready.Services) != 3 {
-			t.Fatalf("ready publication lacks immutable images: %+v", profile.Ready)
+		if profile.Ready == nil || profile.Ready.Composition == nil || !profile.Ready.Composition.Ready() || len(profile.Ready.Services) != 3 {
+			t.Fatalf("Ready lacks an exact composition and its three services: %+v", profile.Ready)
 		}
-		measurement.AssertWorker(t, "workspace")
-		measurement.AssertWorker(t, "capability")
-		select {
-		case measured := <-probes.samples:
-			if measured.err != nil {
-				t.Fatal(measured.err)
-			}
-			measured.sample.Log(t, "confirmation")
-		case <-time.After(10 * time.Second):
-			t.Fatal("completed profile left no confirmation resource sample")
+		base, err := runtime.ResolveImage(ctx, os.Getenv("PANDBOX_TEST_SANDBOX_IMAGE"))
+		if err != nil || profile.Ready.WorkspaceImage != base {
+			t.Fatalf("composition does not use the exact sandbox base: %s %v", base, err)
 		}
 		for _, manifest := range profile.Ready.Services {
 			if !strings.Contains(manifest.Image, "@sha256:") || !strings.HasPrefix(manifest.PlatformDigest, "sha256:") {
@@ -176,22 +158,22 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 			}
 			t.Logf("environment service evidence: platform=%s id=%s image=%s platform_digest=%s", profile.Ready.Platform, manifest.ID, manifest.Image, manifest.PlatformDigest)
 		}
-		artifact, err := store.Artifact(ctx, profile.Ready.WorkspaceBuildKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logEnvironmentBuildInput(t, "fresh", artifact)
-		evidence, err := tools.ParseArtifactEvidence(artifact.Evidence)
-		if err != nil || evidence.Workspace == nil {
-			t.Fatalf("missing workspace verification: %v", err)
-		}
-		assertEnvironmentDependencyLayers(t, ctx, profile)
-		t.Logf("environment workspace evidence: platform=%s image=%s build_contract=%s profile_digest=%s checks=%+v", profile.Ready.Platform, profile.Ready.WorkspaceImage, profile.Ready.BuildContract, evidence.Workspace.ProfileDigest, evidence.Workspace.Checks)
+		t.Logf("PANDBOX_COMPOSITION_READY base=%s units=%d", base, len(profile.Ready.Composition.Units))
 	}) {
 		t.FailNow()
 	}
-	phase("legacy-profile-ready")
+	phase("unit-profile-ready")
 	publishedProfile := profile
+	// Build this independent profile while the main workspace scenarios run.
+	const node26Version, codexVersion = "26.12.1", "0.172.0"
+	node26Definition := environment.Definition{Tools: []environment.ToolChoice{
+		{ID: "node", Selector: environment.Selector{Kind: environment.SelectExact, Version: node26Version}},
+		{ID: "codex", Selector: environment.Selector{Kind: environment.SelectExact, Version: codexVersion}},
+	}}
+	var node26Created struct {
+		Profile environment.Profile `json:"profile"`
+	}
+	decodeResponse(t, apiRequest(t, baseURL, token, http.MethodPost, "/v1/environment-profiles", "", map[string]any{"name": "Node 26 with Codex", "definition": node26Definition}, http.StatusCreated), &node26Created)
 	// The required API family owns proxy-denial/ambiguous-Create checks.
 	// Keep this current worker alive for the custom toolchain/service bindings.
 	var go116Created struct {
@@ -269,7 +251,7 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 	create := func(t *testing.T, key string) session.Record { return createWithProfile(t, profile, key) }
 	checkWorkspace := func(t *testing.T, record session.Record) {
 		t.Helper()
-		result, runErr := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{Argv: []string{"/bin/sh", "-ceu", `test "$(go version)" = "go version go1.19.13 $(/usr/local/bin/node -p 'process.platform + "/" + (process.arch === "x64" ? "amd64" : process.arch)')"; test "$(node --version)" = v22.23.3; test "$(/usr/local/bin/node --version)" = v22.22.2; case "$(command -v node)" in /opt/pandbox/environment/data/installs/node/22.23.3/bin/node) ;; *) exit 1;; esac; test "$MONGO_URL" = mongodb://mongo:27017/pandbox; test "$DATABASE_URL" = 'postgres://pandbox@postgres:5432/pandbox?sslmode=disable'; test "$REDIS_URL" = redis://redis:6379/0; node -e 'const net=require("net"); Promise.all([["mongo",27017],["postgres",5432],["redis",6379]].map(([host,port])=>new Promise((resolve,reject)=>{const s=net.connect(port,host);s.on("connect",()=>{console.log(host+"-dns-ok");s.end();resolve()});s.on("error",reject)}))).catch(e=>{console.error(e);process.exitCode=1})'`}, WorkingDir: "/workspace/repo", Timeout: 30 * time.Second})
+		result, runErr := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{Argv: []string{"/bin/sh", "-ceu", `test "$(go version)" = "go version go1.19.13 $(/usr/local/bin/node -p 'process.platform + "/" + (process.arch === "x64" ? "amd64" : process.arch)')"; test "$(node --version)" = v22.23.3; test "$(/usr/local/bin/node --version)" = v22.22.2; test "$(command -v node)" = "$1"; test "$MONGO_URL" = mongodb://mongo:27017/pandbox; test "$DATABASE_URL" = 'postgres://pandbox@postgres:5432/pandbox?sslmode=disable'; test "$REDIS_URL" = redis://redis:6379/0; node -e 'const net=require("net"); Promise.all([["mongo",27017],["postgres",5432],["redis",6379]].map(([host,port])=>new Promise((resolve,reject)=>{const s=net.connect(port,host);s.on("connect",()=>{console.log(host+"-dns-ok");s.end();resolve()});s.on("error",reject)}))).catch(e=>{console.error(e);process.exitCode=1})'`, "selected-node", environmentUnitRoot(t, profile, "node") + "/bin/node"}, WorkingDir: "/workspace/repo", Timeout: 30 * time.Second})
 		if runErr != nil || result.ExitCode != 0 || !bytes.Contains(result.Stdout, []byte("mongo-dns-ok")) || !bytes.Contains(result.Stdout, []byte("postgres-dns-ok")) || !bytes.Contains(result.Stdout, []byte("redis-dns-ok")) {
 			t.Fatalf("workspace toolchain and service network: result=%+v err=%v", result, runErr)
 		}
@@ -288,12 +270,53 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 			t.Fatalf("warm setup downloaded another controlled package: cold=%d warm=%d", cold, warm)
 		}
 		t.Run("environment_project_preparation", func(t *testing.T) {
+			wantBrowser := environmentUnitRoot(t, profile, profile.Ready.Browser.ID) + "/browsers"
+			for _, prepared := range []session.Record{first, second} {
+				record, err := store.SessionByID(ctx, prepared.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				project := record.Lifecycle.ProjectPreparation
+				if project == nil {
+					t.Fatal("project preparation is missing")
+				}
+				if !project.ContextConfirmed || project.BrowserPath != wantBrowser {
+					t.Fatalf("mounted browser context confirmed=%t path=%q want=%q", project.ContextConfirmed, project.BrowserPath, wantBrowser)
+				}
+			}
 			runPreparedProjectContract(t, ctx, baseURL, token, first, second, runtime)
 			t.Logf("PANDBOX_PROJECT_PREPARATION_RECEIPT automatic=npm_ci root=/workspace/repo cold_tarballs=%d warm_tarballs=%d image_reused=%t uid=1000", cold, warm-cold, first.SandboxImage == second.SandboxImage)
 		})
 		if first.SandboxImage != second.SandboxImage || first.ContainerID == second.ContainerID {
 			t.Fatalf("workspace image was not reused with distinct runtime identities: %s %s", first.ContainerID, second.ContainerID)
 		}
+		t.Run("environment_units_readonly_mounts", func(t *testing.T) {
+			units := publishedProfile.Ready.FrozenToolUnits()
+			if len(units) == 0 {
+				t.Fatal("no installed units in the published profile")
+			}
+			for _, record := range []session.Record{first, second} {
+				if record.Environment == nil || !reflect.DeepEqual(record.Environment.FrozenToolUnits(), units) {
+					t.Fatal("sandbox did not freeze the published units")
+				}
+				observed, err := engine.ContainerInspect(ctx, record.ContainerID, client.ContainerInspectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, unit := range units {
+					index := slices.IndexFunc(observed.Container.HostConfig.Mounts, func(m mount.Mount) bool {
+						return m.Target == unit.Root()
+					})
+					if index < 0 {
+						t.Fatalf("unit mount missing: %s", unit.Root())
+					}
+					m := observed.Container.HostConfig.Mounts[index]
+					if m.Type != mount.TypeVolume || m.Source != unit.Volume || !m.ReadOnly || m.VolumeOptions == nil || !m.VolumeOptions.NoCopy {
+						t.Fatalf("unit mount is not the exact immutable generation: %+v", m)
+					}
+				}
+			}
+		})
 		checkWorkspace(t, first)
 		checkWorkspace(t, second)
 		t.Run("environment_go119_native_workflow", func(t *testing.T) { runEnvironmentGoCommands(t, ctx, baseURL, token, first, runtime, profile, true) })
@@ -304,7 +327,6 @@ func runEnvironmentProfileDockerE2E(t *testing.T, ctx context.Context, baseURL, 
 			runEnvironmentGoCommands(t, ctx, baseURL, token, second, runtime, profile, false)
 		})
 		t.Run("environment_public_command_contract", func(t *testing.T) { runEnvironmentPublicCommands(t, ctx, baseURL, token, first, runtime, profile) })
-		t.Run("environment_activation_negative_controls", func(t *testing.T) { runEnvironmentActivationNegativeControls(t, ctx, store, profile) })
 		mgoSource := `package main
 import (
  "fmt"
@@ -561,6 +583,40 @@ func main() {
 		}
 		remove(second, "mongo", "postgres", "redis")
 	})
+	t.Run("environment_node26_npm_tool", func(t *testing.T) {
+		deadline := time.Now().Add(2 * time.Minute)
+		var ready environment.Profile
+		for {
+			var readErr error
+			ready, readErr = loadProfile(node26Created.Profile.ID)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if ready.Status == "ready" {
+				break
+			}
+			if ready.Status == "failed" || time.Now().After(deadline) {
+				t.Fatalf("Node 26 with Codex did not become Ready: status=%s failure=%s", ready.Status, ready.Failure)
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if ready.Ready == nil || environmentNodeVersion(ready) != node26Version ||
+			!slices.ContainsFunc(ready.Ready.Tools, func(tool environment.Tool) bool {
+				return tool.ID == "codex" && tool.Version == codexVersion && tool.Backend == "npm:@openai/codex"
+			}) {
+			t.Fatal("workspace did not publish the pinned Node and npm-backed Codex release")
+		}
+		record := createWithProfile(t, ready, "node26-npm-tool")
+		defer remove(record)
+		nodePath := environmentUnitRoot(t, ready, "node") + "/bin/node"
+		result, runErr := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{
+			Argv:       []string{"/bin/sh", "-ceu", `test "$(command -v node)" = "$1"; test "$(codex --version)" = "codex-cli $2"; node --version`, "node26", nodePath, codexVersion},
+			WorkingDir: "/workspace/repo", Timeout: 20 * time.Second,
+		})
+		if runErr != nil || result.ExitCode != 0 || strings.TrimSpace(string(result.Stdout)) != "v"+node26Version {
+			t.Fatalf("Node 26 with Codex could not run the selected Node: result=%+v err=%v", result, runErr)
+		}
+	})
 	// replicaSet proves a one-member Mongo replica set through the production
 	// readiness path: initiation, restart of an initiated set, discovery of the
 	// advertised mongo:27017 member through replicaSet=rs0, and a transaction.
@@ -576,7 +632,7 @@ func main() {
 		deadline := time.Now().Add(60 * time.Second)
 		var replica environment.Profile
 		for {
-			replica, err = store.EnvironmentProfile(ctx, "owner", created.Profile.ID)
+			replica, err = loadProfile(created.Profile.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -584,24 +640,13 @@ func main() {
 				break
 			}
 			if replica.Status == "failed" || time.Now().After(deadline) {
-				if replica.Desired != nil {
-					if a, readErr := store.Artifact(ctx, replica.Desired.WorkspaceBuildKey); readErr == nil {
-						logEnvironmentBuildInput(t, "replica", a)
-						for _, failure := range a.FailureHistory {
-							logEnvironmentBuildFailure(t, a.BuildKey, failure)
-						}
-					}
-				}
 				t.Fatalf("replica-set profile did not become Ready: status=%s failure=%s", replica.Status, replica.Failure)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
-		if replica.Ready != nil {
-			if a, readErr := store.Artifact(ctx, replica.Ready.WorkspaceBuildKey); readErr == nil {
-				logEnvironmentBuildInput(t, "replica", a)
-			}
-		}
-		if replica.Ready == nil || replica.Ready.WorkspaceImage != profile.Ready.WorkspaceImage || replica.Ready.EnvironmentFingerprint == profile.Ready.EnvironmentFingerprint {
+		if replica.Ready == nil || replica.Ready.WorkspaceImage != profile.Ready.WorkspaceImage ||
+			!reflect.DeepEqual(replica.Ready.FrozenToolUnits(), profile.Ready.FrozenToolUnits()) ||
+			replica.Ready.EnvironmentFingerprint == profile.Ready.EnvironmentFingerprint {
 			t.Fatalf("replica-set service did not reuse the frozen workspace with a distinct environment: %+v", replica.Ready)
 		}
 		record := createWithProfile(t, replica, "replica-"+shell)
@@ -620,6 +665,10 @@ func main() {
 	t.Run("environment_mongo_replica_set", func(t *testing.T) {
 		replicaSet(t, currentMongoReplicaVersion, "mongosh")
 	})
+	outcomes := serviceOutcomeStand{ctx: ctx, baseURL: baseURL, token: token, store: store, runtime: runtime, engine: engine,
+		installationID: installationID, info: info.Info, definition: definition, outage: imageOutage, remove: remove, execService: execService}
+	t.Run("environment_service_start_failure", func(t *testing.T) { runServiceStartFailureE2E(t, outcomes) })
+	t.Run("environment_service_image_outage", func(t *testing.T) { runServiceImageOutageE2E(t, outcomes) })
 	t.Run("environment_mongo_replica_set_legacy_shell", func(t *testing.T) {
 		if !extended {
 			t.Skip("extended: Mongo 4.4 replica set through the legacy mongo shell; the current Mongo replica set through mongosh remains required")
@@ -632,7 +681,7 @@ func main() {
 		}
 		deadline := time.Now().Add(2 * time.Minute)
 		for {
-			profile, err = store.EnvironmentProfile(ctx, "owner", go116Created.Profile.ID)
+			profile, err = loadProfile(go116Created.Profile.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -640,11 +689,6 @@ func main() {
 				break
 			}
 			if profile.Status == "failed" || time.Now().After(deadline) {
-				if profile.Desired != nil {
-					if artifact, artifactErr := store.Artifact(ctx, profile.Desired.WorkspaceBuildKey); artifactErr == nil && artifact.LastFailure != nil {
-						logEnvironmentBuildFailure(t, artifact.BuildKey, *artifact.LastFailure)
-					}
-				}
 				t.Fatalf("Go 1.16 profile did not become Ready: status=%s failure=%s", profile.Status, profile.Failure)
 			}
 			time.Sleep(250 * time.Millisecond)
@@ -670,17 +714,7 @@ func main() {
 		if _, inspectErr := engine.ContainerInspect(ctx, record.ContainerID, client.ContainerInspectOptions{}); inspectErr == nil {
 			t.Fatalf("Go 1.16 workspace container remains after deletion: %s", record.ContainerID)
 		}
-		assertEnvironmentDependencyLayers(t, ctx, profile)
 		t.Logf("Go 1.16 workspace evidence: platform=%s image=%s", profile.Ready.Platform, profile.Ready.WorkspaceImage)
-	})
-	t.Run("environment_confirmation_rejects_missing_github_config_directory", func(t *testing.T) {
-		stopWorker()
-		<-workerDone
-		stopWorker = nil
-		runEnvironmentConfirmationNegative(t, ctx, store, engine, probeSocket, publishedProfile)
-	})
-	t.Run("environment_confirmation_pid_cap_keeps_previous_ready", func(t *testing.T) {
-		runEnvironmentConfirmationPIDDenial(t, ctx, store, probeSocket, publishedProfile, probes)
 	})
 	t.Run("workspace_limits_low_cap_playwright", func(t *testing.T) {
 		startWorkspaceLimitInventoryE2E(t, ctx, limitCollector)
@@ -781,46 +815,131 @@ func runEnvironmentPublicCommands(t *testing.T, ctx context.Context, baseURL, to
 	// Keep this synthetic package outside the prepared checkout so the global
 	// resolution negative control cannot pick up legitimate project dependencies.
 	setup := `set -eu
+mark() { printf '%s setup=%s\n' "$(date -u +%FT%T.%3NZ)" "$1"; }
+mark local-package
 mkdir -p /workspace/.pandbox-public-contract/local-package
 cd /workspace/.pandbox-public-contract
 printf '%s' '{"name":"pandbox-local-fixture","version":"1.0.0","bin":{"pandbox-local-fixture":"cli.js"}}' >local-package/package.json
 printf '#!/usr/bin/env node\nconsole.log("npm-local-ok")\n' >local-package/cli.js
 chmod 0755 local-package/cli.js
-npm pack --offline --ignore-scripts /opt/pandbox/environment/browser/node_modules/playwright /opt/pandbox/environment/browser/node_modules/playwright-core
+mark playwright-pack
+npm pack --offline --ignore-scripts "$1/browser/node_modules/playwright" "$1/browser/node_modules/playwright-core"
+mark project-manifest
 node -e 'const fs=require("fs");const version=process.argv[1];fs.writeFileSync("package.json",JSON.stringify({name:"pandbox-project-probe",version:"1.0.0",private:true,dependencies:{playwright:"file:./playwright-"+version+".tgz","playwright-core":"file:./playwright-core-"+version+".tgz","pandbox-local-fixture":"file:./local-package"}}))' ` + version + `
+mark reject-global-import
 if node --input-type=module -e 'await import("playwright")' >/dev/null 2>&1; then echo unexpected-global-import;exit 1;fi
+mark npm-lock
 npm install --package-lock-only --offline --ignore-scripts --no-audit --no-fund
+mark npm-ci
 npm ci --offline --ignore-scripts --no-audit --no-fund
+mark write-probes
 cat > cjs.cjs <<'JS'
-const {chromium}=require('playwright');(async()=>{const b=await chromium.launch({args:['--no-sandbox']});const p=await b.newPage();await p.setContent('<h1>project-cjs-ok</h1>');if(await p.locator('h1').textContent()!=='project-cjs-ok')throw Error('CJS action');await b.close();console.log('project-cjs-ok')})().catch(e=>{console.error(e);process.exitCode=1})
+const mark = phase => console.log(new Date().toISOString() + ' cjs ' + phase);
+process.on('exit', code => mark('exit=' + code));
+mark('require');
+const {chromium} = require('playwright');
+(async () => {
+  mark('launch');
+  const browser = await chromium.launch({args:['--no-sandbox']});
+  mark('page');
+  const page = await browser.newPage();
+  await page.setContent('<h1>project-cjs-ok</h1>');
+  if (await page.locator('h1').textContent() !== 'project-cjs-ok') throw Error('CJS action');
+  mark('close');
+  await browser.close();
+  console.log('project-cjs-ok');
+})().catch(error => { console.error(error); process.exitCode = 1; });
 JS
 cat > esm.mjs <<'JS'
-import {chromium} from 'playwright';const b=await chromium.launch({args:['--no-sandbox']});const p=await b.newPage();await p.setContent('<h1>project-esm-ok</h1>');if(await p.locator('h1').textContent()!=='project-esm-ok')throw Error('ESM action');await b.close();console.log('project-esm-ok');
+import {chromium} from 'playwright';
+const mark = phase => console.log(new Date().toISOString() + ' esm ' + phase);
+process.on('exit', code => mark('exit=' + code));
+mark('launch');
+const browser = await chromium.launch({args:['--no-sandbox']});
+mark('page');
+const page = await browser.newPage();
+await page.setContent('<h1>project-esm-ok</h1>');
+if (await page.locator('h1').textContent() !== 'project-esm-ok') throw Error('ESM action');
+mark('close');
+await browser.close();
+console.log('project-esm-ok');
 JS
+cat > run-node.sh <<'SH'
+#!/bin/bash
+# Give the Node command its own process group so the diagnostic can run
+# before sending any signals to it.
+set -m
+node "$1" &
+child=$!
+diagnose_timeout() {
+  local group
+  printf "%s node-timeout script=%s pid=%s\n" "$(date -u +%FT%T.%3NZ)" "$1" "$child" >&2
+  timeout 1s ps -eo pid,ppid,pgid,etimes,stat,comm --forest >&2 || true
+  group=$(sed -n 's/^0::\(\/.*\)$/\1/p' "/proc/$child/cgroup" 2>/dev/null)
+  for dir in /sys/fs/cgroup /sys/fs/cgroup/workloads; do
+    report_cgroup "$dir"
+  done
+  if [[ -n "$group" && "$group" != / && "$group" != /workloads ]]; then
+    report_cgroup "/sys/fs/cgroup$group"
+  fi
+  kill -KILL -- "-$child" 2>/dev/null || true
+  wait "$child" 2>/dev/null || true
+  exit 124
+}
+report_cgroup() {
+  local file
+  for file in "$1/pids.events" "$1/memory.events"; do
+    printf '%s\n' "$file" >&2
+    cat "$file" >&2 2>/dev/null || printf 'unavailable\n' >&2
+  done
+}
+trap 'diagnose_timeout "$1"' TERM
+wait "$child"
+SH
+cat > page.html <<'HTML'
+<h1>public-browser-ok</h1>
+HTML
 cat > check.sh <<'SH'
 #!/bin/bash
 set -eu
-cd /workspace/.pandbox-public-contract
-test "$(id -u)" = 1000
-test "$TMPDIR" = /workspace/.pandbox-tmp
-test -z "${NODE_PATH-}"
-node --version; npm --version; npx --version
-command -v playwright; playwright --version
-npm exec --offline -- pandbox-local-fixture
-npx --no-install pandbox-local-fixture
-printf '<h1>public-browser-ok</h1>' >page.html
-playwright screenshot --browser=chromium --timeout=10000 "file://$PWD/page.html" screenshot.png
-test -s screenshot.png
-node cjs.cjs
-node esm.mjs
-printf 'public-command-contract-ok\n'
+step() {
+  printf '%s step=%s\n' "$(date -u +%FT%T.%3NZ)" "$1"
+  shift
+  "$@"
+}
+run_node() {
+  local status=0
+  step "node-$1" timeout --foreground --kill-after=3s 20s /bin/bash run-node.sh "$1" || status=$?
+  printf '%s script=%s status=%s\n' "$(date -u +%FT%T.%3NZ)" "$1" "$status"
+  return "$status"
+}
+step workdir cd /workspace/.pandbox-public-contract
+step uid test "$(id -u)" = 1000
+step tmpdir test "$TMPDIR" = /workspace/.pandbox-tmp
+step node-path test -z "${NODE_PATH-}"
+step node-version node --version
+step npm-version npm --version
+step npx-version npx --version
+step playwright-path command -v playwright
+step playwright-version playwright --version
+step npm-exec npm exec --offline -- pandbox-local-fixture
+step npx-local npx --no-install pandbox-local-fixture
+step screenshot playwright screenshot --browser=chromium --timeout=10000 "file://$PWD/page.html" screenshot.png
+step screenshot-written test -s screenshot.png
+cjs_status=0 esm_status=0
+run_node cjs.cjs || cjs_status=$?
+run_node esm.mjs || esm_status=$?
+(( cjs_status == 0 )) || exit "$cjs_status"
+(( esm_status == 0 )) || exit "$esm_status"
+step complete printf 'public-command-contract-ok\n'
 SH
 chmod 0755 check.sh
+mark check
 bash -lc /workspace/.pandbox-public-contract/check.sh
 `
 	t.Logf("PANDBOX_ENV_COMMAND phase=managed-start utc=%s", time.Now().UTC().Format(time.RFC3339Nano))
-	result, err := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{Argv: []string{"/bin/bash", "-ceu", setup}, WorkingDir: "/workspace/repo", Timeout: 90 * time.Second})
-	t.Logf("PANDBOX_ENV_COMMAND phase=managed-complete utc=%s exit=%d", time.Now().UTC().Format(time.RFC3339Nano), result.ExitCode)
+	result, err := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{Argv: []string{"/bin/bash", "-ceu", setup, "browser-unit", environmentUnitRoot(t, profile, profile.Ready.Browser.ID)}, WorkingDir: "/workspace/repo", Timeout: 90 * time.Second})
+	t.Logf("PANDBOX_ENV_COMMAND phase=managed-complete utc=%s status=%s reason=%s exit=%d", time.Now().UTC().Format(time.RFC3339Nano), result.Status, result.Reason, result.ExitCode)
 	if err != nil || result.ExitCode != 0 || !bytes.Contains(result.Stdout, []byte("public-command-contract-ok")) {
 		t.Fatalf("managed public commands: exit=%d stdout=%s stderr=%s err=%v", result.ExitCode, result.Stdout, result.Stderr, err)
 	}
@@ -850,86 +969,19 @@ bash -lc /workspace/.pandbox-public-contract/check.sh
 	t.Logf("environment-public-command-contract: platform=%s image=%s profile_digest=%s node=%s playwright=%s", profile.Ready.Platform, profile.Ready.WorkspaceImage, record.RuntimeProfile.Digest, environmentNodeVersion(profile), version)
 }
 
-func runEnvironmentActivationNegativeControls(t *testing.T, ctx context.Context, store *mongodb.Store, profile environment.Profile) {
+func environmentUnitRoot(t *testing.T, p environment.Profile, id string) string {
 	t.Helper()
-	original, err := store.Artifact(ctx, profile.Ready.WorkspaceBuildKey)
-	if err != nil {
-		t.Fatal(err)
+	units := p.Ready.Composition.Units
+	for i, tool := range p.Ready.Tools {
+		if tool.ID == id {
+			return units[i].Root()
+		}
 	}
-	owner, err := store.InstallationID(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if p.Ready.Browser != nil && p.Ready.Browser.ID == id {
+		return units[len(p.Ready.Tools)].Root()
 	}
-	controls := []string{"broken-npm-layout", "missing-public-browser", "go-cgo-disabled", "current-verification"}
-	for _, control := range controls {
-		t.Run(control, func(t *testing.T) {
-			started := time.Now()
-			directory := t.TempDir()
-			attemptID := fmt.Sprintf("%x", sha256.Sum256([]byte(original.Attempt.ID+"/activation-negative/"+control)))
-			tag := "pandbox-artifact:" + attemptID
-			mutation := `const fs=require('fs');const path='/opt/pandbox/runtime/process-profile.json';const p=JSON.parse(fs.readFileSync(path));`
-			if control == "current-verification" {
-				mutation += `fs.writeFileSync('/opt/pandbox/runtime/workspace-verify.mjs','throw new Error("current verification mutation");\n');`
-			} else if control == "broken-npm-layout" {
-				mutation += `const bin=p.path.split(':').find(p=>p.includes('/installs/node/'));fs.mkdirSync('/opt/pandbox/environment/broken',{recursive:true});fs.symlinkSync(bin+'/npm','/opt/pandbox/environment/broken/npm');p.path='/opt/pandbox/environment/broken:'+p.path;`
-			} else if control == "go-cgo-disabled" {
-				mutation += `p.environment.CGO_ENABLED="0";`
-			} else {
-				mutation += `p.path=p.path.split(':').filter(p=>!p.includes('/browser/node_modules/.bin')).join(':');`
-			}
-			mutation += `fs.writeFileSync(path,JSON.stringify(p)+'\n');`
-			contents := "FROM " + original.Attempt.Locator + "\nUSER root\nRUN /usr/local/bin/node -e '" + strings.ReplaceAll(mutation, "'", "'\\''") + "'\n"
-			if err := os.WriteFile(filepath.Join(directory, "Dockerfile"), []byte(contents), 0600); err != nil {
-				t.Fatal(err)
-			}
-			fixture := original
-			fixture.Attempt = &tools.MaterializationAttempt{ID: attemptID, Locator: tag, EngineID: original.Attempt.EngineID, Generation: original.Generation, Claimant: original.Claimant}
-			builder := tools.BuildxBuilder{OwnerScope: owner, ImageLabels: ciResourceLabels(t)}
-			_, err := builder.MaterializeLocalImage(ctx, tools.LocalMaterializationRecipe{Artifact: fixture, Directory: directory, Arguments: []string{"--platform", original.Platform}, Inputs: []string{original.Attempt.Locator}})
-			if err != nil {
-				t.Fatalf("negative fixture build: %v", err)
-			}
-			t.Logf("PANDBOX_ENV_NEGATIVE phase=fixture control=%s elapsed=%s", control, time.Since(started).Round(time.Millisecond))
-			defer func() {
-				cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cancel()
-				if out, err := exec.CommandContext(cleanup, "docker", "image", "rm", tag).CombinedOutput(); err != nil {
-					t.Errorf("negative image cleanup: %v %s", err, out)
-				}
-			}()
-			if control == "missing-public-browser" {
-				oldArgs := []string{"run", "--rm", "--name", "pandbox-old-browser-smoke-" + original.BuildKey[:12], "--user", "1000:1000", "--env", "PLAYWRIGHT_BROWSERS_PATH=/opt/pandbox/environment/browsers"}
-				for key, value := range ciResourceLabels(t) {
-					oldArgs = append(oldArgs, "--label", key+"="+value)
-				}
-				oldArgs = append(oldArgs, "--entrypoint", "/usr/local/bin/node", tag, "-e", `const {chromium}=require("/opt/pandbox/environment/browser/node_modules/playwright");(async()=>{const browser=await chromium.launch({args:["--no-sandbox"]});await browser.close();console.log("old-absolute-smoke-pass")})().catch(error=>{console.error(error);process.exitCode=1})`)
-				if out, err := exec.CommandContext(ctx, "docker", oldArgs...).CombinedOutput(); err != nil {
-					t.Fatalf("negative control did not retain usable browser package: %v %s", err, out)
-				}
-			}
-			local := e2eLocalImage(t, ctx, tag)
-			candidate := original
-			candidate.Image = ""
-			candidate.Evidence = ""
-			attempt := *fixture.Attempt
-			attempt.ID = attemptID
-			attempt.Locator = tag
-			attempt.Candidate = &local
-			candidate.Attempt = &attempt
-			image, evidence, err := builder.Build(ctx, candidate)
-			var failure *tools.ClassifiedError
-			expectedCode := "workspace_command_failed"
-			if control == "current-verification" {
-				expectedCode = "workspace_probe_failed"
-			} else if control == "go-cgo-disabled" {
-				expectedCode = "workspace_go_cgo_disabled"
-			}
-			if err == nil || image != "" || evidence != "" || !errors.As(err, &failure) || failure.Code != expectedCode {
-				t.Fatalf("negative control did not block publication: image=%s evidence=%s error=%v", image, evidence, err)
-			}
-			t.Logf("PANDBOX_NEGATIVE_CONTROL_PASS:%s reason=%s elapsed=%s", control, failure.Message, time.Since(started).Round(time.Millisecond))
-		})
-	}
+	t.Fatalf("tool unit %s missing from the frozen composition", id)
+	return ""
 }
 
 func environmentNodeVersion(p environment.Profile) string {
@@ -1015,19 +1067,31 @@ func runEnvironmentGoCommands(t *testing.T, ctx context.Context, baseURL, token 
 	if record.SandboxImage != profile.Ready.WorkspaceImage {
 		t.Fatal("Sandbox did not consume the selected immutable image")
 	}
+	goTool := profile.Ready.Tools[slices.IndexFunc(profile.Ready.Tools, func(tool environment.Tool) bool { return tool.ID == "go" })]
+	contract, err := json.Marshal([]tools.WorkspaceCheck{{ID: "go-native-workflow", Component: "Go", Backend: goTool.Backend, Version: goTool.Version}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	script := `set -eu
- test "$(id -u)" = 1000
-node -e 'const fs=require("fs");const blocks=fs.readFileSync("/var/log/apt/history.log","utf8").split("\n\n");const b=blocks.find(b=>/^Commandline: apt-get install -y --no-install-recommends build-essential$/m.test(b));if(!b)throw Error("Go prerequisite installation receipt missing");const date=k=>Date.parse(b.match(new RegExp("^"+k+": (.+)$","m"))[1].trim().split(/\s+/).join("T")+"Z");const seconds=(date("End-Date")-date("Start-Date"))/1000;if(!Number.isFinite(seconds)||seconds<0)throw Error("Invalid Go prerequisite receipt");console.log("PANDBOX_GO_PREREQUISITES install_seconds="+seconds+" resolution_seconds=1")'
+test "$(id -u)" = 1000
+test "$(dpkg-query -W -f='${db:Status-Status}' build-essential)" = installed
 mkdir -p /workspace/.pandbox-go-contract
- cat >/workspace/.pandbox-go-contract/check.sh <<'GO_CHECK'
+cat >/workspace/.pandbox-go-contract/check.sh <<'GO_CHECK'
 #!/bin/bash
 set -eu
-checks=$(node -e 'const fs=require("fs");console.log(JSON.stringify(JSON.parse(fs.readFileSync("/opt/pandbox/environment/checks.json")).filter(c=>c.id==="go-native-workflow")))')
-node /opt/pandbox/runtime/workspace-verify.mjs "$checks"
+/usr/local/bin/node --input-type=module -e '
+import {loadProcessProfile} from "/opt/pandbox/runtime/process-spec.mjs";
+import {verifyWorkspace} from "/opt/pandbox/runtime/workspace-verify.mjs";
+const [unit, checks] = process.argv.slice(1);
+const profile = await loadProcessProfile("/run/pandbox/tool-profile/process-profile.json");
+const proof = verifyWorkspace(profile, JSON.parse(checks), undefined, unit);
+console.log("PANDBOX_WORKSPACE_VERIFICATION=" + JSON.stringify(proof));
+if (proof.checks.some(check => check.status !== "verified")) process.exit(1);
+' '` + environmentUnitRoot(t, profile, "go") + `' '` + string(contract) + `'
 printf 'go-workspace-command-ok\n'
 GO_CHECK
- chmod 0700 /workspace/.pandbox-go-contract/check.sh
- bash -lc /workspace/.pandbox-go-contract/check.sh
+chmod 0700 /workspace/.pandbox-go-contract/check.sh
+bash -lc /workspace/.pandbox-go-contract/check.sh
 `
 	started := time.Now()
 	result, err := appRuntime.RunManaged(ctx, runtime, record.RuntimeIdentity(), appRuntime.RunRequest{Argv: []string{"/bin/bash", "-ceu", script}, WorkingDir: "/workspace/repo", Timeout: 100 * time.Second})
@@ -1046,34 +1110,6 @@ GO_CHECK
 		t.Fatalf("Go runtime proof differs from frozen profile: %+v", proof)
 	}
 	t.Logf("Go user commands duration=%s stderr=%s", time.Since(started), result.Stderr)
-	t.Logf("Go prerequisite package-install observation: %s", strings.Split(string(result.Stdout), "\n")[0])
-	engine, err := client.New(client.FromEnv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer engine.Close()
-	prepared, err := engine.ImageInspect(ctx, profile.Ready.WorkspaceImage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := engine.ImageInspect(ctx, profile.Ready.BaseImage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	history, err := engine.ImageHistory(ctx, profile.Ready.WorkspaceImage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var prerequisiteBytes int64
-	for _, layer := range history.Items {
-		if strings.Contains(layer.CreatedBy, "apt-get install -y --no-install-recommends build-essential") {
-			prerequisiteBytes += layer.Size
-		}
-	}
-	if prerequisiteBytes <= 0 || prepared.Size <= base.Size {
-		t.Fatal("Go prerequisite image-size evidence is absent")
-	}
-	t.Logf("PANDBOX_GO_IMAGE_SIZE version=%s image_virtual_bytes=%d base_virtual_bytes=%d workspace_virtual_delta_bytes=%d prerequisites_layer_bytes=%d", proof.Checks[0].Version, prepared.Size, base.Size, prepared.Size-base.Size, prerequisiteBytes)
 
 	if terminal {
 		response := apiRequest(t, baseURL, token, http.MethodPost, "/v1/sessions/"+record.ID+"/terminals", "go-terminal", map[string]any{"title": "Go native workflow", "columns": 100, "rows": 30}, http.StatusCreated)
@@ -1105,35 +1141,4 @@ GO_CHECK
 	}
 	t.Logf("PANDBOX_GO_WORKSPACE_PASS version=%s uid=1000 managed=passed terminal=%s race=executed", proof.Checks[0].Version, terminalResult)
 	t.Logf("PANDBOX_GO_WORKSPACE_RECEIPT version=%s uid=1000 managed=passed terminal=%t race=executed image=%s profile_digest=%s", proof.Checks[0].Version, terminal, record.SandboxImage, proof.ProfileDigest)
-}
-
-// Inspect the ordinary worker output: current base and dependency identity must
-// survive materialization without a CI-provided parent or private manifest.
-func assertEnvironmentDependencyLayers(t *testing.T, ctx context.Context, profile environment.Profile) {
-	t.Helper()
-	output, err := exec.CommandContext(ctx, "docker", "image", "inspect", profile.Ready.WorkspaceImage).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var images []struct {
-		ID     string `json:"Id"`
-		Size   int64
-		RootFS struct{ Layers []string }
-		Config struct{ Labels map[string]string }
-	}
-	if err := json.Unmarshal(output, &images); err != nil || len(images) != 1 {
-		t.Fatalf("image inspection failed: %v", err)
-	}
-	current := images[0]
-	if current.Config.Labels["io.pandbox.environment.base-image"] != profile.Ready.BaseImage {
-		t.Fatal("assembly lost the current frozen base")
-	}
-	key := current.Config.Labels["io.pandbox.dependencies.key"]
-	if _, err := hex.DecodeString(key); err != nil || len(key) != 64 || key != strings.ToLower(key) {
-		t.Fatal("ordinary build lost its canonical dependency identity")
-	}
-	if len(current.RootFS.Layers) == 0 {
-		t.Fatal("materialized workspace has no layers")
-	}
-	t.Logf("PANDBOX_DEPENDENCY_ASSEMBLY key=%s image=%s current_bytes=%d layers=%d current_base=%s", key, current.ID, current.Size, len(current.RootFS.Layers), profile.Ready.BaseImage)
 }

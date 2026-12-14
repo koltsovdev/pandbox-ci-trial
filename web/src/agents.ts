@@ -19,3 +19,7 @@ export function canLaunchAgent(status: IntegrationStatus, kind: AgentKind, now =
     return effectiveConnectionState(connection, now) === 'connected';
   return true;
 }
+
+export function agentBadgeURL(kind: AgentKind): string {
+  return `${import.meta.env.BASE_URL}agent-icons/${kind}.png`;
+}

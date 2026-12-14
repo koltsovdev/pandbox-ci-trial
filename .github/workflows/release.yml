@@ -11,13 +11,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ACCEPTANCE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_EVENT_PATH,GITHUB_REF,GITHUB_REF_TYPE,GITHUB_REF_PROTECTED,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_TOKEN,GITHUB_WORKFLOW_REF,GITHUB_WORKFLOW_SHA,RUNNER_ENVIRONMENT,PANDBOX_SIGNED_RECEIPT
+  ACCEPTANCE_ENV: GITHUB_ACTIONS,GITHUB_EVENT_NAME,GITHUB_EVENT_PATH,GITHUB_REF,GITHUB_REF_TYPE,GITHUB_REF_PROTECTED,GITHUB_REPOSITORY,GITHUB_REPOSITORY_ID,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_SHA,GITHUB_TOKEN,GITHUB_WORKFLOW_REF,GITHUB_WORKFLOW_SHA,GITHUB_OUTPUT,RUNNER_ENVIRONMENT,PANDBOX_SIGNED_RECEIPT,PANDBOX_SIGN_ATTEMPT,PANDBOX_PROMOTE_ATTEMPT,PANDBOX_ACCEPTANCE_DEADLINE
 
 jobs:
   native:
     name: Native build and audit (${{ matrix.platform }})
     if: github.repository_id == '1478543302' || github.repository_id == '1479775932'
-    environment: release-audit
     permissions:
       contents: read
       actions: read
@@ -64,7 +63,6 @@ jobs:
       - name: Audit the closure before exposing any build bytes
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PANDBOX_RELEASE_AUDIT_POLICY: ${{ secrets.PANDBOX_RELEASE_AUDIT_POLICY }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           python3 -B .github/release/release_native.py audit --platform "$PLATFORM" \
@@ -96,6 +94,7 @@ jobs:
       actions: read
     outputs:
       receipt_sha256: ${{ steps.signed.outputs.receipt_sha256 }}
+      attempt: ${{ steps.signed.outputs.attempt }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -140,6 +139,8 @@ jobs:
       contents: read
       actions: read
       packages: write
+    outputs:
+      attempt: ${{ steps.proof.outputs.attempt }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -163,8 +164,8 @@ jobs:
           digest-mismatch: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: release-signed-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/receipts/release-signed-${{ github.run_attempt }}
+          name: release-signed-${{ needs.sign.outputs.attempt || github.run_attempt }}
+          path: ${{ runner.temp }}/receipts/release-signed-${{ needs.sign.outputs.attempt || github.run_attempt }}
           digest-mismatch: error
       - name: Prepare the digest-preserving OCI client
         run: |
@@ -173,10 +174,12 @@ jobs:
             sudo apt-get install -y skopeo
           fi
       - name: Verify, promote and read back the staged manifests
+        id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_NATIVE_ADMISSION: ${{ steps.native.outputs.artifacts }}
           PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
         run: |
           python3 -B .github/release/release_workflow.py promote --input "$RUNNER_TEMP/receipts" \
             --work "$RUNNER_TEMP/oci" --output "$RUNNER_TEMP/proof"
@@ -194,6 +197,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      amd64: ${{ steps.proof.outputs.amd64 }}
+      arm64: ${{ steps.proof.outputs.arm64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +213,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
+      - name: Record the acceptance job deadline
+        run: printf 'PANDBOX_ACCEPTANCE_DEADLINE=%s\n' "$(( $(date +%s) + 1470 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref }}
@@ -214,14 +222,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-{signed,promoted}-${{ github.run_attempt }}
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }}}'
           path: ${{ runner.temp }}/receipts
           digest-mismatch: error
       - name: Install exact signed bytes over loopback and pull anonymously
+        id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
           PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
+          PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
         run: |
           sudo --non-interactive --preserve-env="$ACCEPTANCE_ENV" \
             python3 -B .github/release/release_workflow.py smoke --platform "$PLATFORM" \
@@ -232,17 +243,27 @@ jobs:
           name: release-smoke-${{ matrix.artifact }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/proof
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: release-smoke-failure-${{ matrix.artifact }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-failure.json
+          if-no-files-found: ignore
 
   restore:
     name: ARM64 update and restore
     if: github.repository_id == '1478543302'
-    needs: [sign, smoke]
+    needs: [sign, promote, smoke]
     permissions:
       contents: read
       actions: read
+    outputs:
+      attempt: ${{ steps.proof.outputs.attempt }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
+      - name: Record the acceptance job deadline
+        run: printf 'PANDBOX_ACCEPTANCE_DEADLINE=%s\n' "$(( $(date +%s) + 1470 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref }}
@@ -250,13 +271,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-{signed,promoted}-${{ github.run_attempt }}
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }}}'
           path: ${{ runner.temp }}/receipts
           digest-mismatch: error
-      - name: Update the archived v0.1.0 installation and restore its cutoff data
+      - name: Update the archived v0.1.1 installation and restore its cutoff data
+        id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
+          PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
         run: |
           sudo --non-interactive --preserve-env="$ACCEPTANCE_ENV" \
             python3 -B .github/release/release_workflow.py restore \
@@ -267,16 +291,23 @@ jobs:
           name: release-restore-${{ github.run_attempt }}
           path: ${{ runner.temp }}/proof
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: release-restore-failure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/acceptance-failure.json
+          if-no-files-found: ignore
 
   draft:
     name: Create and verify the authenticated draft
     if: github.repository_id == '1478543302'
-    needs: [sign, restore]
+    needs: [sign, promote, smoke, restore]
     permissions:
       contents: write
       actions: read
     outputs:
       proof_sha256: ${{ steps.proof.outputs.proof_sha256 }}
+      attempt: ${{ steps.proof.outputs.attempt }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -287,7 +318,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-{signed,promoted,smoke-*,restore}-${{ github.run_attempt }}
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }},smoke-linux-amd64-${{ needs.smoke.outputs.amd64 }},smoke-linux-arm64-${{ needs.smoke.outputs.arm64 }},restore-${{ needs.restore.outputs.attempt }}}'
           path: ${{ runner.temp }}/receipts
           digest-mismatch: error
       - name: Verify acceptance and create the exact draft
@@ -295,6 +326,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
+          PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
+          PANDBOX_SMOKE_AMD64_ATTEMPT: ${{ needs.smoke.outputs.amd64 }}
+          PANDBOX_SMOKE_ARM64_ATTEMPT: ${{ needs.smoke.outputs.arm64 }}
+          PANDBOX_RESTORE_ATTEMPT: ${{ needs.restore.outputs.attempt }}
         run: |
           python3 -B .github/release/release_workflow.py draft \
             --input "$RUNNER_TEMP/receipts" --output "$RUNNER_TEMP/proof"
@@ -307,11 +343,12 @@ jobs:
   publish:
     name: Publish the verified draft
     if: github.repository_id == '1478543302'
-    needs: [sign, draft]
+    needs: [sign, promote, smoke, restore, draft]
     environment: release-publish
     permissions:
       contents: write
       actions: read
+      packages: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -322,12 +359,18 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-{signed,promoted,smoke-*,restore,draft}-${{ github.run_attempt }}
+          pattern: 'release-{signed-${{ needs.sign.outputs.attempt }},promoted-${{ needs.promote.outputs.attempt }},smoke-linux-amd64-${{ needs.smoke.outputs.amd64 }},smoke-linux-arm64-${{ needs.smoke.outputs.arm64 }},restore-${{ needs.restore.outputs.attempt }},draft-${{ needs.draft.outputs.attempt }}}'
           path: ${{ runner.temp }}/receipts
           digest-mismatch: error
       - name: Recheck accepted assets and publish with anonymous readback
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PANDBOX_SIGNED_RECEIPT: ${{ needs.sign.outputs.receipt_sha256 }}
+          PANDBOX_SIGN_ATTEMPT: ${{ needs.sign.outputs.attempt }}
+          PANDBOX_PROMOTE_ATTEMPT: ${{ needs.promote.outputs.attempt }}
+          PANDBOX_SMOKE_AMD64_ATTEMPT: ${{ needs.smoke.outputs.amd64 }}
+          PANDBOX_SMOKE_ARM64_ATTEMPT: ${{ needs.smoke.outputs.arm64 }}
+          PANDBOX_RESTORE_ATTEMPT: ${{ needs.restore.outputs.attempt }}
+          PANDBOX_DRAFT_ATTEMPT: ${{ needs.draft.outputs.attempt }}
           PANDBOX_DRAFT_PROOF: ${{ needs.draft.outputs.proof_sha256 }}
         run: python3 -B .github/release/release_workflow.py publish --input "$RUNNER_TEMP/receipts"
