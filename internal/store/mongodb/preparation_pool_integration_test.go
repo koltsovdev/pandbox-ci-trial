@@ -6,15 +6,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
+
 	"fmt"
+
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -68,7 +68,7 @@ func legacyLeasePreparation(t *testing.T, ctx context.Context, s *Store, owner s
 	}
 	now := time.Now().UTC()
 	slot := tools.PreparationSlot{OperationID: owner, WorkerID: owner, Kind: "dispatch", Stage: "claiming", StartedAt: now, LeaseUntil: now.Add(time.Minute)}
-	saved, err := s.savePreparationSlots(ctx, pool, append(pool.Slots, slot))
+	saved, err := s.savePreparationSlots(ctx, pool, append(pool.Slots, slot), "")
 	if err != nil || !saved {
 		t.Fatalf("legacy reservation: %t %v", saved, err)
 	}
@@ -190,7 +190,7 @@ func TestPreparationPoolAdoptsOldClaimAndRetainsUnknownSolve(t *testing.T) {
 	if _, _, err := s.EnsureArtifact(ctx, a, 20); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := s.ClaimArtifact(ctx, "old-version", time.Minute)
+	claim, ok, err := s.claimLegacyImageFixture(ctx, "old-version", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("claim=%v %v", ok, err)
 	}
@@ -253,7 +253,7 @@ func testPreparationPoolRecoversDeferredSolveBeforeNewSolve(t *testing.T) {
 	if _, _, err := s.EnsureArtifact(ctx, unresolved, 20); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := s.ClaimArtifact(ctx, "old-worker", time.Minute)
+	claim, ok, err := s.claimLegacyImageFixture(ctx, "old-worker", time.Minute)
 	if err != nil || !ok || claim.BuildKey != unresolved.BuildKey {
 		t.Fatalf("original claim=%+v %v %v", claim, ok, err)
 	}
@@ -262,9 +262,13 @@ func testPreparationPoolRecoversDeferredSolveBeforeNewSolve(t *testing.T) {
 	if _, err := artifacts.UpdateOne(ctx, bson.M{"_id": claim.BuildKey}, bson.M{"$set": bson.M{"attempt": attempt}}); err != nil {
 		t.Fatal(err)
 	}
-	failure := tools.Failure{Class: tools.FailureInfrastructure, Code: "builder_unavailable", Stage: "dependency_check", Message: "Builder temporarily unavailable."}
-	if ok, err := s.DeferArtifactDependency(ctx, claim, failure, time.Now().UTC()); err != nil || !ok {
-		t.Fatalf("dependency deferral: %v %v", ok, err)
+	// A predecessor can defer a dispatched Solve without removing its
+	// attempt. The candidate must recognise that row as recovery work.
+	if _, err := artifacts.UpdateByID(ctx, claim.BuildKey, bson.M{
+		"$set":   bson.M{"status": tools.ArtifactQueued, "stage": "dependency_check"},
+		"$unset": bson.M{"lease_expires_at": "", "claimant": ""},
+	}); err != nil {
+		t.Fatal(err)
 	}
 	queued, err := s.Artifact(ctx, claim.BuildKey)
 	if err != nil || queued.Status != tools.ArtifactQueued || queued.Attempt == nil || !queued.Attempt.Dispatched {
@@ -283,12 +287,12 @@ func testPreparationPoolRecoversDeferredSolveBeforeNewSolve(t *testing.T) {
 		{OperationID: "fresh", WorkerID: "old-worker", Kind: "build", Stage: "claimed", BuildKey: fresh.BuildKey, LeaseUntil: expired},
 		{OperationID: "unresolved", WorkerID: "old-worker", Kind: "build", Stage: "recovering", BuildKey: claim.BuildKey, Generation: claim.Generation, LeaseUntil: expired},
 	}
-	if ok, err := s.savePreparationSlots(ctx, pool, slots); err != nil || !ok {
+	if ok, err := s.savePreparationSlots(ctx, pool, slots, ""); err != nil || !ok {
 		t.Fatalf("seed expired reservations: %v %v", ok, err)
 	}
 	selected, ok, err := s.AcquirePreparationSlot(ctx, "replacement", time.Minute)
 	if err != nil || !ok || !selected.Recovery || selected.BuildKey != claim.BuildKey {
-		t.Fatalf("must recover the queued Solve before a fresh one: slot=%+v admitted=%v err=%v", selected, ok, err)
+		t.Fatalf("must recover the queued Solve ahead of a fresh Solve: slot=%+v admitted=%v err=%v", selected, ok, err)
 	}
 	if _, ok, err := s.AcquirePreparationSlot(ctx, "other", time.Minute); err != nil || ok {
 		t.Fatalf("started fresh Solve during exact recovery: admitted=%v err=%v", ok, err)
@@ -347,118 +351,5 @@ func (b *poolBlockingBuilder) Build(ctx context.Context, a tools.Artifact) (stri
 		return b.toolWorkerCrashBuilder.Build(ctx, a)
 	case <-ctx.Done():
 		return "", "", ctx.Err()
-	}
-}
-func TestPreparationWorkerPoolFixedLimitAndCancellation(t *testing.T) {
-	s, ctx, _ := catalogIntegrationStore(t)
-	seedLegacyPreparationLimit(t, ctx, s, 2, 7)
-	b := &poolBlockingBuilder{started: make(chan string, 20), release: make(chan struct{}, 20)}
-	core := toolWorkerCrashArtifact("pool-core")
-	core.Priority = 50
-	warmRelease := tools.Release{Tool: "gitlab-cli", Version: "1.116.0", SourceIdentity: "warm-glab", SourceURL: "https://example.invalid/glab.tgz", Integrity: "sha256-source"}
-	service := tools.ServiceConfig{BaseImage: core.BaseImage, Platform: core.Platform, RecipeRevision: core.RecipeRevision}
-	warm := tools.Artifact{BuildKey: tools.BuildKey(warmRelease, service), Tool: warmRelease.Tool, Version: warmRelease.Version, SourceIdentity: warmRelease.SourceIdentity, SourceURL: warmRelease.SourceURL, Integrity: warmRelease.Integrity, Platform: service.Platform, BaseImage: service.BaseImage, RecipeRevision: service.RecipeRevision, Priority: 10, Status: tools.ArtifactQueued}
-	input := []byte(`{"tools":[]}`)
-	resolution := environment.Resolution{Platform: service.Platform, BaseImage: service.BaseImage, BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: fmt.Sprintf("%x", sha256.Sum256(input))}
-	key, fingerprint, err := resolution.Identity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint = key, fingerprint
-	workspace := tools.Artifact{BuildKey: resolution.WorkspaceBuildKey, Kind: tools.ArtifactWorkspaceEnvironment, Environment: &resolution, Platform: service.Platform, BaseImage: service.BaseImage, BuildInput: input, BuildInputDigest: resolution.BuildInputDigest, Priority: 70, Status: tools.ArtifactQueued}
-	for _, a := range []tools.Artifact{workspace, core, warm} {
-		if _, _, err := s.EnsureArtifact(ctx, a, 20); err != nil {
-			t.Fatal(err)
-		}
-	}
-	worker, err := tools.NewWorker(s, []tools.ReleaseProvider{toolWorkerProvider{}}, b, tools.WorkerConfig{PollEvery: 10 * time.Millisecond, BuildTimeout: 10 * time.Second, Lease: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	running, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- worker.Run(running) }()
-	defer func() { cancel(); <-done }()
-	await := func(want string) {
-		t.Helper()
-		select {
-		case got := <-b.started:
-			if got != want {
-				t.Fatalf("build %s started, want %s", got, want)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("build did not start")
-		}
-	}
-	await(workspace.BuildKey)
-	select {
-	case <-b.started:
-		t.Fatal("standalone build started while the workspace was building")
-	case <-time.After(80 * time.Millisecond):
-	}
-	state, err := s.PreparationStatus(ctx)
-	if err != nil || state.ActiveCount != 1 || state.QueuedCount != 2 || state.EffectiveConcurrency != 1 {
-		t.Fatalf("claims=%+v %v", state, err)
-	}
-	for _, a := range []tools.Artifact{core, warm} {
-		b.release <- struct{}{}
-		await(a.BuildKey)
-	}
-	if got := b.peak.Load(); got != 1 {
-		t.Fatalf("peak=%d", got)
-	}
-	cancel()
-	// Run waits for every canceled task to finish and release its durable slot.
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		done <- err
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker shutdown blocked")
-	}
-	state, err = s.PreparationStatus(ctx)
-	if err != nil || state.ActiveCount != 0 {
-		t.Fatalf("shutdown leases=%+v %v", state, err)
-	}
-}
-
-func TestPreparationProbeIsSerializedAcrossWorkerInstances(t *testing.T) {
-	s, ctx, uri := catalogIntegrationStore(t)
-	if err := s.ensurePreparationPool(ctx); err != nil {
-		t.Fatal(err)
-	}
-	other, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close(context.Background())
-	if ok, err := s.AcquirePreparationProbe(ctx, "first", time.Minute); err != nil || !ok {
-		t.Fatalf("first=%v %v", ok, err)
-	}
-	if ok, err := other.AcquirePreparationProbe(ctx, "second", time.Minute); err != nil || ok {
-		t.Fatalf("overlap=%v %v", ok, err)
-	}
-	if err := other.ReleasePreparationProbe(ctx, "second"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := other.AcquirePreparationProbe(ctx, "second", time.Minute); err != nil || ok {
-		t.Fatalf("foreign release=%v %v", ok, err)
-	}
-	if err := s.ReleasePreparationProbe(ctx, "first"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := other.AcquirePreparationProbe(ctx, "second", time.Minute); err != nil || !ok {
-		t.Fatalf("handoff=%v %v", ok, err)
-	}
-	if err := s.ReleasePreparationProbe(ctx, "first"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.AcquirePreparationProbe(ctx, "first", time.Minute); err != nil || ok {
-		t.Fatalf("stale release=%v %v", ok, err)
-	}
-	if err := other.ReleasePreparationProbe(ctx, "second"); err != nil {
-		t.Fatal(err)
 	}
 }

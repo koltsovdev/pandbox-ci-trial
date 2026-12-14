@@ -126,6 +126,31 @@ const known: Record<string, Partial<Component>> = {
     purpose: "Browser automation with Chromium",
   },
 };
+// The reason the server gives for a catalog tool that Pandbox cannot
+// install from any of its backends (internal/tools/mise_adapter.go).
+export const backendNotSupported = "backend_not_supported_on_this_platform";
+// An explicit list of the three catalog tools that are also services: their
+// catalog IDs are those services' IDs or catalog aliases today. Their row
+// points to that service; no other row gets a hint.
+const serviceForTool = new Map([
+  ["postgres", "postgres"],
+  ["redis", "redis"],
+  ["mongodb", "mongo"],
+]);
+// unavailableText is what a catalog row says when Pandbox cannot install the
+// component. The API's reason is a code; no code reaches the screen. added
+// holds the profile's component keys, so a hint never asks for a service the
+// profile already has.
+export function unavailableText(item: Component, added: string[] = []): string {
+  if (item.kind !== "tools" || item.unavailable_reason !== backendNotSupported)
+    return "Not available: Pandbox cannot install this component.";
+  const service = serviceForTool.get(item.short);
+  const name = service && known["services:" + service]?.name;
+  if (!name) return "Not available: Pandbox cannot install this tool yet.";
+  return added.includes("services:" + service)
+    ? `Not available: Pandbox cannot install ${item.name} yet. This profile already has the ${name} service.`
+    : `Not available: Pandbox cannot install ${item.name} yet. For a database, search for ${name} and add the service.`;
+}
 export function metadata(
   id: string,
   kind: ComponentKind,

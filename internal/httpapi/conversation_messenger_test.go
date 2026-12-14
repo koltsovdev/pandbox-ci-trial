@@ -52,10 +52,21 @@ func TestMessengerChangeHTTPContract(t *testing.T) {
 		!slices.Equal(f.messengerRequests, [][4]string{{"owner", "p1", "project", "all"}}) {
 		t.Fatalf("change = %d %s, request %v", w.Code, w.Body.String(), f.messengerRequests)
 	}
-	for _, malformed := range []string{`{"mode":"project"}`, `{"mode":"all","expected":null}`, `{"mode":"off","expected":"all"}`, `{"mode":"unknown","expected":"project"}`} {
+	for _, malformed := range []string{`{"mode":"project"}`, `{"mode":"all","expected":null}`, `{"mode":"","expected":"all"}`, `{"mode":"unknown","expected":"project"}`} {
 		if w := pairCall(t, mux, http.MethodPatch, path, malformed, nil); w.Code != 400 || !strings.Contains(w.Body.String(), `"invalid_request"`) || len(f.messengerRequests) != 1 {
 			t.Fatalf("invalid request %s = %d %s", malformed, w.Code, w.Body.String())
 		}
+	}
+	// Off is a position: the messenger is switched off and on again live.
+	f.messengerResult = conversation.MessengerChangeResult{Mode: session.MessengerOff, Changed: true}
+	if w := pairCall(t, mux, http.MethodPatch, path, `{"mode":"off","expected":"all"}`, nil); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"mode":"off","changed":true}` ||
+		!slices.Equal(f.messengerRequests[1:], [][4]string{{"owner", "p1", "off", "all"}}) {
+		t.Fatalf("off = %d %s, requests %v", w.Code, w.Body.String(), f.messengerRequests)
+	}
+	f.messengerResult = conversation.MessengerChangeResult{Mode: session.MessengerProject, Changed: true}
+	if w := pairCall(t, mux, http.MethodPatch, path, `{"mode":"project","expected":"off"}`, nil); w.Code != 200 ||
+		!slices.Equal(f.messengerRequests[2:], [][4]string{{"owner", "p1", "project", "off"}}) {
+		t.Fatalf("on = %d %s, requests %v", w.Code, w.Body.String(), f.messengerRequests)
 	}
 	for _, tc := range []struct {
 		err         error
@@ -64,6 +75,9 @@ func TestMessengerChangeHTTPContract(t *testing.T) {
 	}{
 		{&conversation.SelectionChangeRefusal{Code: "messenger_stale", Message: "The messenger position has changed"}, 409, "messenger_stale", ""},
 		{&conversation.SelectionChangeRefusal{Code: "conversation_stopped", State: "stopped"}, 409, "conversation_stopped", ""},
+		{&conversation.SelectionChangeRefusal{Code: "participant_turn_running", Message: "The participant has a running turn", State: "working"}, 409, "participant_turn_running", ""},
+		{&conversation.SelectionChangeRefusal{Code: "checking_background_work", State: "ready"}, 409, "checking_background_work", "1"},
+		{&conversation.SelectionChangeRefusal{Code: "messenger_sends_pending"}, 409, "messenger_sends_pending", ""},
 		{conversation.ErrNotFound, 404, "not_found", ""},
 		{conversation.ErrUnconfirmed, 503, "conversation_unconfirmed", "2"},
 	} {

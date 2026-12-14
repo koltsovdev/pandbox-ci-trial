@@ -10,6 +10,7 @@ import type { PreparedImageUsage, Statistics, StorageMeasurement, StorageView } 
 const categories = [
   ["sandboxes", "Sandbox data", "Workspace volumes and writable layers, including retained data."],
   ["images", "Prepared images", "Tool and profile images. Shared layers are included in the Engine's image total."],
+  ["tool_units", "Tool installations", "Installed versions shared by sandboxes."],
   ["build_cache", "Build cache", "Cache shared by builds on this Docker Engine."],
   ["database", "Database", "The volume holding Pandbox database data."],
   ["logs", "Logs", "Local diagnostics and container logs where measured."],
@@ -18,6 +19,7 @@ const items: Record<string, string> = {
   writable_layers: "Writable layers", sandbox_volumes: "Sandbox volumes", container_volumes: "Container volumes",
   volumes_of_deleted_sandboxes: "Retained volumes", prepared_images: "Prepared images", sandbox_images: "Sandbox images",
   engine_build_cache: "Engine cache", database_volume: "Database volume", diagnostics: "Diagnostics", container_logs: "Container logs",
+  tool_installations: "Shared tool volumes",
 };
 
 export function DiskAccounting({ latest, storage, onStorageChange }: {

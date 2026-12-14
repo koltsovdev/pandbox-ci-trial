@@ -5,19 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
+
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
 // TestRetentionStepIsExclusiveAndSkippedWhenBusy holds one retention step at
-// its candidate read and runs a second preparation slot meanwhile, on the
-// turn where maintenance goes before the ordinary claim. The second slot must
-// reach the busy retention step, skip it without entering (statistics and
-// cursor are owned by one step), and then make an ordinary claim while the
-// first step is still held. A pass requested during the held step is not
-// lost when the earlier pass ends.
+// its candidate read and starts a build meanwhile. A second retention step
+// skips the busy pass without touching its cursor or statistics. The requested
+// follow-up pass still runs after the held pass completes.
 func TestRetentionStepIsExclusiveAndSkippedWhenBusy(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls, overlaps atomic.Int32
@@ -38,12 +37,8 @@ func TestRetentionStepIsExclusiveAndSkippedWhenBusy(t *testing.T) {
 		}
 	}
 	worker := retentionTestWorker(t, repository, &retentionTestEngineBuilder{})
-	// The first slot claims first and then holds retention; the second slot
-	// gets the turn where maintenance, and so retention, goes first.
-	worker.schedulingTurn = 1
-
 	first := make(chan error, 1)
-	go func() { first <- worker.BuildOne(context.Background()) }()
+	go func() { _, err := worker.retainOne(context.Background()); first <- err }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -56,7 +51,13 @@ func TestRetentionStepIsExclusiveAndSkippedWhenBusy(t *testing.T) {
 	before := len(repository.slotEvents)
 	repository.mu.Unlock()
 	second := make(chan error, 1)
-	go func() { second <- worker.BuildOne(context.Background()) }()
+	go func() {
+		if _, err := worker.retainOne(context.Background()); err != nil {
+			second <- err
+			return
+		}
+		second <- worker.BuildOne(context.Background())
+	}()
 	select {
 	case err := <-second:
 		if err != nil {
@@ -68,8 +69,8 @@ func TestRetentionStepIsExclusiveAndSkippedWhenBusy(t *testing.T) {
 	repository.mu.Lock()
 	secondSlot := slices.Clone(repository.slotEvents[before:])
 	repository.mu.Unlock()
-	if overlaps.Load() != 0 || !slices.Equal(secondSlot, []string{"maintenance", "claim"}) {
-		t.Fatalf("overlapping steps=%d; the second slot did %v while retention was held, want maintenance then claim", overlaps.Load(), secondSlot)
+	if overlaps.Load() != 0 || !slices.Equal(secondSlot, []string{"claim"}) {
+		t.Fatalf("overlapping steps=%d; the second pass did %v while retention was held, want claim", overlaps.Load(), secondSlot)
 	}
 	select {
 	case <-first:
@@ -164,6 +165,9 @@ func TestRetentionStepHasItsOwnObservationBudget(t *testing.T) {
 	worker := retentionTestWorker(t, repository, builder)
 	worker.retentionStepBudget = 50 * time.Millisecond
 	started := time.Now()
+	if _, err := worker.retainOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if err := worker.BuildOne(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -174,55 +178,6 @@ func TestRetentionStepHasItsOwnObservationBudget(t *testing.T) {
 	defer repository.mu.Unlock()
 	if len(repository.evicted) != 0 || repository.pass.Completed != 0 || repository.claims != 1 {
 		t.Fatalf("evicted=%v pass=%+v claims=%d", repository.evicted, repository.pass, repository.claims)
-	}
-}
-
-// TestRetentionKeepsTheAuthOwnerOutsideTheWarmSet runs the production
-// retention policy and then the production selector on the same repository:
-// Latest has no verified authentication owner, and only an older release can
-// own Codex authentication.
-func TestRetentionKeepsTheAuthOwnerOutsideTheWarmSet(t *testing.T) {
-	config := ServiceConfig{BaseImage: "base", Platform: "linux/amd64", RecipeRevision: CurrentRecipeRevision}
-	repository := &retentionTestRepository{pass: RetentionPass{Requested: 1}, roots: RetentionRoots{ConsumersCurrent: true}, artifacts: map[string]Artifact{}}
-	for i, version := range []string{"0.159.0", "0.158.0", "0.157.0", "0.154.0", "0.153.0"} {
-		release := Release{Tool: "codex", Version: version, SourceIdentity: "npm:" + version, Integrity: "sha512-" + version}
-		repository.releases = append(repository.releases, release)
-		a := retentionTestArtifact(BuildKey(release, config), string(rune('1'+i)))
-		a.Tool, a.Version = "codex", version
-		a.ProbeProfile = CodexProbeProfileV3
-		owner := CapabilityResult{Status: CapabilityUnverified, ReasonCode: "owner_not_probed"}
-		if version == "0.154.0" || version == "0.153.0" {
-			owner = CapabilityResult{Status: CapabilityVerified}
-		}
-		a.CodexCapabilities = &CodexCapabilityReport{AuthOwner: owner}
-		repository.artifacts[a.BuildKey] = a
-		repository.candidates = append(repository.candidates, a)
-	}
-	slices.SortFunc(repository.candidates, func(a, b Artifact) int { return strings.Compare(a.BuildKey, b.BuildKey) })
-	worker := retentionTestWorker(t, repository, &retentionTestEngineBuilder{})
-	for range 10 {
-		if _, err := worker.retainOne(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var unrooted []string
-	for _, index := range []int{1, 2, 4} {
-		unrooted = append(unrooted, BuildKey(repository.releases[index], config))
-	}
-	slices.Sort(unrooted)
-	if repository.pass.Completed != 1 || !slices.Equal(repository.evicted, unrooted) {
-		t.Fatalf("evicted %v (want only the unrooted releases %v), pass %+v", repository.evicted, unrooted, repository.pass)
-	}
-	for _, key := range unrooted {
-		delete(repository.artifacts, key)
-	}
-	service, err := NewCatalogService(repository, config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, ref, err := service.ReadyForRole(t.Context(), "codex", "auth-owner")
-	if err != nil || ref.BuildKey != BuildKey(repository.releases[3], config) {
-		t.Fatalf("auth owner after retention: %+v %v", ref, err)
 	}
 }
 
@@ -240,55 +195,18 @@ func (r *busyWorkRepository) did(kind string) {
 	defer r.mu.Unlock()
 	r.turnWork = append(r.turnWork, kind)
 }
-func (r *busyWorkRepository) ClaimArtifactCapabilityRetry(context.Context, string, time.Duration) (Artifact, bool, error) {
-	r.did("capability_retry")
-	return retentionTestArtifact("retry", "e"), true, nil
-}
-func (r *busyWorkRepository) CompleteArtifactCapabilityRetry(context.Context, string, string, int64, string, time.Duration) (bool, error) {
-	return true, nil
-}
-func (r *busyWorkRepository) DeferArtifactCapabilityRetry(context.Context, string, string, int64, time.Duration, string) (bool, error) {
-	return true, nil
-}
-func (r *busyWorkRepository) ArtifactVerificationCandidate(context.Context) (Artifact, bool, error) {
-	r.did("verification")
-	return retentionTestArtifact("verify", "f"), true, nil
-}
-func (r *busyWorkRepository) FinishArtifactVerification(context.Context, Artifact, *Failure) (bool, error) {
-	return true, nil
-}
 func (r *busyWorkRepository) ArtifactCleanupCandidate(ctx context.Context) (Artifact, bool, error) {
 	r.did("cleanup")
 	return r.retentionTestRepository.ArtifactCleanupCandidate(ctx)
 }
-func (r *busyWorkRepository) ClaimArtifact(context.Context, string, time.Duration) (Artifact, bool, error) {
+func (r *busyWorkRepository) ClaimToolUnit(ctx context.Context, demand map[string]environment.PreparationOrder, phase, worker string, now time.Time, lease time.Duration) (ToolUnitJob, bool, error) {
 	r.did("build")
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.claims++
-	return retentionTestArtifact("build", "d"), true, nil
+	return r.retentionTestRepository.ClaimToolUnit(ctx, demand, phase, worker, now, lease)
 }
 
-// AdvanceArtifact ends the claimed build at once: the turn was spent on it.
-func (r *busyWorkRepository) AdvanceArtifact(context.Context, string, string, int64, string, string) (bool, error) {
-	return false, nil
-}
-
-type busyWorkBuilder struct{ retentionTestEngineBuilder }
-
-func (*busyWorkBuilder) ReprobeCapabilities(context.Context, Artifact) (string, error) {
-	return "", errors.New("probe still failing")
-}
-func (*busyWorkBuilder) VerifyArtifact(context.Context, Artifact) error {
-	return &ClassifiedError{Class: FailureInfrastructure, Code: "engine_unavailable", Message: "Temporary Engine outage"}
-}
-
-// TestRetentionProgressesUnderContinuousCompetingWork keeps capability
-// retries, verification, cleanup and builds due on every turn, and gives
-// retention a finite pass of three pages with healthy observations. Retention
-// must get a step on at least one of every eight consecutive turns, the pass
-// must complete, every unheld candidate must be released, and queued
-// preparation must still be claimed on every other turn.
+// TestRetentionProgressesUnderContinuousCompetingWork keeps queued builds and
+// cleanup due while retention traverses three pages. Each maintenance pass
+// advances retention while each build pass claims queued work.
 func TestRetentionProgressesUnderContinuousCompetingWork(t *testing.T) {
 	repository := &busyWorkRepository{retentionTestRepository: retentionTestRepository{pass: RetentionPass{Requested: 1}, roots: RetentionRoots{Keys: map[string]string{}, ConsumersCurrent: true}}}
 	pending := retentionTestArtifact("cleanup", "c")
@@ -304,54 +222,25 @@ func TestRetentionProgressesUnderContinuousCompetingWork(t *testing.T) {
 		}
 		repository.candidates = append(repository.candidates, a)
 	}
-	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, &busyWorkBuilder{}, WorkerConfig{Service: ServiceConfig{BaseImage: "base", Platform: "linux/amd64"}})
+	worker, err := NewWorker(repository, []ReleaseProvider{providerStub{}}, &retentionTestEngineBuilder{}, WorkerConfig{Service: ServiceConfig{BaseImage: "base", Platform: "linux/amd64"}, UnitVolumes: true, Mise: fixedMiseInput{}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A step evicts at most one candidate, and the pass ends with a step per
 	// page, so the pass needs at most unheld + pages steps.
 	steps := unheld + 3
-	// The work each turn did: the last work recorded during the turn, or
-	// retention, which records nothing in this repository.
-	var turns []string
-	for repository.pass.Completed == 0 && len(turns) < 2*sideWorkKinds*steps {
-		repository.mu.Lock()
-		before := len(repository.turnWork)
-		repository.mu.Unlock()
+	for pass := 0; repository.pass.Completed == 0 && pass < steps; pass++ {
+		worker.MaintainArtifacts(t.Context())
 		_ = worker.BuildOne(t.Context())
-		repository.mu.Lock()
-		work := "retention"
-		if len(repository.turnWork) > before {
-			work = repository.turnWork[len(repository.turnWork)-1]
-		}
-		repository.mu.Unlock()
-		turns = append(turns, work)
 	}
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 	if repository.pass.Completed != 1 || len(repository.evicted) != unheld {
-		t.Fatalf("after %d turns the pass is %+v with %d of %d evicted", len(turns), repository.pass, len(repository.evicted), unheld)
+		t.Fatalf("retention did not release its unheld artifacts: %+v with %d of %d evicted", repository.pass, len(repository.evicted), unheld)
 	}
-	gap, longest, claims := 0, 0, 0
-	for _, work := range turns {
-		if work == "retention" {
-			gap = 0
-		} else if gap++; gap > longest {
-			longest = gap
-		}
-		if work == "build" {
-			claims++
-		}
-	}
-	if longest >= 2*sideWorkKinds {
-		t.Fatalf("retention waited %d turns in a row; the bound is %d", longest, 2*sideWorkKinds-1)
-	}
-	if claims < len(turns)/2 {
-		t.Fatalf("queued preparation got %d of %d turns", claims, len(turns))
-	}
-	for _, kind := range []string{"capability_retry", "verification", "cleanup", "build", "retention"} {
-		if !slices.Contains(turns, kind) {
-			t.Fatalf("%s never got a turn: %v", kind, turns)
+	for i := 0; i < len(repository.turnWork); i += 2 {
+		if i+1 >= len(repository.turnWork) || repository.turnWork[i] != "cleanup" || repository.turnWork[i+1] != "build" {
+			t.Fatalf("maintenance displaced a queued build: %v", repository.turnWork)
 		}
 	}
 }

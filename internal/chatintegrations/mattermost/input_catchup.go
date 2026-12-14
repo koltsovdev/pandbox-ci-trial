@@ -10,11 +10,20 @@ import (
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 )
 
-const channelInputPage = 200
-const inputPreparationTimeoutNotice = "Pandbox ran out of time preparing this post. Your post was not sent to the agent."
+const (
+	channelInputPage              = 200
+	inboundRetryAttempts          = 3
+	inputSettlementBudget         = 5 * time.Second
+	inputPreparationTimeoutNotice = "Pandbox ran out of time preparing this post. It was not sent to the agent. Resend it, or upload the files in Pandbox and send your message there."
+)
 
 var errInputPage = errors.New("could not verify a complete Mattermost input page")
 var errInputPositionMoved = errors.New("the Mattermost input position changed")
+
+type inputCatchupFailure struct {
+	generation, operation, reason string
+	status                        int
+}
 
 func (w *worker) newestInputPosition(ctx context.Context, channel string) (InputPosition, error) {
 	list, err := w.client.channelPosts(ctx, channel, "", 1)
@@ -33,11 +42,12 @@ func (w *worker) newestInputPosition(ctx context.Context, channel string) (Input
 func (w *worker) readChannelInput(r *room, event post, store InputPositions) {
 	author := w.boundUser()
 	ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
+	defer cancel()
 	link, err := w.link(ctx, r)
 	generation, generationErr := w.roomGeneration(ctx, r, link)
-	cancel()
 	if errors.Is(err, ErrNoLink) {
-		if event.ID != "" && event.RootID == "" && commandWord(event) == "new" {
+		command := commandWord(event)
+		if event.ID != "" && event.RootID == "" && (command == "new" || w.service.deps.Connections != nil && (command == "connect" || command == "disconnect")) {
 			w.onPost(r, event)
 		}
 		return
@@ -46,17 +56,42 @@ func (w *worker) readChannelInput(r *room, event post, store InputPositions) {
 		return // discovery or the next wake retries from the stored boundary
 	}
 	target := commandTarget{post: post{ChannelID: r.id, UserID: author}, link: link, generation: generation}
-	for delay := time.Second; w.ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
-		err := w.catchUpChannelInput(r, store, target)
-		if err == nil || errors.Is(err, errRoomAccessDenied) || errors.Is(err, delivery.ErrLinkChanged) || !wait(w.ctx, delay) {
-			return
+	err = retryInbound(ctx, func() error { return w.catchUpChannelInput(ctx, r, store, target) })
+	if err == nil {
+		r.inputFailure = inputCatchupFailure{}
+	} else if w.ctx.Err() == nil && !errors.Is(err, errRoomAccessDenied) && !errors.Is(err, delivery.ErrLinkChanged) {
+		operation, reason, status := providerFailure(err)
+		if operation == "" {
+			operation = "catch_up_input"
+		}
+		failure := inputCatchupFailure{generation, operation, reason, status}
+		if failure != r.inputFailure {
+			r.inputFailure = failure
+			w.service.deps.Logger.Warn("Mattermost input catch-up is waiting",
+				"channel", r.id, "operation", operation, "reason_code", reason, "http_status", status)
 		}
 	}
 }
 
-func (w *worker) catchUpChannelInput(r *room, store InputPositions, target commandTarget) error {
-	ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
-	defer cancel()
+func retryInbound(ctx context.Context, run func() error) error {
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := run()
+		var rate delivery.RateLimited
+		rateLimited := errors.As(err, &rate)
+		if attempt == inboundRetryAttempts ||
+			(!postMayHaveSucceeded(err) && !rateLimited && !errors.Is(err, errInputPage)) {
+			return err
+		}
+		if !wait(ctx, max(time.Duration(attempt)*time.Second, rate.RetryAfter)) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (w *worker) catchUpChannelInput(ctx context.Context, r *room, store InputPositions, target commandTarget) error {
 	if err := w.checkCommandTarget(ctx, r, target); err != nil {
 		return err
 	}
@@ -76,9 +111,7 @@ func (w *worker) catchUpChannelInput(r *room, store InputPositions, target comma
 
 	anchor := position.anchor()
 	for {
-		pageCtx, stopPage := context.WithTimeout(w.ctx, inboundTimeout)
-		posts, full, err := w.channelInputPage(pageCtx, r.id, anchor)
-		stopPage()
+		posts, full, err := w.channelInputPage(ctx, r.id, anchor)
 		if err != nil {
 			return err
 		}
@@ -87,7 +120,7 @@ func (w *worker) catchUpChannelInput(r *room, store InputPositions, target comma
 				continue
 			}
 			next := position.advance(source)
-			if err := w.settleChannelPost(r, store, target, position, next, source); err != nil {
+			if err := w.settleChannelPost(ctx, r, store, target, position, next, source); err != nil {
 				return err
 			}
 			*position = next
@@ -136,10 +169,8 @@ func (w *worker) channelInputPage(ctx context.Context, channel, anchor string) (
 	return posts, full, nil
 }
 
-func (w *worker) settleChannelPost(r *room, store InputPositions, target commandTarget,
+func (w *worker) settleChannelPost(ctx context.Context, r *room, store InputPositions, target commandTarget,
 	previous *InputPosition, next InputPosition, source post) error {
-	ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
-	defer cancel()
 	if !w.authorized(target.post.UserID) {
 		return errRoomAccessDenied
 	}
@@ -158,6 +189,17 @@ func (w *worker) settleChannelPost(r *room, store InputPositions, target command
 		return err
 	}
 	command := commandWord(p)
+	if command == "disconnect" && p.RootID == "" && w.service.deps.Connections != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := saveInputPosition(ctx, store, target, previous, next); err != nil {
+			return err
+		}
+		if w.disconnectChat(ctx, r, target) == nil {
+			return delivery.ErrLinkChanged
+		}
+		return nil
+	}
 	if command == "recap" && p.RootID == "" {
 		// Settle the non-idempotent command before applying it. A restart
 		// may lose an interrupted toggle, but will not toggle it back.
@@ -169,12 +211,13 @@ func (w *worker) settleChannelPost(r *room, store InputPositions, target command
 		w.toggleRecap(ctx, r, target.link, target.generation, p.UserID)
 		return nil
 	}
+	var preparation inputPreparationError
 	if priorityCommand(p, command) {
 		for {
 			done, joined := w.startPriorityCommand(r, p, command, &target)
 			select {
-			case <-w.ctx.Done():
-				return w.ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
 			case <-done:
 			}
 			if !joined {
@@ -194,36 +237,48 @@ func (w *worker) settleChannelPost(r *room, store InputPositions, target command
 			if link != target.link {
 				return delivery.ErrLinkChanged
 			}
-			if err := w.deliverRoomPost(ctx, r, target, p); err != nil {
-				var preparation inputPreparationError
-				if !errors.As(err, &preparation) {
-					return err
-				}
-				if err := w.notifyInputPreparationFailure(r, target, preparation); err != nil {
-					return err
-				}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// One admitted attachment post gets its own bounded preparation
+			// time. Earlier backlog work cannot turn it into a refusal.
+			postCtx := ctx
+			if len(p.FileIDs) != 0 {
+				var cancel context.CancelFunc
+				postCtx, cancel = context.WithTimeout(w.ctx, inboundTimeout)
+				defer cancel()
+			}
+			if err := w.deliverRoomPost(postCtx, r, target, p); err != nil && !errors.As(err, &preparation) {
+				return err
 			}
 		}
 	}
 	// A slow send or command must not give its expired preparation budget
 	// to the position CAS.
-	saveCtx, stopSave := context.WithTimeout(w.ctx, inboundTimeout)
+	saveCtx, stopSave := context.WithTimeout(w.ctx, inputSettlementBudget)
 	defer stopSave()
-	return saveInputPosition(saveCtx, store, target, previous, next)
+	if err := saveInputPosition(saveCtx, store, target, previous, next); err != nil {
+		return err
+	}
+	// Commit the decision to skip the input before telling the owner to
+	// resend it. Otherwise a later catch-up could deliver the same input.
+	if preparation.error != nil {
+		w.notifyInputPreparationFailure(r, target, preparation)
+	}
+	return nil
 }
 
-func (w *worker) notifyInputPreparationFailure(r *room, target commandTarget, failure inputPreparationError) error {
-	ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
+func (w *worker) notifyInputPreparationFailure(r *room, target commandTarget, failure inputPreparationError) {
+	ctx, cancel := context.WithTimeout(w.ctx, inputSettlementBudget)
 	defer cancel()
 	if err := w.checkCommandTarget(ctx, r, target); err != nil {
-		return err
+		return
 	}
 	text := attachmentNotice(failure)
 	if errors.Is(failure, context.DeadlineExceeded) {
 		text = inputPreparationTimeoutNotice
 	}
 	w.say(ctx, r.id, text)
-	return nil
 }
 
 func saveInputPosition(ctx context.Context, store InputPositions, target commandTarget, previous *InputPosition, next InputPosition) error {

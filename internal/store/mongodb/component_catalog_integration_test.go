@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
@@ -107,6 +108,25 @@ func TestComponentCatalogRefreshOwnershipAndRecovery(t *testing.T) {
 	}
 	t.Log("component-catalog-ownership: PASS; 16 ensures joined generation 1; one source owner; lease recovered; stale publication rejected")
 }
+func TestCatalogForegroundDemandPrecedesOlderBackground(t *testing.T) {
+	s, ctx, _ := catalogIntegrationStore(t)
+	now := time.Now().UTC()
+	cfg := tools.ServiceConfig{}
+	background, foreground := cfg.ComponentKey("tools", "go"), cfg.ComponentKey("tools", "node")
+	requestCatalog(t, s, ctx, background, tools.CatalogRequest{Action: "ensure"}, now.Add(-time.Second))
+	requestCatalog(t, s, ctx, foreground, tools.CatalogRequest{Action: "ensure", Exact: "22.0.0"}, now)
+	p := environment.Profile{ID: "user-catalog-pick", OwnerID: "owner", Name: "User catalog pick", Active: true,
+		Revision: 1, Status: "preparing", PreparationRequestedAt: now, Definition: environment.Definition{Tools: []environment.ToolChoice{
+			{ID: "node", Selector: environment.Selector{Kind: environment.SelectExact, Version: "22.0.0"}},
+		}}}
+	if _, err := s.profileCollection().InsertOne(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := claimCatalog(t, s, ctx, foreground, "worker", now); got.ID != foreground.StorageID() {
+		t.Fatalf("old background catalog overtook committed user demand: %q", got.Key.ID)
+	}
+}
+
 func TestComponentCatalogPreservesDataAndRetryDeadline(t *testing.T) {
 	s, ctx, uri := catalogIntegrationStore(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -169,8 +189,8 @@ func TestComponentCatalogPreservesDataAndRetryDeadline(t *testing.T) {
 		if state.Refresh.Failures != attempt || len(state.Releases) != 1 {
 			t.Fatalf("budget/snapshot=%+v", state)
 		}
-		if attempt < 3 && state.Refresh.Phase != tools.CatalogRetryWait || attempt == 3 && state.Refresh.Phase != tools.CatalogFailed {
-			t.Fatalf("unbounded phase=%s", state.Refresh.Phase)
+		if state.Refresh.Phase != tools.CatalogRetryWait {
+			t.Fatalf("transient provider outage became terminal: %s", state.Refresh.Phase)
 		}
 		if _, ok, err := restarted.ClaimComponentCatalog(ctx, "early", key.Source, retryNow, time.Minute); err != nil || ok {
 			t.Fatalf("early retry=%v,%v", ok, err)
@@ -252,5 +272,38 @@ func TestComponentCatalogResolutionFreshnessAndIdentity(t *testing.T) {
 	if _, err := s.ReadComponentCatalog(ctx, tools.ServiceConfig{Platform: "linux/arm64"}.ComponentKey("tools", "gitlab-cli")); !errors.Is(err, tools.ErrComponentCatalogAbsent) {
 		t.Fatalf("platform identity reused: %v", err)
 	}
-	t.Log("component-catalog-freshness: PASS; canonical ID shared; platform isolated; original Latest observation retained")
+	keys, err := s.ListPublishedComponentCatalogKeys(ctx, key.Platform, now)
+	if err != nil || len(keys) != 1 || keys[0] != canonical {
+		t.Fatalf("published catalog keys = %v, %v", keys, err)
+	}
+	startup := now.Add(59 * time.Minute)
+	request := tools.CatalogRequest{Action: "ensure", RefreshBefore: startup}
+	queued := requestCatalog(t, s, ctx, canonical, request, startup)
+	if queued.Refresh.Generation != 2 || queued.Refresh.Phase != tools.CatalogQueued || !queued.Fresh(startup) || queued.Revision != fresh.Revision {
+		t.Fatalf("startup refresh did not queue while preserving the published catalog: %+v", queued)
+	}
+	claim = claimCatalog(t, s, ctx, key, "worker", startup)
+	joined := requestCatalog(t, s, ctx, canonical, request, startup)
+	if joined.Refresh.Generation != claim.Refresh.Generation || joined.Refresh.Fence != claim.Refresh.Fence || joined.Refresh.Phase != tools.CatalogRunning {
+		t.Fatalf("startup refresh replaced active work: %+v", joined.Refresh)
+	}
+	latest := &tools.ComponentLatest{Release: release, ObservedAt: startup, ValidUntil: startup.Add(time.Hour)}
+	if ok, err := s.PublishComponentCatalogChunk(ctx, claim, tools.CatalogChunk{Releases: []tools.ComponentRelease{release}, Latest: latest, Continuation: tools.CatalogContinuation{Releases: []tools.ComponentRelease{release}}, Complete: true}, startup); err != nil || !ok {
+		t.Fatalf("publish startup refresh = %t, %v", ok, err)
+	}
+	refreshed := requestCatalog(t, s, ctx, canonical, request, startup)
+	if refreshed.Refresh.Generation != claim.Refresh.Generation || refreshed.Refresh.Phase != tools.CatalogIdle || !refreshed.Latest.ObservedAt.Equal(startup) {
+		t.Fatalf("startup retry renewed the new observation: %+v", refreshed)
+	}
+	expired := latest.ValidUntil
+	keys, err = s.ListPublishedComponentCatalogKeys(ctx, key.Platform, expired)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("expired published catalog keys = %v, %v", keys, err)
+	}
+	request.RefreshBefore = expired
+	stale := requestCatalog(t, s, ctx, canonical, request, expired)
+	if stale.Refresh.Generation != claim.Refresh.Generation || stale.Refresh.Phase != tools.CatalogIdle {
+		t.Fatalf("startup queued an expired observation: %+v", stale.Refresh)
+	}
+	t.Log("component-catalog-freshness: PASS; ordinary ensure retained the observation; startup requeued it once while keeping it available")
 }

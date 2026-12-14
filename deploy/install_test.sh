@@ -181,13 +181,13 @@ sed -n '/^machine_run() {$/,/^}$/p' "$INSTALLER" >"$TEST_BIN/helper-functions"
    *) return 9;;
   esac
  }
- if machine_run tool-worker local-artifact verify; then echo 'timed-out helper accepted'; exit 1; else result=$?; fi
+ if machine_run --entrypoint docker tool-worker info; then echo 'timed-out helper accepted'; exit 1; else result=$?; fi
  [ "$result" = 124 ]
  grep -F -- 'run --rm -T --interactive=false --name helper-fixture-helper-abc-1 --no-deps' "$TEST_BIN/helper-call" >/dev/null
  grep -Fx 'container rm -f -v helper-fixture-helper-abc-1' "$TEST_BIN/helper-delete" >/dev/null
  rm "$TEST_BIN/helper-delete"
  docker() { printf 'true neighbor /other/state different-fence\n'; }
- if (machine_run tool-worker local-artifact verify) >"$OUTPUT" 2>&1; then echo 'foreign helper cleanup accepted'; exit 1; fi
+ if (machine_run --entrypoint docker tool-worker info) >"$OUTPUT" 2>&1; then echo 'foreign helper cleanup accepted'; exit 1; fi
  grep -F 'helper ownership mismatch' "$OUTPUT" >/dev/null
  [ ! -f "$TEST_BIN/helper-delete" ]
 )

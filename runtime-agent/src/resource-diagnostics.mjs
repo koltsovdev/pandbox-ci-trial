@@ -159,7 +159,8 @@ export async function resourceSnapshot({ proc = '/proc', cgroup = '/sys/fs/cgrou
       thread_inventory_unavailable: tasks.unavailable, thread_inventory_truncated: tasks.truncated,
     });
   }
-  for (const process of processes) process.parent_start_ticks = processes.find(parent => parent.pid === process.ppid)?.start_ticks ?? 'unavailable';
+  const startTicksByPID = new Map(processes.map(process => [process.pid, process.start_ticks]));
+  for (const process of processes) process.parent_start_ticks = startTicksByPID.get(process.ppid) ?? 'unavailable';
   return { captured_at, runtime_contract: contractForRole(role).digest, pid_policy: CURRENT_CONTRACT.pid_policy, groups, engine_host, processes, inventory_collected: inventory, inventory_unavailable: inventoryResult.unavailable,
     inventory_truncated: inventoryResult.truncated, ancestor_visibility: 'namespace_root_only',
     stack_capability: 'unavailable_no_privileged_hook', complete: !signal.aborted };

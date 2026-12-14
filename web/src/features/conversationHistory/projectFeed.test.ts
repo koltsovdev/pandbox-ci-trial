@@ -131,6 +131,7 @@ describe("conversation feed anchors", () => {
     expect(filterFeed(posts, new Set(["tools"])).map(post => [post.seq, post.tools.length, post.outcome?.seq])).toEqual([
       [1, 0, undefined], [4, 0, 7],
     ]);
+    expect(filterFeed(posts, new Set(["primary"]))).toEqual([]);
   });
 
   it("keeps interruption on the anchor selected by the history API", () => {
@@ -187,7 +188,9 @@ describe("conversation feed anchors", () => {
     const input = event(3, "user.input", { text: "Try again", to: "primary" }, { role: undefined });
     const outcomes = ["failed", "lost", "unknown"].map((status, index) =>
       event(index + 4, "agent.turn", { status, phase: "completed" }, place(index + 4, "standalone", "root")));
-    expect(projectFeed([anchor, input, ...outcomes]).map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    const posts = projectFeed([anchor, input, ...outcomes]);
+    expect(posts.map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    expect(filterFeed(posts, new Set(["input"])).map(post => post.event)).toEqual([anchor, ...outcomes]);
   });
 
   it("preserves visible replies in their original card when the root source is hidden", () => {
@@ -212,7 +215,7 @@ describe("conversation feed anchors", () => {
     expect(posts[0].updates).toEqual([delivered]);
   });
 
-  it("filters peer messages and refusals separately from agent text and sandbox messages", () => {
+  it("filters peer and sandbox messages together while preserving agent text", () => {
     const message = event(3, "message", { message_id: "m", from: "primary", to: "peer", text: "Please review." });
     const dropped = event(4, "message.dropped", { message_id: "m", reason: "unavailable" });
     const reply = event(5, "message", { from: "peer", to: "primary", text: "Reviewed." }, { role: "peer" });
@@ -223,7 +226,7 @@ describe("conversation feed anchors", () => {
     const visible = filterFeed(posts, new Set(["primary", "peer"]));
     expect(visible.map(post => post.event.seq)).toEqual([3, 5, 6, 7]);
     expect(visible[0].updates).toEqual([dropped]);
-    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1, 7]);
+    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1]);
   });
 });
 
