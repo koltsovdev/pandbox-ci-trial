@@ -290,8 +290,9 @@ paths:
         conversation_activity contains the open Conversation's working bit. A null bit means its metadata could not be read,
         while a null conversation_activity means standalone execution activity. execution_observation carries diagnostics for the current activity source.
         Headless session resources may include session_integration (api,
-        mattermost, telegram, or unknown). A missing or unknown value does not
-        confirm an API session.
+        mattermost, telegram, none, or unknown). API requires a recorded API
+        creation origin. None means there is no verified messenger link and
+        no recorded API origin. Unknown means the link could not be verified.
         Ephemeral heartbeats every five seconds carry per-source fresh_for_ms
         without changing sequence. Snapshot lifetimes are evaluated at delivery
         and anchored to client monotonic receipt time.
@@ -1333,7 +1334,7 @@ paths:
   /v1/sessions/{id}/services/{service_id}/retry:
     post:
       operationId: retrySessionService
-      description: Requests one bounded service health recovery without restarting the workspace or Terminal.
+      description: "Requests one bounded recovery of a degraded service without restarting the workspace or Terminal. A service that never started in this sandbox (start_failure present) gets a fresh start: its image, its volume and a new container, then one bounded readiness wait. The session returns with the service recovering."
       security: [{ cookieAuth: [] }, { bearerAuth: [] }]
       parameters:
         - { $ref: "#/components/parameters/ResourceID" }
@@ -2448,6 +2449,40 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "415": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /v1/settings/git-identity:
+    get:
+      operationId: getGitIdentitySettings
+      security: [{ cookieAuth: [] }]
+      description: Owner-only author and committer that new sandboxes write into their global Git configuration. Empty name and email at revision 0 mean nothing was saved; sandboxes then use the returned default.
+      responses:
+        "200": { $ref: "#/components/responses/GitIdentitySettings" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    put:
+      operationId: updateGitIdentitySettings
+      security: [{ cookieAuth: [] }]
+      description: Saves the Git identity for new sandboxes using the owner cookie, trusted origin and expected revision. Both values are trimmed; both empty return to the default, and only one empty returns invalid_git_identity with the reason to show. Existing sandboxes keep the identity they received.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, name, email]
+              properties:
+                expected_revision: { type: integer, format: int64, minimum: 0 }
+                name: { type: string, maxLength: 400, example: Pandbox Agent, description: "At most 100 characters with a letter or digit, without angle brackets or control characters." }
+                email: { type: string, maxLength: 400, example: agent@example.com, description: "At most 128 characters with one local part and one domain around @, without spaces, angle brackets or control characters." }
+      responses:
+        "200": { $ref: "#/components/responses/GitIdentitySettings" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /v1/settings/sandbox-limits:
     get:
       operationId: getSandboxLimits
@@ -2527,41 +2562,6 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
-  /v1/settings/pair:
-    get:
-      operationId: getPairSettings
-      security: [{ cookieAuth: [] }]
-      description: Owner-only pair limits, stored on the server. Service tokens cannot access this setting.
-      responses:
-        "200": { $ref: "#/components/responses/PairSettings" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
-    put:
-      operationId: updatePairSettings
-      security: [{ cookieAuth: [] }]
-      description: Revision CAS; expected_revision 0 saves over the defaults. Changes apply to running pairs within 30 seconds.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [expected_revision, idle_seconds, max_message_chars, queue_limit, messages_per_minute]
-              properties:
-                expected_revision: { type: integer, format: int64, minimum: 0 }
-                revision: { type: integer, format: int64, description: Ignored. }
-                idle_seconds: { type: integer, minimum: 0, maximum: 86400 }
-                max_message_chars: { type: integer, minimum: 100, maximum: 24000 }
-                queue_limit: { type: integer, minimum: 1, maximum: 100 }
-                messages_per_minute: { type: integer, minimum: 1, maximum: 120 }
-      responses:
-        "200": { $ref: "#/components/responses/PairSettings" }
-        "400": { $ref: "#/components/responses/Error" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/Error" }
-        "503": { $ref: "#/components/responses/Error" }
   /api/v1/integrations/mattermost:
     get:
       operationId: getMattermostIntegration
@@ -2633,7 +2633,7 @@ paths:
   /api/v1/integrations/mattermost/presentation:
     patch:
       operationId: updateMattermostPresentation
-      description: Owner browser session and browser mutation policy required. Updates the supplied chat presentation preferences. Author display applies to new output.
+      description: Owner browser session and browser mutation policy required. Updates the supplied chat presentation preferences. Author display and chat message filters apply to new output.
       security: [{ cookieAuth: [] }]
       requestBody:
         required: true
@@ -2645,6 +2645,7 @@ paths:
               minProperties: 1
               properties:
                 author_display: { type: string, enum: [automatic, line, bot_only] }
+                disabled_message_sources: { $ref: "#/components/schemas/ChatMessageFilter" }
       responses:
         "200":
           description: Effective preferences after the update.
@@ -2777,8 +2778,8 @@ paths:
       operationId: updateTelegramPresentation
       description: >-
         Owner browser session and browser mutation policy required. Updates only
-        the supplied installation preferences. Author display and Thinking details
-        apply to new output.
+        the supplied installation preferences. Author display, Thinking details and
+        chat message filters apply to new output.
         Bot credentials and existing messages are unchanged.
       security: [{ cookieAuth: [] }]
       requestBody:
@@ -2792,6 +2793,7 @@ paths:
               properties:
                 thinking_details: { type: boolean }
                 author_display: { type: string, enum: [line, bot_only] }
+                disabled_message_sources: { $ref: "#/components/schemas/ChatMessageFilter" }
       responses:
         "200":
           description: Effective preferences after the update.
@@ -2850,7 +2852,7 @@ paths:
         when supplied or starts a fresh native conversation. Returns 409 sandbox_busy when the Sandbox is not ready, holds another open conversation or runs an
         agent execution (or one left processes running); 503 sandbox_check_unavailable when that could not be read;
         404 when the owner has no such Sandbox. Requires sessions:write. Repeating the key returns the same
-        conversation, also after it stopped.
+        conversation, also after it stopped. Browser cookie requests require the configured public Origin.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -2867,6 +2869,7 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/ConversationEnvelope" } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
@@ -3258,7 +3261,7 @@ paths:
         Stores a message to a participant before it answers; the process gets it later, one message at a
         time per participant. Requires sessions:write. Repeating the key
         returns the same message in its current state, also after the conversation ended; a 503
-        conversation_unconfirmed is resolved by repeating it.
+        conversation_unconfirmed is resolved by repeating it. Browser cookie requests require the configured public Origin.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
@@ -3281,6 +3284,23 @@ paths:
                 to: { $ref: '#/components/schemas/PairRole' }
                 text: { type: string, maxLength: 100000 }
                 attachments: { $ref: '#/components/schemas/ConversationMessageAttachmentsInput' }
+                client_ref:
+                  type: [string, "null"]
+                  pattern: '^([A-Za-z0-9_-]{16,64})?$'
+                  description: >-
+                    A client's reference for one logical send, to match its own pending row to the stored message before or
+                    without the 202. Optional: absent, null and "" all mean none. When present it is a string of 16 to 64
+                    characters from A-Z, a-z, 0-9, "_" and "-", and it differs from the Idempotency-Key value as sent
+                    (400 invalid_request otherwise; a missing key is 400 idempotency_key_required first). Use two
+                    independent random values, for example two UUIDs: the key is replay material and is never served
+                    back, the reference is. It is part of the request: the same key with another reference, or with
+                    none after one, is 409 idempotency_conflict. It comes back unchanged as client_ref on this message
+                    (202, GET, PATCH, DELETE and the error envelopes that carry the message) and on its user.input event
+                    (history and the event stream), also after an edit, a delivery or a cancel. It is a correlation hint,
+                    not an identity: the server neither enforces nor promises its uniqueness, never merges two messages
+                    by it, and message id stays the identity of a row; two messages with one reference are a client
+                    error. Read the same way for every credential kind. Never posted to Telegram or Mattermost and
+                    never logged.
                 delivery:
                   type: string
                   enum: [steer, interrupt]
@@ -3294,6 +3314,7 @@ paths:
         "202": { description: Message stored., content: { application/json: { schema: { $ref: "#/components/schemas/ConversationMessageEnvelope" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "413": { $ref: "#/components/responses/Error" }
@@ -3437,9 +3458,15 @@ paths:
       operationId: changeConversationMessenger
       security: [{ cookieAuth: [] }, { bearerAuth: [] }]
       description: >-
-        Requires sessions:write. Switch an active, supported conversation's sandbox between all and
-        project. Project requires a repository. A change requires the current sandbox mode to match expected.
-        The wanted mode already in force succeeds with changed=false. A 503 outcome may have committed.
+        Requires sessions:write. Switch an active, supported conversation's sandbox between off, project
+        and all. Project requires a repository. A change requires the current sandbox mode to match expected.
+        The wanted mode already in force succeeds with changed=false. Between all and project the running
+        agent keeps its process. Switching on or off needs the primary agent idle, or ready without a turn,
+        an unsettled start or background work: its process ends and its next start resumes the same agent
+        conversation with the tools and instructions of the new position. Switching on also needs the
+        sandbox runtime's support. Switching off waits for messages to other sandboxes that still wait for
+        their answer; once off is confirmed the sandbox neither sends nor is listed to other sandboxes.
+        A 503 outcome may have committed.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -3451,8 +3478,8 @@ paths:
               additionalProperties: false
               required: [mode, expected]
               properties:
-                mode: { type: string, enum: [all, project] }
-                expected: { type: string, enum: [all, project] }
+                mode: { type: string, enum: [off, project, all] }
+                expected: { type: string, enum: [off, project, all] }
             example: { mode: project, expected: all }
       responses:
         "200":
@@ -3464,7 +3491,7 @@ paths:
                 additionalProperties: false
                 required: [mode, changed]
                 properties:
-                  mode: { type: string, enum: [all, project] }
+                  mode: { type: string, enum: [off, project, all] }
                   changed: { type: boolean }
               example: { mode: project, changed: true }
         "400": { $ref: '#/components/responses/Error' }
@@ -3473,8 +3500,12 @@ paths:
         "404": { $ref: '#/components/responses/Error' }
         "409":
           description: >-
-            messenger_stale, messenger_unavailable, messenger_unsupported, messenger_repository_required,
-            conversation_not_active or conversation_stopped.
+            messenger_stale, messenger_unsupported, messenger_repository_required, messenger_sends_pending,
+            conversation_not_active or conversation_stopped. Switching on or off is also refused while the
+            primary agent is busy: participant_turn_running, participant_start_unsettled, participant_ending,
+            participant_retiring, operation_in_progress, participant_input_pending, participant_turn_unknown,
+            participant_not_ready, participant_stream_pending, participant_work_pending or
+            checking_background_work (with Retry-After); error.reason is then the agent's state.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3701,21 +3732,11 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/TimeZoneSettings" }
-    PairSettings:
-      description: Owner pair limits and the accepted range of each value.
+    GitIdentitySettings:
+      description: The owner's saved Git identity, empty for the default, with its revision and the default.
       content:
         application/json:
-          schema:
-            type: object
-            required: [settings, limits]
-            properties:
-              settings: { $ref: "#/components/schemas/PairSettings" }
-              limits:
-                type: object
-                additionalProperties:
-                  type: object
-                  required: [min, max]
-                  properties: { min: { type: integer }, max: { type: integer } }
+          schema: { $ref: "#/components/schemas/GitIdentitySettings" }
   schemas:
     IntegrationIconService:
       type: string
@@ -3736,7 +3757,7 @@ components:
     ChatPresentation:
       type: object
       additionalProperties: false
-      required: [thinking_details, author_display]
+      required: [thinking_details, author_display, disabled_message_sources]
       properties:
         thinking_details:
           type: boolean
@@ -3746,6 +3767,15 @@ components:
           type: string
           enum: [automatic, line, bot_only]
           description: Defaults to automatic for Mattermost and line for Telegram.
+        disabled_message_sources: { $ref: "#/components/schemas/ChatMessageFilter" }
+    ChatMessageFilter:
+      type: array
+      items:
+        type: string
+        enum: [peer, tools, peers, system]
+      uniqueItems: true
+      default: []
+      description: Optional sources omitted from new chat output. The peers category includes messages within a pair and between sandboxes. Thinking follows its agent. Primary and owner or API client messages are always enabled.
     TelegramStatusCardMode:
       type: string
       enum: [off, without_context, full]
@@ -3840,6 +3870,19 @@ components:
           type: array
           maxItems: 5
           items: { $ref: '#/components/schemas/RecentConversationConfiguration' }
+        models:
+          type: array
+          maxItems: 24
+          description: Successful creates in conversations and classic agent terminals, newest first and deduplicated by agent and model.
+          items:
+            type: object
+            additionalProperties: false
+            required: [kind, model, effort, succeeded_at]
+            properties:
+              kind: { type: string, enum: [codex, claude] }
+              model: { type: string, minLength: 1, maxLength: 128 }
+              effort: { type: string, minLength: 1, maxLength: 64 }
+              succeeded_at: { type: string, format: date-time }
     RecentConversationConfiguration:
       type: object
       additionalProperties: false
@@ -4052,7 +4095,8 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         stopped_at: { type: string, format: date-time }
-        idle_seconds: { type: integer, minimum: 0, maximum: 86400, description: "The idle stop in force (the owner's idle_seconds); absent once the conversation ended." }
+        service_controlled: { type: boolean, description: Present when ordinary message commands are unavailable. }
+        idle_seconds: { type: integer, minimum: 0, maximum: 86400, description: "The idle timeout for an open conversation. The current server reports 900 seconds." }
         messenger:
           type: string
           enum: [on, unsupported]
@@ -4129,6 +4173,13 @@ components:
         state_reason: { type: [string, "null"], description: "With failed: delivery_failed, conversation_stopped, agent_unavailable or sandbox_recovery_required (the sandbox's automatic recovery stopped and nothing was written; the specific reason is the Session's recovery)." }
         delivery: { type: string, enum: [steer, interrupt] }
         revision: { type: integer, minimum: 1 }
+        client_ref:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{16,64}$'
+          description: >-
+            The client_ref of the send that created the message, unchanged through edits and its outcome. Absent for
+            messages sent without one (older messages, Telegram and Mattermost input, partner and sandbox messages).
+            Only the conversation's owner sees it. A correlation hint, not an identity; see the send request.
         text:
           type: string
           description: >-
@@ -4235,23 +4286,6 @@ components:
       required: [operation]
       properties:
         operation: { $ref: '#/components/schemas/ConversationOperation' }
-    PairSettings:
-      type: object
-      additionalProperties: false
-      required: [revision, idle_seconds, max_message_chars, queue_limit, messages_per_minute]
-      description: Technical guards only; none of them pauses a pair or waits for the user.
-      properties:
-        revision: { type: integer, format: int64, minimum: 0, description: 0 means the defaults are in effect. }
-        idle_seconds:
-          type: integer
-          minimum: 0
-          maximum: 86400
-          description: >-
-            A participant's process stops after this much inactivity (default 900); 0 stops it at the first safe moment.
-            Settings saved in minutes by an earlier release are converted once.
-        max_message_chars: { type: integer, minimum: 100, maximum: 24000 }
-        queue_limit: { type: integer, minimum: 1, maximum: 100, description: "Partner messages accepted while the recipient takes no input (it starts, resumes or its process ends), counted over all of its unconfirmed messages, a user's too; and messages of one agent held back by messages_per_minute. Each agent's inbox holds at most 20 unconfirmed messages beside it." }
-        messages_per_minute: { type: integer, minimum: 1, maximum: 120, description: "Messages of one agent handed to its peer per minute; the rest are delivered later, in order." }
     ThemeSettings:
       type: object
       additionalProperties: false
@@ -4308,6 +4342,22 @@ components:
       properties:
         revision: { type: integer, format: int64, minimum: 0, description: 0 while the default was never saved. }
         time_zone: { type: string, minLength: 1, example: UTC }
+    GitIdentity:
+      type: object
+      additionalProperties: false
+      required: [name, email]
+      properties:
+        name: { type: string, minLength: 1, example: Pandbox Agent }
+        email: { type: string, minLength: 1, example: agent@pandbox.invalid }
+    GitIdentitySettings:
+      type: object
+      additionalProperties: false
+      required: [name, email, revision, default]
+      properties:
+        name: { type: string, description: Empty while the default applies. }
+        email: { type: string, description: Empty while the default applies. }
+        revision: { type: integer, format: int64, minimum: 0, description: 0 while nothing was ever saved. }
+        default: { $ref: "#/components/schemas/GitIdentity" }
     SandboxLimits:
       type: object
       additionalProperties: false
@@ -5141,11 +5191,14 @@ components:
         title: { type: string, minLength: 1, maxLength: 80, description: Optional owner-chosen title of a headless session. }
         task_description: { type: string, maxLength: 200, description: "Immutable client-supplied task label; displayed instead of generated recap." }
         id: { type: string }
-        ready_for_work: { type: boolean, description: Confirmed checkout and project preparation are ready. }
+        ready_for_work: { type: boolean, description: "Confirmed checkout and project preparation are ready: the workspace is usable. It does not promise that every optional service is running; a client that needs a service checks services[].state." }
         project_preparation: { $ref: "#/components/schemas/ProjectPreparation" }
         display_identity: { $ref: "#/components/schemas/SandboxDisplayIdentity" }
         repository_id: { type: string }
         repository_path: { type: string, maxLength: 1024, description: Safe authorized namespace/project metadata captured during preparation; no credentials or URL parameters. }
+        repository_web_url: { type: string, format: uri, description: "The repository's page on GitLab or GitHub, recorded during preparation: only the host and path of the clone URL, with no credentials or URL parameters. Absent without a repository or when preparation did not record it." }
+        checkout_branch: { type: string, description: "The branch the workspace is cloned from, recorded during preparation. Absent without a repository clone or when preparation did not record it. It is not the workspace's current branch." }
+        checkout_commit: { type: string, pattern: "^[0-9a-f]{40}([0-9a-f]{24})?$", description: "Full commit ID the clone checked out, recorded once the checkout is confirmed. Absent before that, without a repository clone, or when preparation did not record it. It is not the workspace's current HEAD." }
         launch_mode: { type: string, enum: [interactive, headless], default: interactive, description: Immutable Create mode; omitted historical records are interactive. Headless forbids Terminal creation. }
         agent_selection: { $ref: "#/components/schemas/AgentSelection" }
         agent_selection_revision: { type: integer, format: int64, minimum: 0 }
@@ -5169,7 +5222,32 @@ components:
               version: { type: string }
               image: { type: string }
               connection: { type: string }
-              state: { type: string, enum: [preparing, ready_at_start, deleting] }
+              state:
+                type: string
+                enum: [preparing, ready_at_start, ready, recovering, degraded, deleting]
+                description: >-
+                  preparing: not yet started in this sandbox. ready_at_start: ready when the sandbox started, from a record
+                  without later health observations. ready: the last health observation succeeded. recovering: an automatic
+                  restart or an explicit retry is running. degraded: unavailable; a service that never started in this sandbox
+                  carries start_failure, and POST .../services/{service_id}/retry tries it again. deleting: the sandbox is being
+                  deleted. Services are optional: a degraded service does not fail the sandbox or clear ready_for_work.
+              start_failure:
+                type: object
+                additionalProperties: false
+                required: [stage, reason_code, message, observed_at]
+                description: >-
+                  Why the service did not start in this sandbox, from its first start or its last retry. It stays while a
+                  retry is recovering and is removed once the service becomes ready. Absent for a service that started and
+                  later failed its health checks.
+                properties:
+                  stage:
+                    type: string
+                    enum: [not_started, exited, not_ready]
+                    description: "not_started: the image, volume or container could not be prepared, or the sandbox's time for service starts ran out, so no start was attempted. exited: the process exited during startup. not_ready: it ran but did not become ready within its bound."
+                  reason_code: { type: string, description: "Stable reason, for example service_image_unavailable, image_platform_mismatch, service_exited, service_health_timeout or service_start_budget_exhausted." }
+                  exit_code: { type: integer, description: Exit code of the process when stage is exited. }
+                  message: { type: string, maxLength: 512, description: Operator-safe bounded text; for an exit it may end with the last redacted log line. }
+                  observed_at: { type: string, format: date-time }
         status: { type: string, enum: [provisioning, ready, running, checking_close, deleting, deleted, failed, incompatible] }
         failure: { type: string, description: Stable operator-safe failure reason. }
         provisioning_phase: { type: string, description: Current durable controller phase; not a progress percentage. }
@@ -5482,6 +5560,10 @@ components:
         reason: { type: string }
         revision: { type: integer, format: int64, minimum: 0 }
         observed_at: { type: string, format: date-time }
+        service_images:
+          type: array
+          description: "The live Worker's service image observations, one per digest. Downloads run outside the preparation slots and do not change the counts."
+          items: { $ref: "#/components/schemas/ServiceImageStatus" }
         queue:
           type: object
           additionalProperties: false
@@ -5546,6 +5628,9 @@ components:
         can_retry: { type: boolean }
         observed_at: { type: string, format: date-time, description: Manager observation time for the complete preparation snapshot. }
         percentage: { type: [integer, "null"], minimum: 0, maximum: 100 }
+        failed_at: { type: string, format: date-time, description: "When the reported failure last happened." }
+        component: { type: string, description: "Product name of the one component this preparation reports on, for example PostgreSQL." }
+        selector_kind: { type: string, enum: [latest, exact], description: "How the profile selects that component: latest, or an exact version that needs no lookup." }
     EnvironmentSelector:
       oneOf:
         - type: object
@@ -5701,9 +5786,48 @@ components:
             next_attempt_at: { type: string, format: date-time, description: "Next automatic candidate attempt, including the at most hourly retry of a failed candidate." }
             metadata_fresh: { type: boolean }
         preparation: { $ref: "#/components/schemas/EnvironmentPreparation" }
+        service_images:
+          type: array
+          description: "Display only. The Worker's latest image observation for each service of the release Sandboxes start from. It never decides admission: a profile is admitted without its service images, and Sandbox start checks and downloads the exact image itself."
+          items: { $ref: "#/components/schemas/ServiceImageStatus" }
         archived_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    ServiceImageStatus:
+      type: object
+      additionalProperties: false
+      required: [id, version, image, state]
+      properties:
+        id: { type: string }
+        version: { type: string }
+        image: { type: string, description: Frozen image reference with its index digest. }
+        state:
+          type: string
+          enum: [available, pulling, waiting_for_download, waiting, blocked, unknown]
+          description: "available: present in the local Docker Engine. pulling: the Worker is downloading it. waiting_for_download: missing while the Worker downloads another image; it downloads one at a time. waiting: a download or check failed, or the registry asked the Worker to wait before any download (reason_code service_registry_wait); it is retried at next_attempt_at. blocked: it needs an operator change, such as Docker credentials or removing a cached image of another platform; the Worker keeps checking. unknown: no current observation by the live Worker, including a report it has not renewed within the longest download plus one refresh."
+        reason_code: { type: string }
+        reason: { type: string }
+        next_attempt_at: { type: string, format: date-time, description: Present only for a scheduled retry. }
+        observed_at: { type: string, format: date-time, description: When the Worker made this observation. }
+        last_start:
+          type: object
+          additionalProperties: false
+          required: [outcome]
+          description: >-
+            The requesting user's own last sandbox start of this service image in the release shown, from sandboxes
+            of this profile and release with the same image digest and mode; at most the eight newest of them are
+            read. It observes a launch and is display only: it never blocks Create and nothing is scheduled for it.
+            Another user's sandboxes and sandboxes of other releases never show here. Absent when it was not read,
+            for example in the preparation queue or when the read failed.
+          properties:
+            outcome:
+              type: string
+              enum: [started, failed, not_checked]
+              description: "started: the service became ready in a sandbox. failed: it did not start; stage and reason_code say how. not_checked: no sandbox of this release has started it yet."
+            stage: { type: string, enum: [not_started, exited, not_ready], description: Present when outcome is failed. }
+            reason_code: { type: string, description: Present when outcome is failed; the same codes as a session service start_failure. }
+            exit_code: { type: integer, description: Exit code when stage is exited. }
+            at: { type: string, format: date-time, description: When the service started or the failure was observed. Absent for not_checked. }
     EnvironmentProfileResponse:
       type: object
       additionalProperties: false

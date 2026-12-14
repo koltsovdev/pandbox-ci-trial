@@ -89,3 +89,35 @@ func TestUpstreamMaterializationRejectsLocalIDAndMutableTag(t *testing.T) {
 		}
 	}
 }
+
+type unavailableRegistryEngine struct {
+	localImageTestEngine
+	pulls int
+	auth  []string
+}
+
+func (e *unavailableRegistryEngine) ImagePull(_ context.Context, _ string, options client.ImagePullOptions) (client.ImagePullResponse, error) {
+	e.pulls++
+	e.auth = append(e.auth, options.RegistryAuth)
+	return nil, errors.New("the registry is unavailable")
+}
+
+func TestImmutableServiceImageUsesCacheAndProbeNeverPulls(t *testing.T) {
+	engine := &unavailableRegistryEngine{}
+	runtime := &Runtime{engine: engine}
+	// The installer's default: the Worker's Docker config directory exists
+	// and is empty.
+	credentials := RegistryCredentials{ConfigDir: t.TempDir()}
+	ref := "docker.io/library/mongo@" + testLocalImage("a").ImageID
+	if id, err := runtime.EnsureImageWithCredentials(t.Context(), ref, "linux/amd64", credentials); err != nil || id == "" || engine.pulls != 0 {
+		t.Fatalf("off-lane prefetch skipped the cached digest: %q %v, pulls=%d", id, err, engine.pulls)
+	}
+	engine.imageErr = errdefs.ErrNotFound
+	if _, err := runtime.EnsureCachedImage(t.Context(), ref, "linux/amd64"); appRuntime.ProvisioningReason(err) != appRuntime.ServiceImagePrefetchMissing || engine.pulls != 0 {
+		t.Fatalf("confirmation pulled a vanished image: %v, pulls=%d", err, engine.pulls)
+	}
+	_, err := runtime.EnsureImageWithCredentials(t.Context(), ref, "linux/amd64", credentials)
+	if err == nil || !strings.Contains(err.Error(), "the registry is unavailable") || engine.pulls != 1 || engine.auth[0] != "" {
+		t.Fatalf("off-lane reacquisition did not try the registry anonymously: %v, pulls=%d auth=%q", err, engine.pulls, engine.auth)
+	}
+}

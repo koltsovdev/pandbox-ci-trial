@@ -80,7 +80,7 @@ it('does not invent a question when V1 automatically starts deletion',async()=>{
  render(<App/>);
  fireEvent.click(await screen.findByRole('button',{name:/Automatic tab/}));
  fireEvent.click(await screen.findByRole('button',{name:'Close tab'}));
- await screen.findByRole('button',{name:/Deletion accepted/});
+ await within(screen.getByRole('navigation',{name:'Sessions'})).findByRole('button',{name:/Deletion accepted/});
  expect(requests).toHaveLength(1);
  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });

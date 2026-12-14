@@ -50,16 +50,16 @@ it("shows the current build and a shared profile rank until the queue goes stale
   expect(within(defaultRow).getByRole("button", { name: "Edit" })).toBeEnabled();
   const row = screen.getByRole("article", { name: "Queued profile" });
   const queuedDisclosure = within(row).getByRole("button", { name: "Queued profile" });
-  expect(queuedDisclosure).toHaveAccessibleDescription("Queued Waiting for environment image · #2 among builds ready to start");
-  expect(within(row).getByRole("status")).toHaveTextContent(/^Queued$/);
+  expect(queuedDisclosure).toHaveAccessibleDescription("Queued, 1 ahead Waiting for environment image");
+  expect(within(row).getByRole("status")).toHaveTextContent(/^Queued, 1 ahead$/);
   expect(within(row).queryByRole("progressbar")).toBeNull();
   fireEvent.click(queuedDisclosure);
-  expect(within(row).getByText("Waiting for environment image · #2 among builds ready to start")).toBeVisible();
-  expect(within(screen.getByRole("article", { name: sibling.name })).getByText("Waiting for environment image · #2 among builds ready to start")).toBeVisible();
+  expect(within(row).getByText("Waiting for environment image")).toBeVisible();
+  expect(within(screen.getByRole("article", { name: sibling.name })).getByRole("status")).toHaveTextContent("Queued, 1 ahead");
   expect(screen.queryByRole("radiogroup", { name: "Concurrent builds" })).toBeNull();
   const summary = screen.getByRole("region", { name: "Preparation queue" });
-  expect(within(summary).getByRole("status")).toHaveTextContent("Builder busy · Building Codex 0.160.0 · Loading image");
-  expect(within(summary).getByText("Waiting: 1 tool image · 2 profile environments")).toBeVisible();
+  expect(within(summary).getByRole("status")).toHaveTextContent("Builder busy · Codex 0.160.0 · Loading image");
+  expect(within(summary).getByText("Waiting: 1 tool version · 2 profile environments")).toBeVisible();
   expect(within(summary).getByText("Queued profile, Shared profile")).toBeVisible();
   expect(within(summary).getByText("Profile environment (aaaaaaaa)")).toBeVisible();
   act(() => acceptProfileStream({ live: true, preparation: {
@@ -69,13 +69,13 @@ it("shows the current build and a shared profile rank until the queue goes stale
   expect(within(summary).getByRole("status")).toHaveTextContent("Builder busy");
   act(() => acceptProfileStream({ live: true, preparationHealthy: false }));
   expect(within(summary).getByRole("status")).toHaveTextContent("Builder unavailable · Checking preparation state");
-  expect(screen.queryByText(/among builds ready to start/)).toBeNull();
+  expect(screen.queryByText(/\d ahead/)).toBeNull();
   expect(screen.queryByText(/slots available/)).toBeNull();
 });
 
 it("uses singular truncated counts and shows a profile retry time once", async () => {
   const profile: EnvironmentProfile = { ...ready, preparation: {
-    ...queued.preparation!, state: "retry_wait", desired_fingerprint: "new", next_attempt_at: "2026-11-28T00:25:00Z",
+    ...queued.preparation!, state: "retry_wait", source: "npm", desired_fingerprint: "new", next_attempt_at: "2026-11-28T00:25:00Z",
   } };
   vi.mocked(api.environmentProfiles).mockResolvedValue({ profiles: [profile], server_time: new Date().toISOString() });
   vi.mocked(api.preparationQueue).mockResolvedValue({ ...queue(), queued_count: 1, active_count: 0, queue: {
@@ -88,7 +88,8 @@ it("uses singular truncated counts and shows a profile retry time once", async (
   expect(summary.getByText("1 more job outside this list")).toBeVisible();
   for (const expanded of [false, true]) {
     if (expanded) fireEvent.click(row.getByRole("button", { name: profile.name }));
-    expect(row.getByText("Next attempt at", { exact: false })).toBeVisible();
+    expect(row.getByText("Waiting for npm")).toBeVisible();
+    expect(row.getByText("Next try at", { exact: false })).toBeVisible();
     expect(row.queryByText("Retry at", { exact: false })).toBeNull();
   }
 });
@@ -108,6 +109,7 @@ it("orders profiles alphabetically across different server orders", async () => 
 it("has one selected preparation line, no tile detail or footer repeat, and switches selection immediately", async () => {
   render(<MantineProvider><NewSandboxDialog ownerID="owner" opened integrations={{ gitlab: false, codex_connection: {can_launch: false,  state: "not_connected" } }} onCancel={() => {}} onCreate={() => {}} /></MantineProvider>);
   const readyTile = await screen.findByRole("radio", { name: "Default" });
+  fireEvent.click(screen.getByRole("radio", { name: "Terminal" }));
   expect(within(readyTile).queryByText(/Ready|Not ready|Environment ready/)).toBeNull();
   const queuedTile = screen.getByRole("radio", { name: "Queued profile" });
   expect(within(queuedTile).getByText("Not ready")).toBeVisible();

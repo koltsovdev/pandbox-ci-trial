@@ -59,13 +59,14 @@ func (w *worker) replayRoom(reader *roomReader, checkpoints roomCheckpoints, che
 		pacer: w.outputPacer, checkLink: authority.checkAttempt,
 		routes: &reader.Data, partnerPosts: w.service.partnerBindings(checkpoints.link, checkpoint.Generation),
 		generation: checkpoint.Generation, filesDisabled: config.fileAttachmentsDisabled,
-		toolClockCtx:  clockCtx,
+		recovery: recovery, toolClockCtx: clockCtx,
 		checkFileRoom: w.fileRoomCheck(checkpoints.link.ConversationID), checkFileLink: authority.checkIdentity}
 	sender.restoreThreads(checkpoint.Threads, authority.owner)
 	replay := w.deliveryReader(checkpoints)
 	recoveryCursor := &recoveryCheckpoints{roomCheckpoints: checkpoints, authority: &authority, recovery: recovery,
 		sender: sender, seq: checkpoint.Seq}
 	replay.Checkpoints = recoveryCursor
+	replay.OnDeferred = func(blocked *delivery.Blocked) { recovery.recordBlocked(w, blocked) }
 	replay.Sink = replaySink{eventSender: sender, writes: &recovery.writes,
 		key: deliveryWriteKey{link: checkpoints.link, generation: checkpoint.Generation, botID: w.config.BotID}}
 	err = w.runOutput(ctx, replay, recoveryCursor, checkpoint.Checkpoint)
@@ -130,7 +131,7 @@ func (a *outputAuthority) checkOnce(ctx context.Context) error {
 // Only the link generation is used here. A cursor advance does not change
 // room membership or the identity of a presence observer.
 func (a *outputAuthority) checkIdentity(ctx context.Context) error {
-	if !a.worker.authorized(a.owner) {
+	if !a.worker.authorizedDelivery(ctx, a.owner) {
 		return errRoomAccessDenied
 	}
 	current, err := a.checkpoints.store.MattermostLinkGeneration(ctx, a.checkpoints.link)

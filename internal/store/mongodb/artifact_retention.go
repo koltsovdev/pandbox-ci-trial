@@ -177,7 +177,10 @@ func (s *Store) ArtifactRetentionRoots(ctx context.Context) (tools.RetentionRoot
 		}
 		roots.ConsumersCurrent = count == 1
 	}
-	profiles, err := s.retentionCollection(EnvironmentProfilesCollection).Find(ctx, bson.M{"status": bson.M{"$ne": "archived"}}, options.Find().SetProjection(bson.M{"desired.workspace_build_key": 1, "desired.local_image": 1, "ready.workspace_build_key": 1, "ready.local_image": 1}))
+	profiles, err := s.retentionCollection(EnvironmentProfilesCollection).Find(ctx, bson.M{"status": bson.M{"$ne": "archived"}}, options.Find().SetProjection(bson.M{
+		"desired.workspace_build_key": 1, "desired.local_image": 1, "ready.workspace_build_key": 1, "ready.local_image": 1,
+		"unit_desired.local_image": 1, "unit_ready.local_image": 1,
+	}))
 	if err != nil {
 		return roots, err
 	}
@@ -190,6 +193,12 @@ func (s *Store) ArtifactRetentionRoots(ctx context.Context) (tools.RetentionRoot
 			Key   string              `bson:"workspace_build_key"`
 			Local artifact.LocalImage `bson:"local_image"`
 		} `bson:"ready"`
+		UnitDesired *struct {
+			Local artifact.LocalImage `bson:"local_image"`
+		} `bson:"unit_desired"`
+		UnitReady *struct {
+			Local artifact.LocalImage `bson:"local_image"`
+		} `bson:"unit_ready"`
 	}
 	if err := profiles.All(ctx, &profileRows); err != nil {
 		return roots, err
@@ -202,6 +211,12 @@ func (s *Store) ArtifactRetentionRoots(ctx context.Context) (tools.RetentionRoot
 		if row.Ready != nil {
 			roots.AddKey(row.Ready.Key, "profile_ready")
 			roots.AddImage(row.Ready.Local.ImageID, "profile_ready")
+		}
+		if row.UnitDesired != nil {
+			roots.AddImage(row.UnitDesired.Local.ImageID, "unit_profile_desired")
+		}
+		if row.UnitReady != nil {
+			roots.AddImage(row.UnitReady.Local.ImageID, "unit_profile_ready")
 		}
 	}
 	sessions, err := s.retentionCollection(SessionsCollection).Find(ctx, bson.M{"status": bson.M{"$ne": string(session.StateDeleted)}}, options.Find().SetProjection(bson.M{"sandbox_image": 1, "environment.workspace_build_key": 1, "environment.local_image": 1}))
@@ -232,7 +247,8 @@ func (s *Store) ArtifactRetentionRoots(ctx context.Context) (tools.RetentionRoot
 	}
 	var bindingRows []struct {
 		Binding *struct {
-			Artifact artifact.Ref `bson:"artifact"`
+			Artifact artifact.Ref         `bson:"artifact"`
+			Base     *artifact.LocalImage `bson:"base"`
 		} `bson:"image_binding"`
 	}
 	if err := bindings.All(ctx, &bindingRows); err != nil {
@@ -242,6 +258,9 @@ func (s *Store) ArtifactRetentionRoots(ctx context.Context) (tools.RetentionRoot
 		if row.Binding != nil {
 			roots.AddKey(row.Binding.Artifact.BuildKey, "integration_binding")
 			roots.AddImage(row.Binding.Artifact.LocalImage.ImageID, "integration_binding")
+			if row.Binding.Base != nil && row.Binding.Base.Validate() == nil {
+				roots.AddImage(row.Binding.Base.ImageID, "integration_binding")
+			}
 		}
 	}
 	return roots, nil

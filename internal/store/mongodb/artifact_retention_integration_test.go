@@ -5,7 +5,6 @@ package mongodb
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -203,11 +202,18 @@ func TestArtifactRetentionRootsReadEveryRoot(t *testing.T) {
 	if err := store.database.RunCommand(ctx, bson.D{{Key: "collMod", Value: SessionsCollection}, {Key: "validationLevel", Value: "off"}}).Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []struct{ id, status, key, seed string }{{"s-failed", "failed", "failed-key", "5"}, {"s-deleted", "deleted", "deleted-key", "6"}} {
+	for _, row := range []struct{ id, status, key, seed string }{
+		{"s-pending", "provisioning", "pending-key", "9"}, {"s-failed", "failed", "failed-key", "5"}, {"s-deleted", "deleted", "deleted-key", "6"},
+	} {
 		put(SessionsCollection, bson.M{"_id": row.id, "idempotency_key": row.id, "status": row.status, "sandbox_image": retentionLocal(row.seed).ImageID, "environment": resolution(row.key, row.seed)})
 	}
 	binding := credentials.ImageBinding{Artifact: artifact.Ref{BuildKey: "binding-key", Generation: 2, LocalImage: retentionLocal("7")}, Holder: "connection-generation"}
 	if _, err := store.InsertCredential(ctx, credentials.Record{ID: "codex:connection", OwnerID: "o", Kind: "codex", Name: "connection", Ciphertext: []byte("sealed"), CreatedAt: now, UpdatedAt: now, ImageBinding: &binding}); err != nil {
+		t.Fatal(err)
+	}
+	base := retentionLocal("a")
+	unitBinding := credentials.ImageBinding{Base: &base, Holder: "volume-connection-generation"}
+	if _, err := store.InsertCredential(ctx, credentials.Record{ID: "codex:volume-connection", OwnerID: "o", Kind: "codex", Name: "volume-connection", Ciphertext: []byte("sealed"), CreatedAt: now, UpdatedAt: now, ImageBinding: &unitBinding}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.RequestToolsReconcile(ctx); err != nil {
@@ -233,6 +239,9 @@ func TestArtifactRetentionRootsReadEveryRoot(t *testing.T) {
 	}
 	if roots.Images[retentionLocal("7").ImageID] != "integration_binding" || roots.Images[retentionLocal("5").ImageID] != "session" {
 		t.Errorf("image roots = %v", roots.Images)
+	}
+	if roots.Images[base.ImageID] != "integration_binding" || roots.Images[retentionLocal("9").ImageID] != "session" {
+		t.Errorf("lost a login or pre-Create session's exact base: %v", roots.Images)
 	}
 
 	// Without a consumer announcement of the live manager lease, nothing may
@@ -285,9 +294,7 @@ func TestArtifactEvictionCleanupRequeueAndLateWorkers(t *testing.T) {
 	if !released.Evicted() || released.LocalImage.ImageID != "" || released.Image != "" || released.Eviction.LocalImage != read.LocalImage {
 		t.Fatalf("Mongo still names the removed image: %+v", released)
 	}
-	if retry, ok := tools.ArtifactAutoRetryAt(released); ok {
-		t.Fatalf("a released artifact is scheduled like a failure at %v", retry)
-	}
+
 	if outcome, _ := store.ConfirmArtifact(ctx, refOf(read)); outcome != tools.ArtifactRefused {
 		t.Fatalf("a stale consumer of the released generation = %v", outcome)
 	}
@@ -302,7 +309,7 @@ func TestArtifactEvictionCleanupRequeueAndLateWorkers(t *testing.T) {
 	if err != nil || !created || requeued.Status != tools.ArtifactQueued || requeued.Eviction != nil || requeued.Attempt != nil {
 		t.Fatalf("requeue = %+v %v %v", requeued, created, err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker-2", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker-2", time.Minute)
 	if err != nil || !ok || claimed.Generation != read.Generation+1 {
 		t.Fatalf("claim = %+v %v %v", claimed, ok, err)
 	}
@@ -388,7 +395,7 @@ func TestArtifactEvictionRollbackAndReturn(t *testing.T) {
 	if left.Status == tools.ArtifactReady {
 		t.Fatal("previous admission would use the evicted artifact")
 	}
-	previousAutoRetry := left.UpdatedAt.Add(tools.ArtifactAutoRetryInterval)
+	previousAutoRetry := left.UpdatedAt.Add(time.Hour)
 	if time.Until(previousAutoRetry) < 50*time.Minute {
 		t.Fatalf("previous scheduled retry is due too early: %v", previousAutoRetry)
 	}
@@ -670,7 +677,7 @@ func TestBlockedEvictionCleanupReopensOnRetry(t *testing.T) {
 	if err != nil || !created || requeued.Status != tools.ArtifactQueued {
 		t.Fatalf("requeue = %+v %v %v", requeued, created, err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker-2", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker-2", time.Minute)
 	if err != nil || !ok || claimed.Generation != read.Generation+1 {
 		t.Fatalf("claim = %+v %v %v", claimed, ok, err)
 	}
@@ -682,84 +689,6 @@ func TestBlockedEvictionCleanupReopensOnRetry(t *testing.T) {
 	}
 	if current := readArtifact(t, store, key); current.Status != tools.ArtifactBuilding || current.Generation != claimed.Generation {
 		t.Fatalf("new generation = %+v", current)
-	}
-	blockedEvictionReopensOnProfileRetry(t, store)
-}
-
-// blockedEvictionReopensOnProfileRetry reaches the same blocked removal from a
-// profile whose Desired names the workspace artifact. The profile offers
-// Retry for the eviction's generation, the accepted Retry records that
-// generation, and the store's Retry under the profile's operation reopens the
-// cleanup of the same attempt; the Retry is then consumed, a repeat is a
-// no-op, and the confirmed removal is prepared again on demand.
-func blockedEvictionReopensOnProfileRetry(t *testing.T, store *Store) {
-	t.Helper()
-	ctx := t.Context()
-	old := time.Now().UTC().Add(-2 * tools.ArtifactRetentionDelay).Truncate(time.Millisecond)
-	resolution := environment.Resolution{ResolvedAt: old, Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("b", 64), BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: strings.Repeat("d", 64), Tools: []environment.Tool{}, Services: []environment.Service{}}
-	var err error
-	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, err = resolution.Identity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	local := retentionLocal("7")
-	attemptID := strings.Repeat("7", 63) + "0"
-	candidate := local
-	doc := tools.Artifact{
-		Kind: tools.ArtifactWorkspaceEnvironment, BuildKey: resolution.WorkspaceBuildKey, Environment: &resolution, Platform: resolution.Platform, BaseImage: resolution.BaseImage,
-		BuildInput: []byte("frozen"), BuildInputDigest: resolution.BuildInputDigest, RecipeRevision: tools.CurrentRecipeRevision, Status: tools.ArtifactReady, Stage: "verified",
-		Generation: 3, Image: local.ImageID, LocalImage: local, CycleStartedAt: old, CycleDeadline: old.Add(time.Hour), CreatedAt: old, UpdatedAt: old,
-		Attempt: &tools.MaterializationAttempt{ID: attemptID, Locator: "pandbox-artifact:" + attemptID, EngineID: retentionEngine, Generation: 3, Claimant: "worker", Dispatched: true, Finished: true, Candidate: &candidate},
-	}
-	if _, err := store.database.Collection(ToolArtifactsCollection).InsertOne(ctx, doc); err != nil {
-		t.Fatal(err)
-	}
-	read := readArtifact(t, store, resolution.WorkspaceBuildKey)
-	if evicted, err := store.EvictArtifact(ctx, read, "unreferenced", tools.ArtifactRetentionDelay); err != nil || !evicted {
-		t.Fatalf("evict workspace = %v %v", evicted, err)
-	}
-	pending := readArtifact(t, store, read.BuildKey)
-	if blocked, err := store.BlockArtifactCleanup(ctx, pending, "image in use"); err != nil || !blocked {
-		t.Fatalf("block workspace = %v %v", blocked, err)
-	}
-	ageArtifact(t, store, read.BuildKey)
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	profile := environment.Profile{ID: "evicted-workspace", OwnerID: "owner", Name: "Evicted workspace", Revision: 1, Definition: environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}, CreatedAt: now, UpdatedAt: now}
-	if err := store.CreateEnvironmentProfile(ctx, profile); err != nil {
-		t.Fatal(err)
-	}
-	if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, profile.Revision, resolution, now); err != nil || !applied {
-		t.Fatalf("desired = %v %v", applied, err)
-	}
-	stored, err := store.EnvironmentProfile(ctx, profile.OwnerID, profile.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	projected, err := store.ProjectEnvironmentProfiles(ctx, []environment.Profile{stored}, tools.ServiceConfig{}, time.Now().UTC())
-	if err != nil || !projected[0].Preparation.CanRetry || projected[0].Preparation.ArtifactGeneration != read.Generation {
-		t.Fatalf("the blocked removal offers no profile Retry: %+v %v", projected[0].Preparation, err)
-	}
-	accepted, err := store.RequestEnvironmentRetryCAS(ctx, profile.OwnerID, profile.ID, stored.Revision, projected[0].Preparation.Identity, tools.ServiceConfig{}, time.Now().UTC())
-	if err != nil || !accepted.RetryRequested || accepted.RetryArtifactGeneration != read.Generation || accepted.RetryFingerprint != resolution.EnvironmentFingerprint {
-		t.Fatalf("accepted Retry = %+v %v", accepted, err)
-	}
-	// The worker applies the accepted Retry under the profile's operation.
-	operationID := fmt.Sprintf("environment-retry:%s:%d:%d", accepted.ID, accepted.Revision, accepted.RetrySequence)
-	reopened, err := store.RetryArtifact(ctx, read.BuildKey, accepted.RetryArtifactGeneration, operationID, 4)
-	if err != nil || !reopened.CleanupPending || reopened.CleanupBlocked || reopened.Generation != read.Generation || reopened.Attempt == nil || reopened.Attempt.Locator != read.Attempt.Locator || !reopened.EvictionRemoving() {
-		t.Fatalf("the profile Retry did not reopen cleanup of the same attempt: %+v %v", reopened, err)
-	}
-	if scheduled, err := store.MarkEnvironmentRetryScheduledCAS(ctx, accepted.ID, accepted.Revision, accepted.RetrySequence, resolution.EnvironmentFingerprint, time.Now().UTC()); err != nil || !scheduled {
-		t.Fatalf("scheduled = %v %v", scheduled, err)
-	}
-	if repeated, err := store.RetryArtifact(ctx, read.BuildKey, accepted.RetryArtifactGeneration, operationID, 4); err != nil || !repeated.CleanupPending || repeated.RetryReceipt == nil || repeated.RetryReceipt.OperationID != operationID {
-		t.Fatalf("a repeated profile Retry = %+v %v", repeated, err)
-	}
-	if done, err := store.CompleteArtifactCleanup(ctx, read.BuildKey, read.Generation); err != nil || !done {
-		t.Fatalf("complete workspace = %v %v", done, err)
-	}
-	if requeued, err := store.RequeueEvictedArtifact(ctx, read.BuildKey, read.Generation, 4); err != nil || requeued.Status != tools.ArtifactQueued {
-		t.Fatalf("requeue workspace = %+v %v", requeued, err)
 	}
 }
 
@@ -786,7 +715,7 @@ func TestCandidateReadyWithoutArtifactRecordStaysUsable(t *testing.T) {
 	local := retentionLocal("a")
 	resolution := environment.Resolution{
 		ResolvedAt: now, ValidUntil: now.Add(2 * time.Hour), Platform: local.Platform,
-		BaseImage: "sha256:" + strings.Repeat("b", 64), BuildContract: "prebuilt-v1", InstallerIdentity: "prebuilt", BuildInputDigest: "prebuilt",
+		BaseImage: "sha256:" + strings.Repeat("b", 64), BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "prebuilt", BuildInputDigest: "prebuilt",
 		Tools:          []environment.Tool{{ID: "codex", Version: "0.157.0", Backend: "npm", SourceIdentity: "npm:@openai/codex@0.157.0", CatalogRev: 1}},
 		WorkspaceImage: local.ImageID, LocalImage: local, Services: []environment.Service{},
 	}
@@ -794,10 +723,10 @@ func TestCandidateReadyWithoutArtifactRecordStaysUsable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := store.SetEnvironmentDesiredCAS(ctx, profile.ID, profile.Revision, resolution, now); err != nil || !applied {
+	if applied, err := store.SetLegacyFixtureTarget(ctx, profile.ID, profile.Revision, resolution, now); err != nil || !applied {
 		t.Fatalf("desired = %v %v", applied, err)
 	}
-	if applied, err := store.CompleteEnvironmentResolutionCAS(ctx, profile.ID, profile.Revision, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
+	if applied, err := store.PublishLegacyFixture(ctx, profile.ID, profile.Revision, resolution.EnvironmentFingerprint, resolution, now); err != nil || !applied {
 		t.Fatalf("ready = %v %v", applied, err)
 	}
 	if _, err := store.Artifact(ctx, resolution.WorkspaceBuildKey); !errors.Is(err, session.ErrToolUnavailable) {

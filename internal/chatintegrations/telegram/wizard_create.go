@@ -258,12 +258,30 @@ func wizardCreateRefusal(err error, config conversation.Configuration) *wizardRe
 
 func (w *worker) linkCreatedRoom(ctx context.Context, r *room, created conversation.Conversation) {
 	link := Link{OwnerID: w.owner, BotID: w.config.BotID, ChatID: r.id, ConversationID: created.ID}
-	if err := w.service.deps.Links.InsertTelegramLink(ctx, link, created.EventSeq); err != nil {
+	var generation string
+	insert := func(ctx context.Context, _ conversation.Conversation) error {
+		var err error
+		generation, err = w.service.deps.Links.InsertTelegramConnectedLink(ctx, link, created.EventSeq)
+		return err
+	}
+	var err error
+	if connections := w.service.deps.Connections; connections != nil {
+		err = connections.UnderUnlinkedSandbox(ctx, w.owner, created, insert)
+	} else {
+		err = insert(ctx, created)
+	}
+	if err != nil {
 		resultCtx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
 		defer cancel()
 		current, lookupErr := w.link(resultCtx, r)
 		if lookupErr != nil || current != link {
 			name := chatintegrations.LookupRoomName(resultCtx, w.service.deps.Sandboxes, w.owner, created.SessionID)
+			if lookupErr == nil && errors.Is(err, chatintegrations.ErrConversationLinked) {
+				w.presentWizard(resultCtx, r, wizardView{text: name + " was connected in another chat. Send /new to create another room."})
+				r.stopWizardObserver()
+				r.wizard, r.wizardCard, r.menu = nil, nil, nil
+				return
+			}
 			w.blockWizard(resultCtx, r, created.ID, "Pandbox created "+name+" but could not confirm the chat link. "+wizardWebCheck(name))
 			return
 		}
@@ -275,16 +293,23 @@ func (w *worker) linkCreatedRoom(ctx context.Context, r *room, created conversat
 	// The card is only needed for the ready edit. A failed edit must not
 	// retain a completed wizard after this link closes.
 	defer func() { r.wizardCard = nil }()
+	if w.startLinkedRoom(ctx, r, link, generation, created) {
+		w.readyRoom(ctx, r, link, created)
+		w.installLinkCommands(ctx, link, created.Paired())
+	}
+}
+
+func (w *worker) startLinkedRoom(ctx context.Context, r *room, link Link, generation string, created conversation.Conversation) bool {
 	if changed := w.service.deps.ConversationChanged; changed != nil {
 		changed(created.OwnerID, created.SessionID)
 	}
 	w.workspaceChanged()
+	r.freshGeneration = generation
 	w.startPresence(ctx, r, link)
 	if err := w.followOutput(ctx, r, link); err != nil {
 		if errors.Is(err, errAccessDenied) || errors.Is(err, errAccessUnknown) {
-			return
+			return false
 		}
 	}
-	w.readyRoom(ctx, r, link, created)
-	w.installLinkCommands(ctx, link, created.Paired())
+	return true
 }

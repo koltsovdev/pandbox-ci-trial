@@ -65,6 +65,10 @@ func (s *eventSender) restoreThread(role conversation.Role, thread OutputThread)
 // card again. Its thread boundary still belongs in the cursor update.
 func (s *eventSender) settleSkippedThreadEvent(current conversation.Conversation, event conversation.Event) {
 	s.placement.BreakThinking()
+	s.applyUnrenderedBoundary(current, event)
+}
+
+func (s *eventSender) applyUnrenderedBoundary(current conversation.Conversation, event conversation.Event) {
 	role := event.Role
 	switch event.Type {
 	case conversation.EventAgentTurn:

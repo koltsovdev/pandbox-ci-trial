@@ -15,7 +15,7 @@ import { startAPIHTTP } from './api-http.mjs';
 import { createMultiplexer, MAX_LOGICAL_CHANNELS } from './multiplex.mjs';
 import { agentObservationCurrent, createSandboxMetadata } from './sandbox-metadata.mjs';
 import {materializeEnvironmentContext,renderEnvironmentGuide} from './environment-context.mjs';
-import {DOWNLOAD_CACHE} from './project-preparation.mjs';
+import {DOWNLOAD_CACHE, PRIVATE_BROWSER_PATH} from './project-preparation.mjs';
 import {processProfileEnvironment} from './process-spec.mjs';
 import {failureDiagnostic,sanitizeFailure} from './failure-diagnostics.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -32,6 +32,7 @@ import headless from '@xterm/headless';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { decodeFrames, frameByteLength, MAX_FRAME_BYTES } from './framing.mjs';
 import { buildProcessSpec, createProcessSpecTransfer, loadProcessProfile, publicProcessProfile } from './process-spec.mjs';
+import { activateToolLaunch, ToolMountRejected } from './tool-launch.mjs';
 import { ClientWriter } from './client-writer.mjs';
 import { atomicJSON, readJSON } from './durable-store.mjs';
 import { cleanupTerminal } from './terminal-cleanup.mjs';
@@ -115,7 +116,8 @@ export async function startAgent(options = {}) {
   const socketPath = resolve(options.socketPath ?? process.env.PANDBOX_RUNTIME_SOCKET ?? join(stateDir, 'agent.sock'));
   const workspace = resolve(options.workspace ?? process.env.PANDBOX_RUNTIME_WORKSPACE ?? '/workspace/repo');
   const supervisorPath = resolve(options.supervisorPath ?? process.env.PANDBOX_SUPERVISOR ?? '/opt/pandbox/runtime/bin/pandbox-supervisor');
-  const processProfilePath = resolve(options.processProfilePath ?? process.env.PANDBOX_PROCESS_PROFILE ?? '/opt/pandbox/runtime/process-profile.json');
+  const baseProcessProfile = resolve(options.processProfilePath ?? process.env.PANDBOX_PROCESS_PROFILE ?? '/opt/pandbox/runtime/process-profile.json');
+  const processProfilePath = await activateToolLaunch(process.env.PANDBOX_TOOL_LAUNCH, baseProcessProfile);
   const cgroupProbePath = resolve(options.cgroupProbePath ?? process.env.PANDBOX_CGROUP_PROBE ?? '/opt/pandbox/runtime/bin/pandbox-cgroup-probe');
 	const fileHelperPath = resolve(options.fileHelperPath ?? process.env.PANDBOX_FILE_HELPER ?? '/opt/pandbox/runtime/bin/pandbox-runtime-bridge');
 	const processProfile = await loadProcessProfile(processProfilePath, options.processProfile);
@@ -2279,7 +2281,12 @@ export async function startAgent(options = {}) {
   if (message.type === 'environment.context') {
    if(!admissionOpen || identity.role!=='workspace')throw protocolError('admission_closed','Workspace admission is closed');
    const selected=message.context?.browser_path??'';
-   if(selected && !['/opt/pandbox/environment/browsers','/workspace/.pandbox-browsers'].includes(selected))throw protocolError('environment_context_invalid','Browser path is invalid');
+   // Project preparation reuses the browser from its frozen process profile,
+   // or installs the project's revision in its private workspace directory.
+   if(selected && selected!==processProfile.environment.PLAYWRIGHT_BROWSERS_PATH &&
+      selected!==PRIVATE_BROWSER_PATH && selected!=='/opt/pandbox/environment/browsers') {
+    throw protocolError('environment_context_invalid','Browser path is invalid');
+   }
    const result=await environmentContextQueue.add(()=>materializeEnvironmentContext(message.context,{identity,stateDir,publicDir:options.environmentContextDir??'/run/pandbox',writeGuide:writeEnvironmentGuide}));
    browserPath=selected;
    await recordAudit('environment_context_materialized',{revision:result.revision,outcome:'confirmed'});
@@ -3116,7 +3123,11 @@ async function awaitSupervisorAcceptance(filename, timeout = 5_000, supervisorPr
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const agent = await startAgent();
+  const agent = await startAgent().catch(error => {
+    if (!(error instanceof ToolMountRejected)) throw error;
+    console.error(error.message);
+    process.exit(error.exitCode);
+  });
   const shutdown = async () => { await agent.close({ terminate: true }); process.exit(0); };
   process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
 }

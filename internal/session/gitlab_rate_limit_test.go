@@ -18,8 +18,8 @@ type gitLabLimitedPlanner struct {
 	calls     int
 }
 
-func (p *gitLabLimitedPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) ([]GitAccess, error) {
-	return nil, nil
+func (p *gitLabLimitedPlanner) MaterializeWorkspace(context.Context, Record, PreparationPlan) (MaterializedWorkspace, error) {
+	return MaterializedWorkspace{}, nil
 }
 
 func (p *gitLabLimitedPlanner) BuildPreparationPlan(context.Context, Record) (PreparationPlan, error) {
