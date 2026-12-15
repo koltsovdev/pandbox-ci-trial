@@ -30,8 +30,8 @@ type credentialPublisher struct{ publicationRuntime }
 
 type publicationCatalog struct{}
 
-func (publicationCatalog) ReadyForRole(context.Context, string, string) (artifact.LocalImage, artifact.Ref, error) {
-	return artifact.LocalImage{}, artifact.Ref{}, errors.New("fixture must not provision a login owner")
+func (publicationCatalog) ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error) {
+	return artifact.LocalImage{}, nil, errors.New("fixture must not provision a login owner")
 }
 
 func (credentialPublisher) PublishClaudeAuth(context.Context, string, string, int64, []byte, appRuntime.ClaudeContextSettings) error {
@@ -47,6 +47,9 @@ type preparingClaudeProfile struct{}
 
 func (preparingClaudeProfile) EnvironmentProfile(context.Context, string, string) (environment.Profile, error) {
 	return environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Status: "preparing"}, nil
+}
+func (p preparingClaudeProfile) EnvironmentProfileForAdmission(ctx context.Context, owner, id string) (environment.Profile, error) {
+	return p.EnvironmentProfile(ctx, owner, id)
 }
 func (preparingClaudeProfile) SessionByIdempotencyKey(context.Context, string) (session.Record, error) {
 	return session.Record{}, session.ErrNotFound

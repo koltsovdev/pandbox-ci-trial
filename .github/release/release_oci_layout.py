@@ -4,24 +4,20 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import gzip
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
+import struct
 import tarfile
 import tempfile
-from threading import Thread
 from typing import Optional
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-
-from release_policy import distinct_keys
-from release_payload import BINARY_BYTES, MAX_FILE_BYTES, sha256
+import zlib
 
 
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -40,7 +36,20 @@ MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_LAYER_BYTES = 1024 * 1024 * 1024
 MAX_EXPANDED_LAYER_BYTES = 2 * MAX_LAYER_BYTES
 MAX_TAR_ENTRIES = 100_000
+MAX_FILE_BYTES = 160 * 1024 * 1024
 CHUNK = 1024 * 1024
+PAYLOAD_PARSE_ERRORS = (tarfile.TarError, EOFError, zlib.error, struct.error, AttributeError)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def distinct_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return fields
 
 
 @dataclass(frozen=True)
@@ -139,47 +148,6 @@ class Registry:
             yield response
 
 
-@contextmanager
-def private_artifact_registry(repositories):
-    """Read back the received private CI artifact as digest-addressed OCI GETs."""
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            route = self.path.removeprefix("/v2/").rsplit("/", 2)
-            if not self.path.startswith("/v2/") or len(route) != 3:
-                self.send_error(404)
-                return
-            name, kind, digest = route
-            expected = repositories.get(name)
-            if (expected is None or not DIGEST.fullmatch(digest) or kind not in ("manifests", "blobs")
-                    or (kind == "manifests" and expected[1].digest != digest)):
-                self.send_error(404)
-                return
-            layout, leaf = expected
-            media_type = leaf.media_type if kind == "manifests" else "application/octet-stream"
-            try:
-                with layout._open_key("blobs/sha256/" + digest[7:]) as source:
-                    self.send_response(200)
-                    self.send_header("Content-Type", media_type)
-                    self.send_header("Docker-Content-Digest", digest)
-                    self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
-                    self.end_headers()
-                    shutil.copyfileobj(source, self.wfile, CHUNK)
-            except (OSError, ValueError):
-                self.close_connection = True
-
-        def log_message(self, *_):
-            return
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}"
-        finally:
-            server.shutdown()
-            worker.join()
-
-
 def document(data):
     if not 0 < len(data) <= MAX_JSON_BYTES:
         raise ValueError("OCI JSON size is out of range")
@@ -189,11 +157,6 @@ def document(data):
     if not isinstance(value, dict):
         raise ValueError("OCI JSON object required")
     return value
-
-
-def normalized_json(raw, value):
-    decoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return (decoded,) if decoded != raw.strip() else ()
 
 
 def copy_verified(store, descriptor, target=None, *, manifest=False):
@@ -279,7 +242,7 @@ class LayerFile:
     data: Optional[bytes] = None
 
 
-def read_layer(source, scan, collect):
+def read_layer(source, collect):
     """Read physical tar headers so PAX and whiteouts cannot hide bytes."""
     files = {}
     overrides = {}
@@ -302,9 +265,6 @@ def read_layer(source, scan, collect):
         if any(read_exact(source, -member.size % tarfile.BLOCKSIZE)):
             raise ValueError("invalid OCI tar padding")
         if member.type in (tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
-            scan.inspect("tar header:" + member.name, header, projection=BINARY_BYTES.sub(b"\n", header))
-            scan.require_markers(data, "sha256:" + sha256(data))
-            scan.inspect("tar metadata", data if member.type == tarfile.XHDTYPE else data.rstrip(b"\0"))
             fields = (pax_fields(data) if member.type == tarfile.XHDTYPE else
                       {b"path" if member.type == tarfile.GNUTYPE_LONGNAME else b"linkpath": data.rstrip(b"\0")})
             if fields.keys() & overrides.keys():
@@ -312,17 +272,11 @@ def read_layer(source, scan, collect):
             overrides.update(fields)
             continue
         name = entry_name(overrides.get(b"path", member.name.encode()).decode("utf-8"))
-        link = overrides.get(b"linkpath", member.linkname.encode())
         overrides.clear()
-        scan.inspect("tar header:" + name, header, projection=BINARY_BYTES.sub(b"\n", header))
-        scan.inspect("tar name:" + name, name.encode())
-        if link:
-            scan.inspect("tar link", link)
         if name in files:
             raise ValueError("duplicate OCI layer path")
         if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
-            digest = scan.inspect(name, data)
-            files[name] = LayerFile(digest, member.mode, member.size, data if collect(name) else None)
+            files[name] = LayerFile("sha256:" + sha256(data), member.mode, member.size, data if collect(name) else None)
         elif member.type in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE,
                              tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE) and not data:
             files[name] = member.type
@@ -373,7 +327,7 @@ def apply_layer(files, additions):
                  if not name.rsplit("/", 1)[-1].startswith(".wh."))
 
 
-def read_image(store, leaf, platform, scan=None, *, public_labels=None):
+def read_image(store, leaf, platform):
     raw_manifest = read_object(store, leaf, manifest=True)
     manifest = document(raw_manifest)
     if (set(manifest) - {"schemaVersion", "mediaType", "config", "layers", "annotations"}
@@ -395,12 +349,6 @@ def read_image(store, leaf, platform, scan=None, *, public_labels=None):
     if (rootfs.get("type") != "layers" or not isinstance(diff_ids, list) or len(layers) != len(diff_ids)
             or any(not isinstance(diff_id, str) or not DIGEST.fullmatch(diff_id) for diff_id in diff_ids)):
         raise ValueError("OCI root filesystem differs from the layer graph")
-    if scan is not None:
-        scan.inspect("manifest", raw_manifest, extra_text=normalized_json(raw_manifest, manifest))
-        observed = configuration.get("config", {}).get("Labels", {})
-        fingerprints = [value for key, value in (public_labels or {}).items() if observed.get(key) == value]
-        scan.inspect("config", raw_config, public_fingerprints=fingerprints,
-                     extra_text=normalized_json(raw_config, configuration))
     return Image(leaf, config, layers, tuple(diff_ids), configuration, {})
 
 
@@ -410,8 +358,8 @@ def verify_layer(store, layer, diff_id, expanded):
         expanded_layer(compressed, layer.media_type, expanded, diff_id)
 
 
-def verify_image(store, leaf, platform, scan, collect, checked_layers, *, public_labels=None, upstream_layers=frozenset()):
-    image = read_image(store, leaf, platform, scan, public_labels=public_labels)
+def verify_image(store, leaf, platform, collect, checked_layers, *, upstream_layers=frozenset()):
+    image = read_image(store, leaf, platform)
     for layer, diff_id in zip(image.layers, image.diff_ids):
         scope = getattr(store, "cache_scope", None) or store
         raw_key = scope, layer, diff_id
@@ -423,7 +371,7 @@ def verify_image(store, leaf, platform, scan, collect, checked_layers, *, public
         else:
             with tempfile.TemporaryFile() as expanded:
                 verify_layer(store, layer, diff_id, expanded)
-                checked_layers[contents_key] = read_layer(expanded, scan, collect)
+                checked_layers[contents_key] = read_layer(expanded, collect)
         checked_layers[raw_key] = True
         if not inherited:
             apply_layer(image.files, checked_layers[contents_key])

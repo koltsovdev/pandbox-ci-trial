@@ -75,7 +75,7 @@ func TestGitHubOnlyOwnerWithDefaultGlabStartsAGitHubRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []session.GitAccess{{Source: "github", Host: "github.com"}}; !reflect.DeepEqual(access, want) {
+	if want := []session.GitAccess{{Source: "github", Host: "github.com"}}; !reflect.DeepEqual(access.GitAccess, want) {
 		t.Fatalf("access = %+v", access)
 	}
 	if netrc := string(fileContent(runtime.files, "/home/sandbox/.netrc")); netrc != "machine github.com\nlogin x-access-token\npassword ghp_token\n" {
@@ -101,7 +101,7 @@ func TestBothSourcesShareOneNetrcWithConfiguredHostsAndCLIs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []session.GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}, {Source: "github", Host: "github.com", CLI: "gh"}}; !reflect.DeepEqual(access, want) {
+	if want := []session.GitAccess{{Source: "gitlab", Host: "gitlab.example", CLI: "glab"}, {Source: "github", Host: "github.com", CLI: "gh"}}; !reflect.DeepEqual(access.GitAccess, want) {
 		t.Fatalf("access = %+v", access)
 	}
 	netrc := string(fileContent(runtime.files, "/home/sandbox/.netrc"))
@@ -148,16 +148,17 @@ func TestGitLabCAIsScopedToTheGitLabHTTPSAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := string(fileContent(runtime.files, "/home/sandbox/.gitconfig"))
-	if config != "[http \"https://gitlab.example:8443/\"]\n\tsslCAInfo = \"/home/sandbox/.pandbox-git-provider-ca.pem\"\n" {
+	if config != "[user]\n\tname = \"Pandbox Agent\"\n\temail = \"agent@pandbox.invalid\"\n[http \"https://gitlab.example:8443/\"]\n\tsslCAInfo = \"/home/sandbox/.pandbox-git-provider-ca.pem\"\n" {
 		t.Fatalf(".gitconfig = %q", config)
 	}
-	// Without a GitLab credential, no GitLab trust or credential files exist.
+	// Without a GitLab credential, no GitLab trust or credential files exist;
+	// ~/.gitconfig carries the Git identity alone.
 	runtime = &workspaceRuntime{}
 	workspace.Runtime, workspace.Credentials = runtime, storedCredentials{"github/default": "ghp_token"}
 	if _, err := workspace.MaterializeWorkspace(context.Background(), record, plan); err != nil {
 		t.Fatal(err)
 	}
-	if hasWrittenFile(runtime.files, "/home/sandbox/.gitconfig") || strings.Contains(string(fileContent(runtime.files, "/home/sandbox/.netrc")), "gitlab") {
+	if string(fileContent(runtime.files, "/home/sandbox/.gitconfig")) != "[user]\n\tname = \"Pandbox Agent\"\n\temail = \"agent@pandbox.invalid\"\n" || hasWrittenFile(runtime.files, "/home/sandbox/.pandbox-git-provider-ca.pem") || strings.Contains(string(fileContent(runtime.files, "/home/sandbox/.netrc")), "gitlab") {
 		t.Fatalf("files = %+v", runtime.files)
 	}
 }
@@ -216,4 +217,32 @@ func testCertificate(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// The repository page is the clone URL's host and path without ".git", with
+// or without a checkout; a clone URL that does not end in the repository
+// path gives no page.
+func TestBuildPreparationPlanRecordsRepositoryWebURL(t *testing.T) {
+	nested := gitlab.Project{ID: 42, PathWithNamespace: "group/sub/repo", DefaultBranch: "main", HTTPURLToRepo: "https://gitlab.example/gitlab/group/sub/repo.git?ref=x#y"}
+	moved := gitlab.Project{ID: 42, PathWithNamespace: "group/repo", DefaultBranch: "main", HTTPURLToRepo: "https://gitlab.example/other/repo.git"}
+	gitLab := session.Record{OwnerID: "owner", RepositoryID: "42", Capabilities: []string{"gitlab"}}
+	withoutCheckout := gitLab
+	withoutCheckout.Checkout = &session.Checkout{Mode: session.CheckoutNone}
+	for _, test := range []struct {
+		project gitlab.Project
+		record  session.Record
+		want    string
+	}{
+		{nested, gitLab, "https://gitlab.example/gitlab/group/sub/repo"},
+		{nested, withoutCheckout, "https://gitlab.example/gitlab/group/sub/repo"},
+		{moved, gitLab, ""},
+		{nested, session.Record{OwnerID: "owner", RepositoryID: "github:7", Capabilities: []string{"github"}}, "https://github.com/octo/app"},
+		{nested, session.Record{OwnerID: "owner"}, ""},
+	} {
+		workspace := Workspace{GitLab: projectResolver{project: test.project}, GitHub: gitHubResolver{repository: octoApp}}
+		plan, err := workspace.BuildPreparationPlan(context.Background(), test.record)
+		if err != nil || plan.RepositoryWebURL != test.want {
+			t.Fatalf("%s %s: web URL = %q, %v; want %q", test.record.RepositoryID, test.project.HTTPURLToRepo, plan.RepositoryWebURL, err, test.want)
+		}
+	}
 }

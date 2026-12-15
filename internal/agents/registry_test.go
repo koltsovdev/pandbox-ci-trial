@@ -23,21 +23,19 @@ func TestClaudeOffersFable52InPlaceOfFable51(t *testing.T) {
 	}
 }
 
-// GPT-6.2 Astra and GPT-6.2 Sol are offered right after GPT-6.1 Sol, which
-// stays first: clients that preselect a model start with the first one, and
-// adding models does not change that default. Every model offered before
-// keeps its order, and admission of sessions and conversations accepts both
-// new models with every Codex effort.
-func TestCodexOffersGPT62AstraAndSol(t *testing.T) {
+// Keep the default first and check that the newer models are admitted with
+// every Codex effort.
+func TestCodexOffersAstraAndSolModels(t *testing.T) {
 	codex, ok := agents.Lookup(agents.Codex)
 	if !ok {
 		t.Fatal("Codex agent is missing")
 	}
 	added := []agents.Model{
+		{ID: "gpt-6.3-astra", Label: "GPT-6.3 Astra", SupportsEffort: true},
 		{ID: "gpt-6.2-astra", Label: "GPT-6.2 Astra", SupportsEffort: true},
 		{ID: "gpt-6.2-sol", Label: "GPT-6.2 Sol", SupportsEffort: true},
 	}
-	want := []string{"gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol",
+	want := []string{"gpt-6.1-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol",
 		"gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"}
 	got := make([]string, 0, len(codex.Models))
 	for _, model := range codex.Models {

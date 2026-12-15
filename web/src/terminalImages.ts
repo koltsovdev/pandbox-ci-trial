@@ -1,4 +1,6 @@
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+import { MAX_UPLOAD_BYTES } from './attachmentFiles'
+import { binarySize } from './ui/formatNumber'
+
 export const MAX_BATCH_FILES = 10
 export const MAX_PENDING_BYTES = 50 * 1024 * 1024
 export const MAX_IMAGE_DIMENSION = 16_384
@@ -6,23 +8,9 @@ export const MAX_IMAGE_PIXELS = 40_000_000
 
 export type TerminalImage = { file: File; format: 'png' | 'jpeg'; storageName: string; width: number; height: number }
 
-export function filesFromTransfer(transfer: DataTransfer): { files: File[]; urlOnly: boolean } {
-  const fromItems = Array.from(transfer.items ?? [])
-    .filter(item => item.kind === 'file')
-    .map(item => item.getAsFile())
-    .filter((file): file is File => Boolean(file))
-  const files = fromItems.length ? fromItems : Array.from(transfer.files ?? [])
-  const urlOnly = files.length === 0 && Array.from(transfer.types ?? []).some(type => type === 'text/uri-list' || type === 'text/html')
-  return { files, urlOnly }
-}
-
-export function isFileTransfer(transfer: DataTransfer | null): boolean {
-  return Boolean(transfer && Array.from(transfer.types ?? []).includes('Files'))
-}
-
 export async function inspectImage(file: File): Promise<TerminalImage> {
   if (file.size === 0) throw new Error('The image is empty.')
-  if (file.size > MAX_IMAGE_BYTES) throw new Error('Images must be 10 MiB or smaller.')
+  if (file.size > MAX_UPLOAD_BYTES) throw new Error(`Images must be ${binarySize(MAX_UPLOAD_BYTES)} or smaller.`)
   const bytes = new Uint8Array(await file.arrayBuffer())
   let format: TerminalImage['format']
   let dimensions: { width: number; height: number }

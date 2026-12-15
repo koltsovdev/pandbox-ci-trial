@@ -18,6 +18,8 @@ func telegramRoomCommands(paired bool) []botCommand {
 		{"messenger", "View or change Messenger"},
 		{"cancel", "Cancel the Primary turn"},
 		{"close", "Close the room"},
+		{"connect", "Switch to a running sandbox"},
+		{"disconnect", "Disconnect this chat"},
 		{"recap", "View or change Recap"},
 		{"new", "Set up a room"},
 	}
@@ -27,11 +29,11 @@ func telegramRoomCommands(paired bool) []botCommand {
 	return commands
 }
 
-var unlinkedOwnerCommands = []botCommand{{"new", "Set up a room"}}
+var unlinkedOwnerCommands = []botCommand{{"new", "Set up a room"}, {"connect", "Connect to a running sandbox"}}
 
 type botCommandScope struct {
 	Type   string `json:"type"`
-	ChatID int64  `json:"chat_id"`
+	ChatID int64  `json:"chat_id,omitempty"`
 	UserID int64  `json:"user_id,omitempty"`
 }
 
@@ -54,6 +56,10 @@ func (c client) configureCommands(ctx context.Context, chatID, owner int64, comm
 	if !ok {
 		return
 	}
+	c.configureCommandScope(ctx, scope, commands)
+}
+
+func (c client) configureCommandScope(ctx context.Context, scope botCommandScope, commands []botCommand) {
 	if len(commands) == 0 {
 		_ = c.presenceAction(ctx, "deleteMyCommands", struct {
 			Scope botCommandScope `json:"scope"`
@@ -64,6 +70,13 @@ func (c client) configureCommands(ctx context.Context, chatID, owner int64, comm
 		Scope    botCommandScope `json:"scope"`
 		Commands []botCommand    `json:"commands"`
 	}{scope, commands})
+}
+
+// A group gets the bot's generic commands unless the owner's linked
+// chat-member scope overrides them. Unlink then needs only to delete that
+// override, and unbinding can clear the fallback without a list of old chats.
+func (c client) configureUnlinkedGroups(ctx context.Context, commands []botCommand) {
+	c.configureCommandScope(ctx, botCommandScope{Type: "all_group_chats"}, commands)
 }
 
 func (w *worker) installLinkCommands(ctx context.Context, link Link, paired bool) {
@@ -85,6 +98,7 @@ func (w *worker) installBoundCommands() {
 	}
 	ctx, stop := context.WithTimeout(w.ctx, roomActionTimeout)
 	defer stop()
+	w.installUnlinkedGroupCommands(ctx, owner)
 	links, _ := w.service.deps.Links.TelegramLinks(ctx, w.owner, w.config.BotID)
 	private := false
 	for _, link := range links {
@@ -110,6 +124,15 @@ func (w *worker) installBoundCommands() {
 	}
 }
 
+func (w *worker) installUnlinkedGroupCommands(ctx context.Context, owner int64) {
+	s := w.service
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.worker == w && w.ctx.Err() == nil && w.bound.Load() == owner {
+		w.client.configureUnlinkedGroups(ctx, unlinkedOwnerCommands)
+	}
+}
+
 func (s *Service) clearBoundCommands(ctx context.Context, owner string, config credentials.TelegramConfig) {
 	if config.BoundUserID <= 0 || config.BotID <= 0 || config.BotToken == "" {
 		return
@@ -117,6 +140,7 @@ func (s *Service) clearBoundCommands(ctx context.Context, owner string, config c
 	ctx, stop := context.WithTimeout(ctx, requestTimeout)
 	defer stop()
 	api := s.newClient(config.BotToken)
+	api.configureUnlinkedGroups(ctx, nil)
 	api.configureCommands(ctx, config.BoundUserID, config.BoundUserID, nil)
 	if s.deps.Links == nil {
 		return

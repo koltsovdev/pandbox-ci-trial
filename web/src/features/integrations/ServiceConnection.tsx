@@ -4,26 +4,26 @@ import { DialogActions } from "../../ui/DialogActions";
 import { EditableIcon } from "../../ui/EditableIcon";
 import { SavedCredential, type SavedCredentialProps } from "../../ui/SavedCredential";
 import { IconUpload } from "../../ui/IconUpload";
-import { IconMessageCircle } from "@tabler/icons-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../../api";
+import { agentBadgeURL } from "../../agents";
 import { useAccess } from "../auth/useProtectedRead";
 import { IntegrationDialog } from "./IntegrationDialog";
 import { useIntegrationIcons } from "./IntegrationIcons";
 import github from "./service-icons/github.svg";
-import gitlab from "./service-icons/gitlab.svg";
 import openai from "./service-icons/openai.png";
 import mattermost from "./service-icons/mattermost.svg";
+import telegram from "./service-icons/telegram.svg";
 import "./services.css";
 
 const services = {
   github: { name: "GitHub", purpose: "Source repositories", mark: github },
-  gitlab: { name: "GitLab", purpose: "Source repositories", mark: gitlab },
-  claude: { name: "Claude Code", purpose: "Coding agent", mark: "/agent-icons/claude.png" },
-  codex: { name: "Codex", purpose: "Coding agent", mark: "/agent-icons/codex.png" },
+  gitlab: { name: "GitLab", purpose: "Source repositories", mark: `${import.meta.env.BASE_URL}service-icons/gitlab.svg` },
+  claude: { name: "Claude Code", purpose: "Coding agent", mark: agentBadgeURL("claude") },
+  codex: { name: "Codex", purpose: "Coding agent", mark: agentBadgeURL("codex") },
   openai: { name: "OpenAI API", purpose: "Voice transcription", mark: openai },
   mattermost: { name: "Mattermost", purpose: "Sandbox controls from chat", mark: mattermost },
-  telegram: { name: "Telegram", purpose: "Sandbox controls from chat", mark: null },
+  telegram: { name: "Telegram", purpose: "Sandbox controls from chat", mark: telegram },
 };
 
 export type ConnectionStatus = {
@@ -79,11 +79,11 @@ export function ServiceConnection({ provider, status, tone = "neutral", dialogSt
     setConfirmDisconnect(false);
   };
   const { name, purpose, mark } = services[provider];
-  const iconURL = slot?.url || mark || "";
+  const iconURL = slot?.url || mark;
   const iconClass = `service-icon service-icon-${provider}`;
-  const icon = iconURL
-    ? <img className={iconClass} data-custom={slot?.custom || undefined} src={iconURL} width={32} height={32} alt="" />
-    : <IconMessageCircle className={iconClass} size={32} aria-hidden="true" />;
+  const paperBackground = !slot?.custom && ["github", "mattermost", "telegram"].includes(provider);
+  const icon = <img className={iconClass} data-custom={slot?.custom || undefined} data-paper={paperBackground || undefined}
+    src={iconURL} width={32} height={32} alt="" />;
   // Keep the trigger in this Manage session once it has opened the editor.
   // A provider refresh may change the row action, but focus still returns here.
   const editableIcon = icons && iconService && (canEditIcon || iconEditor !== null)
@@ -99,7 +99,6 @@ export function ServiceConnection({ provider, status, tone = "neutral", dialogSt
           type="button"
           variant="secondary"
           className="service-action-button"
-          data-primary={action !== "Manage"}
           aria-label={`${action} ${name}`}
           aria-haspopup={opensDialog ? "dialog" : undefined}
           onClick={() => {
@@ -143,6 +142,7 @@ export function ServiceConnection({ provider, status, tone = "neutral", dialogSt
       {icons && iconService && <IconUpload
         name={name}
         url={iconURL}
+        paperBackground={paperBackground}
         opened={ready && iconEditor === "open"}
         onCancel={() => setIconEditor("closed")}
         custom={slot?.custom ?? false}
