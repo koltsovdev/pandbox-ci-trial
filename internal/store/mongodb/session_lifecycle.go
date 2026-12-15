@@ -221,6 +221,41 @@ func (s *Store) RequestSessionDeletion(ctx context.Context, id, operationID stri
 	return session.LifecycleConflict, nil
 }
 
+func (s *Store) RequestServiceRetry(ctx context.Context, ownerID, id, serviceID string, generation int64, now time.Time) (session.Record, error) {
+	if err := s.checkMutation(); err != nil {
+		return session.Record{}, err
+	}
+	const steps = "lifecycle.provision.spec.service_steps"
+	// Match the current service and sandbox state atomically. Observation and
+	// project preparation can advance the lifecycle revision while these
+	// preconditions still hold. Fence any controller write already in flight.
+	filter := bson.M{
+		"_id": id, "owner_id": ownerID, "status": session.StateReady,
+		"lifecycle.schema_version": session.LifecycleSchemaVersion, "lifecycle.owner_generation": generation,
+		"lifecycle.pending_delete": nil, "lifecycle.delete": nil,
+		steps: bson.M{"$elemMatch": bson.M{"id": serviceID, "health": "degraded"}},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			steps + ".$.health": "recovering", "lifecycle.next_attempt_at": now, "updated_at": now,
+		},
+		"$unset": bson.M{steps + ".$.health_failures": "", "lifecycle.retry": ""},
+		"$inc":   bson.M{"lifecycle.revision": 1, "view_revision": 1},
+	}
+	var record session.Record
+	err := s.lifecycleCollection().FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&record)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		err = s.lifecycleCollection().FindOne(ctx, bson.M{"_id": id, "owner_id": ownerID}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return session.Record{}, session.ErrNotFound
+		}
+		if err == nil {
+			return session.Record{}, session.ErrInvalidInput
+		}
+	}
+	return record, err
+}
+
 func (s *Store) ClaimSessionLifecycle(ctx context.Context, id string, expectedRevision, generation int64, now time.Time) (session.Record, session.LifecycleWriteOutcome, error) {
 	if err := s.checkMutation(); err != nil {
 		return session.Record{}, "", err

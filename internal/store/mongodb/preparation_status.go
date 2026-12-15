@@ -2,14 +2,14 @@ package mongodb
 
 import (
 	"context"
-	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/config"
+	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 const preparationDisplayLimit = config.ToolArtifactQueue
@@ -18,7 +18,51 @@ func (s *Store) PreparationStatus(ctx context.Context) (tools.PreparationStatus,
 	return s.PreparationStatusForCatalog(ctx, tools.ServiceConfig{})
 }
 
-func (s *Store) PreparationStatusForCatalog(ctx context.Context, config tools.ServiceConfig) (tools.PreparationStatus, error) {
+func (s *Store) addPreparationUnits(ctx context.Context, result *tools.PreparationStatus, units map[string]tools.ToolUnitJob, demand map[string]environment.PreparationOrder, active map[string]bool) error {
+	rows := make([]tools.ToolUnitJob, 0, len(units))
+	var sources []string
+	for _, unit := range units {
+		if active[unit.Key] || unit.Status == tools.ArtifactReady || unit.Status == tools.ArtifactBuilding {
+			continue
+		}
+		rows = append(rows, unit)
+		if source := unit.AcquisitionSource(); source != "" {
+			sources = append(sources, source)
+		}
+	}
+	now := result.ObservedAt
+	waits, err := s.toolUnitSourceWaits(ctx, sources, now)
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(rows, func(a, b tools.ToolUnitJob) int {
+		left, right := demand[a.Key], demand[b.Key]
+		left.QueuedAt, right.QueuedAt = a.CreatedAt, b.CreatedAt
+		return left.Compare(right)
+	})
+	position := 0
+	for _, unit := range rows {
+		item := tools.PreparationQueueItem{BuildKey: unit.Key, Component: unit.Input.Tool, Version: unit.Input.Version,
+			Kind: "tool", State: "queued", Stage: unit.Stage, RetryAt: unit.NextAttempt}
+		wait := waits[unit.AcquisitionSource()]
+		switch {
+		case unit.Status == tools.ArtifactFailed || result.WorkerState == "blocked":
+			item.State = "blocked"
+		case wait.Due.After(now) || item.RetryAt != nil && now.Before(*item.RetryAt):
+			item.State = "retry"
+			if item.RetryAt == nil || wait.Due.After(*item.RetryAt) {
+				item.RetryAt = &wait.Due
+			}
+		case result.WorkerState == "ready" && unit.FrozenDigest != "":
+			position++
+			item.Position = position
+		}
+		addPreparationWait(result, item)
+	}
+	return nil
+}
+
+func (s *Store) PreparationStatusForCatalog(ctx context.Context, _ tools.ServiceConfig) (tools.PreparationStatus, error) {
 	now := time.Now().UTC()
 	pool, err := s.readPreparationPool(ctx)
 	if err != nil {
@@ -26,14 +70,23 @@ func (s *Store) PreparationStatusForCatalog(ctx context.Context, config tools.Se
 	}
 	result := tools.PreparationStatus{ConfiguredConcurrency: tools.PreparationConcurrency, EffectiveConcurrency: pool.Effective, ConfiguredRevision: pool.ConfiguredRevision, EffectiveRevision: pool.EffectiveRevision, Revision: pool.Revision, ObservedAt: now, WorkerState: "ready"}
 	result.Queue = &tools.PreparationQueue{Items: []tools.PreparationQueueItem{}}
-	var state tools.WorkerState
-	err = s.database.Collection(ToolWorkerStateCollection).FindOne(ctx, bson.M{"_id": tools.WorkerStateID}).Decode(&state)
-	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+	state, serviceImages, err := s.readWorkerObservation(ctx)
+	if err != nil {
 		return result, err
 	}
 	applyPreparationWorkerHealth(&result, pool, state, now)
-	jobs, activeKeys, activeProfiles := activePreparationReservations(pool, now)
+	result.ServiceImages = tools.PublicServiceImages(serviceImages, state, now)
+	jobs, activeKeys, _ := activePreparationReservations(pool, now)
 	result.Jobs, result.ActiveCount = jobs, len(jobs)
+	profiles, err := s.ListDesiredEnvironmentProfiles(ctx)
+	if err != nil {
+		return result, err
+	}
+	demand := tools.ToolUnitDemand(profiles)
+	units, err := s.ListToolUnits(ctx, slices.Collect(maps.Keys(demand)))
+	if err != nil {
+		return result, err
+	}
 	artifacts, err := s.preparationArtifacts(ctx)
 	if err != nil {
 		return result, err
@@ -45,10 +98,7 @@ func (s *Store) PreparationStatusForCatalog(ctx context.Context, config tools.Se
 			addPreparationArtifact(&result, a, now)
 		}
 	}
-	if err := s.addProfilePreparationStatus(ctx, profileQueueProjection{result: &result, active: activeProfiles, now: now, config: config}); err != nil {
-		return result, err
-	}
-	if err := s.rankPreparationBuilds(ctx, &result); err != nil {
+	if err := s.addPreparationUnits(ctx, &result, units, demand, activeKeys); err != nil {
 		return result, err
 	}
 	for _, slot := range result.Jobs {
@@ -58,6 +108,9 @@ func (s *Store) PreparationStatusForCatalog(ctx context.Context, config tools.Se
 		}
 		if slot.Kind != "build" {
 			item.Kind = "check"
+		}
+		if unit, exists := units[slot.BuildKey]; slot.Kind == "unit" && exists {
+			item.Kind, item.Component, item.Version = "tool", unit.Input.Tool, unit.Input.Version
 		}
 		item.BuildKey, item.ProfileID = slot.BuildKey, slot.ProfileID
 		item.State, item.Stage = "active", slot.Stage

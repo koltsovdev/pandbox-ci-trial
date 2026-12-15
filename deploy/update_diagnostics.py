@@ -201,7 +201,7 @@ def safe_failure(error):
     # The protected authoritative journal retains original operational causes.
     # Export only closed categories: ASCII paths/names are still personal text.
     allowed = {
-        'prepared_update_refused', 'protected_input_stat_failed',
+        'prepared_update_refused', 'outdated_pipeline', 'protected_input_stat_failed',
         'protected_input_identity_invalid', 'protected_directory_permissions',
         'protected_file_permissions', 'verification_budget_exhausted',
         'unsupported_configuration_drift', 'unsupported_release_constant',

@@ -40,7 +40,22 @@
   border-color: var(--color-accent);
 }
 .ui-select-options { display: grid; max-height: min(14rem, 32dvh); overflow: auto; overscroll-behavior: contain; }
+.ui-select-options[data-expandable-groups="true"] { max-height: min(25rem, 45dvh); }
+.ui-select-group-divider { color: var(--color-secondary); font-weight: 650; }
+.ui-select-more strong { color: var(--color-accent); font-weight: 600; }
+.ui-select-dropdown[data-fit-viewport="true"] { display: flex; flex-direction: column; }
+.ui-select-dropdown[data-fit-viewport="true"] .ui-select-options { min-height: 0; }
 .ui-select-option { padding: 0; border-radius: .35rem; font-size: .8rem; }
 .ui-select-option[data-combobox-selected] { background: var(--color-accent-tint); }
 .ui-select-option > .ui-listbox-option { background: transparent; }
+.ui-select-option[data-combobox-active] > .ui-listbox-option::after {
+  content: "";
+  flex: none;
+  width: .38rem;
+  height: .65rem;
+  margin-inline-end: .2rem;
+  border: solid var(--color-accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
 .ui-select-message { margin: .35rem .4rem .15rem; font-size: .75rem; }

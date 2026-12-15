@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"time"
 
@@ -42,10 +41,6 @@ func (o *artifactWork) failure(err error) error {
 	}
 	if o.reason != "" {
 		attrs = append(attrs, slog.String("failure_message", o.reason))
-	}
-	var blocked *blockedDependency
-	if errors.As(err, &blocked) {
-		attrs = append(attrs, dependencyProbeAttrs(blocked.probe, blocked.condition, blocked.cached)...)
 	}
 	attrs = append(attrs, o.maintenanceAttrs()...)
 	return diagnostics.At(o.operation, o.operation+"_failed", o.started, err, attrs...)

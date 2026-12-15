@@ -19,10 +19,10 @@ import (
 )
 
 func TestComponentCatalogTargetIsolation(t *testing.T) {
-	t.Run("tool-target", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "tools", "go", false) })
-	t.Run("browser-target", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "browser", "playwright-chromium", false) })
-	t.Run("tool-transport-error", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "tools", "go", true) })
-	t.Run("browser-transport-error", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "browser", "playwright-chromium", true) })
+	t.Run("tool-target", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "tools", "go") })
+	t.Run("browser-target", func(t *testing.T) { testCatalogTargetSurvivesNewCursor(t, "browser", "playwright-chromium") })
+	t.Run("tool-transport-error", func(t *testing.T) { testCatalogTransportRetry(t, "tools", "go", "mise versions") })
+	t.Run("browser-transport-error", func(t *testing.T) { testCatalogTransportRetry(t, "browser", "playwright-chromium", "npm") })
 	for _, exact := range []string{"8.0.4", ""} {
 		name := exact
 		if name == "" {
@@ -177,7 +177,7 @@ func TestComponentCatalogTargetIsolation(t *testing.T) {
 
 // Tool/npm snapshots replace their traversal continuation. Verify that even a
 // missing or incorrect adapter target cannot rewrite the accepted lookup goal.
-func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string, transport bool) {
+func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string) {
 	t.Helper()
 	s, ctx, uri := catalogIntegrationStore(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -188,7 +188,7 @@ func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string, transport
 		Continuation: tools.CatalogContinuation{Page: 1, ScanComplete: true, Visited: []string{}, Releases: []tools.ComponentRelease{{Version: "1.0.0"}}},
 		Failure:      &tools.CatalogFailure{Code: "invalid_metadata", Message: "Selected exact version was not found."},
 	}
-	if kind == "browser" && !transport {
+	if kind == "browser" {
 		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"dist-tags": map[string]string{"latest": "1.0.0"}, "versions": map[string]any{"1.0.0": map[string]any{"dist": map[string]string{"integrity": "sha512-fixture", "tarball": "https://fixture.invalid/playwright.tgz"}}}})
 		}))
@@ -202,9 +202,6 @@ func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string, transport
 		chunk.Complete = false
 		chunk.Failure = &tools.CatalogFailure{Code: "invalid_metadata", Message: "Selected exact version was not found."}
 	}
-	if transport {
-		chunk = tools.CatalogChunk{Failure: &tools.CatalogFailure{Code: "upstream_transport", Retryable: true, Message: "Provider could not be reached."}}
-	}
 	if chunk.Continuation.Exact != "" {
 		t.Fatal("fixture must exercise a new targetless adapter cursor")
 	}
@@ -212,22 +209,6 @@ func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string, transport
 		t.Fatalf("publish=%v,%v", ok, err)
 	}
 	failed := readCatalog(t, s, ctx, key)
-	if transport {
-		for attempt := 1; attempt < 3; attempt++ {
-			if failed.Refresh.Continuation.Exact != "99.0.0" || failed.Refresh.Phase != tools.CatalogRetryWait {
-				t.Fatalf("transport rewrote target/budget: %+v", failed.Refresh)
-			}
-			at := failed.Refresh.NextAttemptAt.Add(time.Millisecond)
-			claim = claimCatalog(t, s, ctx, key, "worker", at)
-			if ok, err := s.PublishComponentCatalogChunk(ctx, claim, chunk, at); err != nil || !ok {
-				t.Fatalf("transport publish=%v,%v", ok, err)
-			}
-			failed = readCatalog(t, s, ctx, key)
-		}
-		if failed.Refresh.Failures != 3 {
-			t.Fatal("transport budget not exhausted")
-		}
-	}
 	if failed.Refresh.Continuation.Exact != "99.0.0" || failed.Refresh.Phase != tools.CatalogFailed {
 		t.Fatalf("adapter rewrote target: %+v", failed.Refresh)
 	}
@@ -254,4 +235,79 @@ func testCatalogTargetSurvivesNewCursor(t *testing.T, kind, id string, transport
 		t.Fatal("general lookup inherited exact failure")
 	}
 	t.Logf("catalog-target-immutable: PASS; %s target retained through new adapter cursor; 20 ensures after restart did not reset budget; general discovery remains available", kind)
+}
+
+func testCatalogTransportRetry(t *testing.T, kind, id, sourceLabel string) {
+	t.Helper()
+	s, ctx, uri := catalogIntegrationStore(t)
+	selector := environment.Selector{Kind: environment.SelectExact, Version: "99.0.0"}
+	profile := environment.Profile{ID: "waiting-for-source", Status: "preparing"}
+	if kind == "browser" {
+		profile.Definition.Browser = &environment.BrowserChoice{ID: id, Selector: selector}
+	} else {
+		profile.Definition.Tools = []environment.ToolChoice{{ID: id, Selector: selector}}
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	key := tools.ServiceConfig{}.ComponentKey(kind, id)
+	request := tools.CatalogRequest{Action: "ensure", Exact: selector.Version}
+	initial := requestCatalog(t, s, ctx, key, request, now)
+	claim := claimCatalog(t, s, ctx, key, "worker", now)
+	baseDelays := []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour, time.Hour}
+	const reason = "Provider could not be reached."
+	failed := tools.CatalogChunk{Failure: &tools.CatalogFailure{Provider: key.Source, Stage: "discovery", Code: "upstream_transport", Retryable: true, Message: reason}}
+	for i, base := range baseDelays {
+		if ok, err := s.PublishComponentCatalogChunk(ctx, claim, failed, now); err != nil || !ok {
+			t.Fatalf("publish transport failure %d: %t %v", i+1, ok, err)
+		}
+		waiting := readCatalog(t, s, ctx, key)
+		refresh := waiting.Refresh
+		if refresh.Phase != tools.CatalogRetryWait || refresh.Continuation.Exact != selector.Version || refresh.Generation != initial.Refresh.Generation ||
+			refresh.Fence != claim.Refresh.Fence || refresh.Failures != int64(i+1) || refresh.Claimant != "" || refresh.LeaseUntil != nil || refresh.NextAttemptAt == nil {
+			t.Fatalf("failure %d changed the target or uncertainty fence: %+v", i+1, refresh)
+		}
+		due := *refresh.NextAttemptAt
+		if delay := due.Sub(now); delay < base || delay > min(time.Hour, base+base/10) || !refresh.Deadline.Equal(due.Add(tools.CatalogRequestBudget)) {
+			t.Fatalf("failure %d delay %s, base %s, deadline %v", i+1, delay, base, refresh.Deadline)
+		}
+		status := tools.ProjectProfilePreparation(profile, nil, map[string]tools.ComponentCatalog{kind + ":" + id: waiting}, tools.WorkerState{HeartbeatAt: now}, now).Preparation
+		if status.State != "retry_wait" || status.Source != sourceLabel || status.Reason != reason || status.NextAttemptAt == nil || !status.NextAttemptAt.Equal(due) {
+			t.Fatalf("failure %d was hidden from profile status: %+v", i+1, status)
+		}
+		if i == 0 {
+			var err error
+			s, err = Open(ctx, uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+		}
+		unchanged := requestCatalog(t, s, ctx, key, request, due.Add(-time.Millisecond)).Refresh
+		if unchanged.Phase != tools.CatalogRetryWait || unchanged.Fence != refresh.Fence || unchanged.Generation != refresh.Generation ||
+			unchanged.NextAttemptAt == nil || !unchanged.NextAttemptAt.Equal(due) {
+			t.Fatalf("ensure or restart reset the scheduled probe: %+v", unchanged)
+		}
+		if _, ok, err := s.ClaimComponentCatalog(ctx, "early", key.Source, due.Add(-time.Millisecond), time.Minute); err != nil || ok {
+			t.Fatalf("claimed before the persisted due time: %t %v", ok, err)
+		}
+		oldClaim := claim
+		now = due
+		claim = claimCatalog(t, s, ctx, key, "replacement", now)
+		if claim.Refresh.Fence != oldClaim.Refresh.Fence+1 || claim.Refresh.Generation != initial.Refresh.Generation || claim.Refresh.Continuation.Exact != selector.Version {
+			t.Fatalf("retry acquired the wrong lookup: %+v", claim.Refresh)
+		}
+		if ok, err := s.PublishComponentCatalogChunk(ctx, oldClaim, failed, now); err != nil || ok {
+			t.Fatalf("late result crossed the newer fence: %t %v", ok, err)
+		}
+	}
+	result := tools.CatalogChunk{ExactOnly: true, Complete: true, Releases: []tools.ComponentRelease{{Version: selector.Version, SourceIdentity: id + "@" + selector.Version}}}
+	if ok, err := s.PublishComponentCatalogChunk(ctx, claim, result, now); err != nil || !ok {
+		t.Fatalf("successful provider response did not resume the original lookup: %t %v", ok, err)
+	}
+	resolved := readCatalog(t, s, ctx, key)
+	if resolved.Refresh.Phase != tools.CatalogIdle || resolved.Refresh.Failures != 0 || resolved.Refresh.NextAttemptAt != nil || resolved.Refresh.Failure != nil {
+		t.Fatalf("success did not clear the source wait: %+v", resolved.Refresh)
+	}
+	if release, _, err := tools.ResolveComponentSelector(resolved, selector, now); err != nil || release.Version != selector.Version {
+		t.Fatalf("recovered lookup did not publish the exact pin: %+v %v", release, err)
+	}
 }
