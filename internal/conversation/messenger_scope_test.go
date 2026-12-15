@@ -149,7 +149,7 @@ func requireMessengerRefusal(t *testing.T, err error, code string) {
 	}
 }
 
-func TestMessengerChangeRefusesUnsupportedOffMissingRepoAndClosed(t *testing.T) {
+func TestMessengerChangeRefusesUnsupportedStaleMissingRepoAndClosed(t *testing.T) {
 	rs := newRooms(t)
 	rs.executions.without = map[string]bool{"sandbox-1": true}
 	unsupported := rs.open(scopedRoomRequest("unsupported", "42", session.MessengerProject))
@@ -166,7 +166,7 @@ func TestMessengerChangeRefusesUnsupportedOffMissingRepoAndClosed(t *testing.T) 
 		reason         string
 	}{
 		{unsupported, session.MessengerAll, session.MessengerProject, "messenger_unsupported"},
-		{off, session.MessengerProject, session.MessengerAll, "messenger_unavailable"},
+		{off, session.MessengerProject, session.MessengerAll, "messenger_stale"},
 		{noRepo, session.MessengerProject, session.MessengerAll, "messenger_repository_required"},
 		{closed, session.MessengerProject, session.MessengerAll, "conversation_stopped"},
 	} {
@@ -404,7 +404,7 @@ func TestProjectMessengerWideningPreservesToolsAcrossStarts(t *testing.T) {
 	if got := room.stored().View(Primary); got.ExecutionID != before.ExecutionID || got.Generation != before.Generation {
 		t.Fatalf("switch changed the process = %+v", got)
 	}
-	room.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
+
 	rs.clock.Add(2 * time.Hour)
 	room.onRunner(func(r *runner) { r.housekeeping() })
 	room.eventually("idle", func() bool { return room.stored().View(Primary).State == AgentIdle })

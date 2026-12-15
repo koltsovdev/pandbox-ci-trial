@@ -27,3 +27,12 @@
 @media (prefers-reduced-motion: reduce) {
   .form-field-control { transition: none; }
 }
+
+.form-field-control[data-auto-grow] {
+  height: var(--textarea-content-height, auto);
+  min-height: 0;
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.form-field-control[data-auto-grow][data-measuring] { height: auto; overflow-y: hidden; }

@@ -105,20 +105,21 @@ func (releaseAgeMiseCommand) Run(_ context.Context, args []string) ([]byte, erro
 	return []byte(`[{"version":"2.1.318"},{"version":"2.1.319"}]`), nil
 }
 
-// The published Claude Code catalog keeps mise's gated Latest, and an exact
-// selector or exact discovery target finds the release younger than 24 h.
-// Another backend keeps the gate: its young release is never published.
-func TestClaudeCodeCatalogOffersYoungExactReleaseWithGatedLatest(t *testing.T) {
+// The Codex and Claude Code catalogs keep mise's gated Latest but expose a
+// young release to exact selectors and exact discovery. GitLab CLI keeps
+// the gate for its version list too.
+func TestAgentCatalogOffersYoungExactReleasesWithGatedLatest(t *testing.T) {
 	for _, tc := range []struct {
-		id, backend string
-		young       bool
+		id, registryID, backend string
+		young                   bool
 	}{
-		{"claude", "npm:@anthropic-ai/claude-code", true},
-		{"codex", "npm:@openai/codex", false},
+		{"claude", "claude", "npm:@anthropic-ai/claude-code", true},
+		{"codex", "codex", "npm:@openai/codex", true},
+		{"gitlab-cli", "glab", "aqua:gitlab-org/cli", false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			now := time.Now().UTC()
-			repo := &targetChunkRepository{demandCatalogFixture: demandCatalogFixture{registry: MiseRegistryState{Entries: []MiseRegistryEntry{{ID: tc.id, Backend: tc.backend}}}}}
+			repo := &targetChunkRepository{demandCatalogFixture: demandCatalogFixture{registry: MiseRegistryState{Entries: []MiseRegistryEntry{{ID: tc.registryID, Backend: tc.backend}}}}}
 			worker := &Worker{repository: repo, config: WorkerConfig{Mise: &MiseAdapter{Command: releaseAgeMiseCommand{}}}, now: func() time.Time { return now }}
 			key := ServiceConfig{}.ComponentKey("tools", tc.id)
 
@@ -192,8 +193,27 @@ func TestProfilePreparationFailureCarriesSafeMiseFacts(t *testing.T) {
 	}
 }
 
+func TestProfileLockFailureLogsHTTPStatusWithoutCommandOutput(t *testing.T) {
+	command := LocalMiseCommand{Binary: writeMiseFixture(t, t.TempDir(),
+		"#!/bin/sh\nprintf 'HTTP status 429 https://example.invalid/?token=raw-stderr-sentinel\n' >&2\nexit 1\n", 0o700)}
+	_, err := command.Lock(t.Context(), []byte("[tools]\n\"core:python\" = \"3.15.2\"\n"), "linux/arm64")
+	attrs := profilePreparationFailureLogAttrs(err)
+	facts := map[string]any{}
+	for i := 0; i+1 < len(attrs); i += 2 {
+		facts[attrs[i].(string)] = attrs[i+1]
+	}
+	for key, want := range map[string]any{"mise_stage": "lock", "mise_failure_kind": miseFailureUpstream, "http_status": 429, "exit_code": 1} {
+		if facts[key] != want {
+			t.Fatalf("lock failure fact %q = %v, want %v", key, facts[key], want)
+		}
+	}
+	if logged := fmt.Sprint(err, attrs); strings.Contains(logged, "raw-stderr-sentinel") || strings.Contains(logged, "example.invalid") {
+		t.Fatalf("profile failure diagnostics included command output: %s", logged)
+	}
+}
+
 func TestUnsupportedPythonProfileFailureLogsOnlySelectionFacts(t *testing.T) {
-	err := &ClassifiedError{Class: FailureConfiguration, Code: "tool_version_unsupported", Stage: "freezing_inputs", Message: "The selected Python version is not available for this workspace platform.", Err: &MiseCommandError{Stage: "lock", Backend: "core:python", Kind: miseFailureUnsupported, Version: "3.13.0", TargetPlatform: "linux/amd64", Err: errors.New("raw upstream response")}}
+	err := &ClassifiedError{Class: FailureConfiguration, Code: "tool_version_unsupported", Stage: "freezing_inputs", Message: "The selected Python version is not available for this workspace platform.", Err: &MiseCommandError{Stage: "lock", Backend: "core:python", Kind: miseFailureUnsupported, Version: "3.13.0", TargetPlatform: "linux/amd64", LockIssue: "checksum_missing", Err: errors.New("raw upstream response")}}
 	attrs := profilePreparationFailureLogAttrs(err)
 	facts := map[string]any{}
 	for i := 0; i+1 < len(attrs); i += 2 {
@@ -202,7 +222,7 @@ func TestUnsupportedPythonProfileFailureLogsOnlySelectionFacts(t *testing.T) {
 			facts[key] = attrs[i+1]
 		}
 	}
-	for key, want := range map[string]any{"error_code": "tool_version_unsupported", "backend": "core:python", "mise_stage": "lock", "selected_version": "3.13.0", "target_platform": "linux/amd64"} {
+	for key, want := range map[string]any{"error_code": "tool_version_unsupported", "backend": "core:python", "mise_stage": "lock", "selected_version": "3.13.0", "target_platform": "linux/amd64", "mise_failure_kind": miseFailureUnsupported, "mise_lock_issue": "checksum_missing"} {
 		if facts[key] != want {
 			t.Fatalf("safe selection fact %q = %v, want %v; all=%v", key, facts[key], want, facts)
 		}

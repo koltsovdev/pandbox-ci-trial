@@ -306,7 +306,11 @@ func TestCanceledBeforeDispatchIsDiagnosedWithoutAnExit(t *testing.T) {
 				})
 				r.processEnded(Peer, a.Generation, state)
 			})
-			h.onRunner(func(*runner) {})
+			if tc.started {
+				h.eventually("the process exit was published after the sandbox lookup", func() bool {
+					return len(h.statuses(Peer, "exited")) != 0
+				})
+			}
 			refused := h.eventSeq(func(e Event) bool {
 				return e.Role == Peer && e.ExecutionID == a.ExecutionID && agentStatus("", "start_failed")(e) && e.Data["code"] == "canceled_before_dispatch"
 			})

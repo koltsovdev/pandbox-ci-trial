@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
+	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
 type apiConnectionStoreFixture struct {
@@ -24,6 +26,92 @@ type apiConnectionStoreFixture struct {
 	profile     environment.Profile
 	assignments int
 	listReads   int
+}
+
+type assignmentProfileViewFixture struct {
+	ProfileRepository
+	membership *apiConnectionStoreFixture
+	current    artifact.ToolUnit
+}
+
+func (f *assignmentProfileViewFixture) EnvironmentProfile(ctx context.Context, owner, id string) (environment.Profile, error) {
+	return f.membership.EnvironmentProfile(ctx, owner, id)
+}
+
+func (f *assignmentProfileViewFixture) ProjectEnvironmentProfiles(_ context.Context, profiles []environment.Profile, _ tools.ServiceConfig, _ time.Time) ([]environment.Profile, error) {
+	for i := range profiles {
+		publication := profiles[i].PublishedComposition()
+		if publication != nil && !publication.Composition.Units[0].SameToolGeneration(f.current) {
+			profiles[i].UnitReady, profiles[i].Ready = nil, nil
+		}
+	}
+	return profiles, nil
+}
+
+func TestAPIConnectionAssignmentReturnsTheSameAdmissionAsProfileGet(t *testing.T) {
+	base := artifact.LocalImage{EngineID: "fixture", Platform: "linux/amd64", ImageID: "sha256:" + strings.Repeat("a", 64)}
+	verification := artifact.ToolUnitVerification{Base: base, Runtime: "fixture", Policy: "fixture"}
+	unit := artifact.ToolUnit{QueueKey: strings.Repeat("b", 64), InstallKey: strings.Repeat("c", 64), EngineID: base.EngineID,
+		AttemptID: "original-attempt", Volume: "pandbox-fixture-go", ManifestSHA256: strings.Repeat("d", 64),
+		Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"go"}}}
+	unit.Verification = verification.Key(unit.InstallKey)
+	profile := environment.Profile{ID: environment.DefaultProfileID, OwnerID: "system", Revision: 1, Status: "ready"}
+	release := environment.Resolution{LocalImage: base, WorkspaceImage: base.ImageID, Platform: base.Platform,
+		Composition: &environment.ToolComposition{Definition: profile.Definition.PublicationDefinition(),
+			Verification: verification, Keys: []string{unit.QueueKey}, Units: []artifact.ToolUnit{unit}}}
+	var err error
+	release.WorkspaceBuildKey, release.EnvironmentFingerprint, err = release.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.UnitReady = &release
+	id := connectionID("8")
+	store := &apiConnectionStoreFixture{profile: profile, records: map[string]apiconnections.Connection{id: {ID: id}}}
+	fixture := &assignmentProfileViewFixture{membership: store, current: unit}
+	view := profileAPI{store: fixture}
+	cipher, _ := cryptoutil.NewAEAD(bytes.Repeat([]byte{1}, 32))
+	service := apiconnections.NewService(store, cipher, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	var invalidated string
+	api := apiConnectionAPI{service: service, profiles: store, profileView: view, invalidate: func(owner string) { invalidated = owner }}
+	read := func() environment.Profile {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/environment-profiles/default", nil)
+		req.SetPathValue("id", profile.ID)
+		response := httptest.NewRecorder()
+		view.get(response, req, auth.OwnerID)
+		return decodeAssignmentProfile(t, response)
+	}
+	if before := read(); before.Admission == nil || before.Admission.ReleaseID != release.ReleaseID() {
+		t.Fatalf("initial release was not admitted: %+v", before.Admission)
+	}
+	fixture.current.AttemptID = "replacement-attempt"
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/environment-profiles/default/api-connections",
+		strings.NewReader(`{"expected_revision":0,"api_connection_ids":["`+id+`"]}`))
+	req.SetPathValue("id", profile.ID)
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	api.assign(response, req, auth.Principal{Owner: auth.Owner{ID: auth.OwnerID}})
+	put, get := decodeAssignmentProfile(t, response), read()
+	if put.Admission == nil || get.Admission == nil || put.Admission.State != environment.AdmissionWaiting ||
+		*put.Admission != *get.Admission || put.Ready != nil {
+		t.Fatalf("PUT admission differs from GET: %+v, %+v", put.Admission, get.Admission)
+	}
+	if store.assignments != 1 || len(store.profile.APIConnectionIDs) != 1 || store.profile.APIConnectionIDs[0] != id ||
+		store.profile.APIConnectionsRevision != 1 || invalidated != auth.OwnerID {
+		t.Fatalf("assignment or owner notification was lost: %+v, %q", store.profile, invalidated)
+	}
+}
+
+func decodeAssignmentProfile(t *testing.T, response *httptest.ResponseRecorder) environment.Profile {
+	t.Helper()
+	var body struct{ Profile environment.Profile }
+	if response.Code != http.StatusOK {
+		t.Fatalf("profile response: %d %s", response.Code, response.Body.String())
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return body.Profile
 }
 
 func (s *apiConnectionStoreFixture) CreateAPIConnection(_ context.Context, c apiconnections.Connection) error {

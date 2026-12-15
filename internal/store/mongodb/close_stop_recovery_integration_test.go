@@ -41,6 +41,7 @@ func TestSandboxCloseStopsALiveConversationAcrossARestart(t *testing.T) {
 		peer bool
 	}{{"pair", true}, {"solo", false}} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			s := newCloseStack(t)
 			id := s.conversationWith(c.peer)
 			s.executions.mu.Lock()
