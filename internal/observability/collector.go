@@ -16,10 +16,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// DiagnosticCollectionInterval is the Manager's periodic runtime diagnostics cadence.
+const DiagnosticCollectionInterval = 30 * time.Second
+
 const (
-	defaultInventoryTimeout = 5 * time.Second
-	defaultRuntimeTimeout   = 5 * time.Second
-	defaultCollectorWorkers = 4
+	defaultInventoryTimeout  = 5 * time.Second
+	defaultRuntimeTimeout    = 5 * time.Second
+	defaultCollectorWorkers  = 4
+	diagnosticBudgetInterval = 30 * time.Second
+	diagnosticFreshness      = 90 * time.Second
+	periodicPerInterval      = 15
+	retentionGapsPerInterval = 10
 )
 
 type Runtime interface {
@@ -29,6 +36,10 @@ type Runtime interface {
 
 type Collector struct {
 	inventoryWindow diagnostics.Window
+	budgetMu        sync.Mutex
+	budgetUntil     time.Time
+	periodicUsed    int
+	gapsUsed        int
 	failureMu       sync.Mutex
 	failures        map[string]collectorFailure
 	sessions        interface {
@@ -106,6 +117,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 	// and incorrectly retire a runtime observed by the other pass.
 	c.collectMu.Lock()
 	defer c.collectMu.Unlock()
+	defer func() { c.recorder.reportTelemetryLoss(c.now()) }()
 
 	inventoryStarted := time.Now()
 	inventoryCtx, cancelInventory := context.WithTimeout(ctx, c.inventoryTimeout)
@@ -206,6 +218,64 @@ func (c *Collector) removeKnownRuntime(sandbox appRuntime.Sandbox, known knownRu
 	}
 }
 
+type telemetryAdmission uint8
+
+const (
+	telemetryAdmit telemetryAdmission = iota
+	telemetrySkip
+	telemetryBudgetShed
+)
+
+// Periodic samples and periodic-only retention notices are best-effort. An old
+// Manager cursor must not replay the journal's sample history at drain speed.
+func (c *Collector) admitTelemetry(event *Event) telemetryAdmission {
+	periodic := event.Action == "diagnostic_snapshot_part" && event.Reason == "periodic"
+	// Missing legacy counts are ambiguous. Preserve them along with mixed
+	// and critical loss evidence, regardless of age or remaining budget.
+	retentionGap := event.periodicRetentionGap()
+	if !periodic && !retentionGap {
+		return telemetryAdmit
+	}
+	now := c.now()
+	at := event.OccurredAt
+	if periodic {
+		if !event.Liveness.validSnapshotPart() {
+			return telemetrySkip
+		}
+		if event.Liveness.PartIndex != 0 {
+			return telemetrySkip
+		}
+		if event.Liveness.CapturedAt != nil {
+			at = *event.Liveness.CapturedAt
+		}
+		// Existing agents can still write multipart snapshots. Keep their
+		// searchable projection without publishing an incomplete attachment.
+		if event.Liveness.PartCount != 1 || len(event.Liveness.SnapshotData) > snapshotBase64Bytes {
+			event.Liveness.PartCount = 0
+			event.Liveness.SnapshotData = ""
+			event.Liveness.Checksum = ""
+		}
+	}
+	if at.IsZero() || at.Before(now.Add(-diagnosticFreshness)) {
+		return telemetrySkip
+	}
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	if !now.Before(c.budgetUntil) {
+		c.budgetUntil = now.Add(diagnosticBudgetInterval)
+		c.periodicUsed, c.gapsUsed = 0, 0
+	}
+	used, limit := &c.periodicUsed, periodicPerInterval
+	if retentionGap {
+		used, limit = &c.gapsUsed, retentionGapsPerInterval
+	}
+	if *used >= limit {
+		return telemetryBudgetShed
+	}
+	(*used)++
+	return telemetryAdmit
+}
+
 func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sandbox) (incarnationResult string, resultErr error) {
 	started := time.Now()
 	stage := "agent_connect"
@@ -267,11 +337,17 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 			c.recorder.Record(Event{Action: "audit_replay_gap", SandboxID: sandbox.SessionID, ResourceType: "runtime", ResourceID: incarnation, RuntimeIncarnation: incarnation, Reason: "retention_exhausted", Outcome: "detected"})
 		}
 		for _, event := range response.Audit.Events {
-			event.InstallationID = ""
-			event.SandboxID = sandbox.SessionID
 			if event.RuntimeIncarnation == "" {
 				event.RuntimeIncarnation = incarnation
 			}
+			if event.Sequence > c.recorder.LastSequence(event.RuntimeIncarnation) {
+				if admission := c.admitTelemetry(&event); admission != telemetryAdmit {
+					c.recorder.skipTelemetry(event, admission)
+					continue
+				}
+			}
+			event.InstallationID = ""
+			event.SandboxID = sandbox.SessionID
 			event.ImageID = sandbox.ImageID
 			event.RuntimeContract = sandbox.RuntimeContract
 			event.ArtifactKey, event.Platform, event.CodexVersion = "", "", ""

@@ -153,7 +153,7 @@ export function APIConnectionsPanel() {
           <h2>API connections</h2>
           <p>Make saved endpoints available to new sandboxes through profiles.</p>
         </div>
-        <Button type="button" className="api-connection-add" disabled={blocked || !loaded} onClick={() => edit(null)}>Add API connection</Button>
+        <Button type="button" variant="secondary" className="api-connection-add" disabled={blocked || !loaded} onClick={() => edit(null)}>Add API connection</Button>
       </header>
       {!draft && failure}
       {connections.length ? (

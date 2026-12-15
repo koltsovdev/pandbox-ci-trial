@@ -10,8 +10,7 @@ import (
 // unavailable; the next Manager resolves the saved start and delivers it.
 func TestManagerShutdownDuringALaunchIsNoStartFailure(t *testing.T) {
 	h := newSoloHarness(t, "codex")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.eventually("idle", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
+	h.idleStop()
 	block := make(chan struct{})
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.blockCreate = block })
 	sent := make(chan struct{})

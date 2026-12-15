@@ -47,7 +47,7 @@ func TestChatPresentationRoutesRequireOwnerAndLeaveCredentialsAlone(t *testing.T
 	for _, provider := range []installation.ChatProvider{installation.ChatMattermost, installation.ChatTelegram} {
 		t.Run(string(provider), func(t *testing.T) {
 			route := "/api/v1/integrations/" + string(provider) + "/presentation"
-			payload := map[string]any{"author_display": "bot_only"}
+			payload := map[string]any{"author_display": "bot_only", "disabled_message_sources": []string{"peer", "peers"}}
 			for _, tc := range []struct {
 				origin, cookie, bearer string
 				want                   int
@@ -66,7 +66,16 @@ func TestChatPresentationRoutesRequireOwnerAndLeaveCredentialsAlone(t *testing.T
 				invalid = map[string]any{"thinking_details": false}
 			}
 			writes := store.writes
-			for _, input := range []map[string]any{{"bot_token": "not permitted here"}, invalid, {}} {
+			for _, input := range []map[string]any{
+				{"bot_token": "not permitted here"}, invalid, {},
+				{"disabled_message_sources": []string{"primary"}},
+				{"disabled_message_sources": []string{"input"}},
+				{"disabled_message_sources": []string{"peer", "peer"}},
+				{"disabled_message_sources": []string{"sandbox"}},
+				{"disabled_message_sources": []string{"thinking"}},
+				{"disabled_message_sources": []string{"unknown"}},
+				{"disabled_message_sources": nil},
+			} {
 				response := chatRequest(t, handler, http.MethodPatch, route, telegramOrigin, chatOwnerCookie, "", input)
 				if response.Code != 400 || store.writes != writes {
 					t.Fatalf("invalid settings: %d, writes=%d", response.Code, store.writes)
@@ -82,6 +91,7 @@ func TestChatPresentationRoutesRequireOwnerAndLeaveCredentialsAlone(t *testing.T
 			var prefs installation.ChatPresentation
 			if err := json.Unmarshal(response.Body.Bytes(), &prefs); err != nil || response.Code != 200 ||
 				prefs.AuthorDisplay != installation.ChatAuthorBot ||
+				prefs.DisabledMessageSources != installation.ChatMessagePeer|installation.ChatMessageBetweenAgents ||
 				store.provider != provider || store.writes != writes+1 ||
 				response.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("owner's preference did not apply: HTTP %d, response %+v, store %+v", response.Code, prefs, store)

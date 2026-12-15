@@ -8,7 +8,6 @@ import json
 from release_ci import NoRedirect
 
 API = 'https://api.github.com/repos/koltsovdev/pandbox'
-UPLOADS = 'https://uploads.github.com/repos/koltsovdev/pandbox'
 ASSET_HOSTS = {'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
 MAX_JSON = 2 * 1024 * 1024
 
@@ -82,6 +81,14 @@ class GitHubDrafts:
 
     def releases_for_tag(self, version):
         return [release for release in self._list('/releases') if release.get('tag_name') == version]
+
+    def read_release(self, release_id):
+        return self._json(f"/releases/{release_id}")
+
+    def delete_draft(self, release_id):
+        response = self._request(f"{self.api}/releases/{release_id}", 0, method="DELETE")
+        if response:
+            raise ValueError("GitHub did not confirm deletion of the exact stale draft")
 
     def create_draft(self, version, commit, body):
         result = self._json('/releases', dict(tag_name=version, target_commitish=commit, name=version, body=body, draft=True))

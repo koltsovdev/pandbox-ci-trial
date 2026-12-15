@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/conversation"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -36,6 +35,29 @@ func rawMongoStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 	return store
+}
+
+// Tests of individual collections use the production validators and indexes
+// in a fresh database. Startup and migration tests still open the full store.
+func mongoStoreWithCollections(t *testing.T, names ...string) (*Store, context.Context) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+	store := rawMongoStore(t)
+	validators := collectionValidators()
+	for _, name := range names {
+		validator, ok := validators[name]
+		if !ok {
+			t.Fatalf("missing validator for %s", name)
+		}
+		if err := store.database.CreateCollection(ctx, name, validatedCollectionOptions(validator)); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	if err := store.ensureIndexesOf(ctx, names); err != nil {
+		t.Fatal(err)
+	}
+	return store, ctx
 }
 
 // The validators and indexes of the release before the transfer, as it
@@ -131,12 +153,16 @@ func writeLegacyBase(t *testing.T, store *Store, now time.Time) {
 	if _, err := db.Collection(ConversationMessagesCollection).InsertMany(ctx, messages); err != nil {
 		t.Fatal(err)
 	}
-	settings := conversation.DefaultSettings()
-	settings.Revision = 1
+	settings := transferredPairSettings()
 	if _, err := db.Collection(InstallationsCollection).InsertOne(ctx, bson.M{"_id": "installation", "installation_id": strings.Repeat("1", 32), "created_at": now,
 		legacySettingsField: bson.M{pairSettingsKey("owner"): settings}}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func transferredPairSettings() bson.D {
+	return bson.D{{Key: "revision", Value: int64(1)}, {Key: "idle_minutes", Value: 15},
+		{Key: "max_message_chars", Value: 20_000}, {Key: "queue_limit", Value: 10}, {Key: "messages_per_minute", Value: 10}}
 }
 
 func storedCollectionNames(t *testing.T, store *Store) []string {
@@ -202,9 +228,7 @@ func requireTransferred(t *testing.T, store *Store) {
 	if err != nil || len(events) != 2 || events[0].ConversationID != "open" || events[1].Seq != 2 {
 		t.Fatalf("events = %+v %v", events, err)
 	}
-	if settings, err := store.LoadSettings(ctx, "owner"); err != nil || settings.Revision != 1 {
-		t.Fatalf("settings = %+v %v", settings, err)
-	}
+	assertRetiredPairSettings(t, store, "owner", transferredPairSettings())
 	if _, err := store.CommandByKey(ctx, "ended", "send-1"); err != nil {
 		t.Fatalf("message key after the transfer: %v", err)
 	}

@@ -13,7 +13,7 @@ import (
 // A link is stored once by key: a repeat returns the first one unchanged,
 // a lookup finds it by key, a missing key is not an error.
 func TestSubagentLinksAreStoredOnceByKey(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	link := conversation.SubagentLink{ID: "link|c1|peer|codex|t2", Kind: "link", ConversationID: "c1", Role: conversation.Peer, Provider: "codex",

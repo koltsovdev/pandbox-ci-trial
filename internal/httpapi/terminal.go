@@ -221,7 +221,7 @@ func (api terminalAPI) rename(w http.ResponseWriter, r *http.Request, ownerID st
 		return
 	}
 	if input.Enabled != nil || input.Revision != nil {
-		if !api.sessions.recapWriteAllowed(w, r) {
+		if !api.sessions.writeOriginAllowed(w, r) {
 			return
 		}
 		if input.Title != nil || !input.valid() {

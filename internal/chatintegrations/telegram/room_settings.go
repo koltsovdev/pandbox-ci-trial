@@ -128,7 +128,7 @@ func (w *worker) chooseRoomMessenger(ctx context.Context, r *room, target linked
 	text += "\n\nCurrent · " + wizardMessengerLabel(expected)
 	switch {
 	case !expected.Enabled():
-		text += "\n\nMessenger was disabled when this room was created."
+		text += "\n\nMessenger is off for this sandbox."
 	case current.Messenger == conversation.MessengerUnsupported:
 		text += "\n\nThe sandbox runtime does not support Messenger."
 	case current.PublicStatus() != string(conversation.StatusActive):

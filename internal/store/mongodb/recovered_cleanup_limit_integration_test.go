@@ -36,7 +36,7 @@ func TestRecoveredBuildCleanupIsBoundedAndReleasesTheSlot(t *testing.T) {
 	if _, _, err := s.EnsureArtifact(ctx, a, 20); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := s.ClaimArtifact(ctx, "interrupted", time.Minute)
+	claim, ok, err := s.claimLegacyImageFixture(ctx, "interrupted", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("claim=%v %v", ok, err)
 	}
@@ -146,7 +146,11 @@ func testParkedManagedBuildCleanup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = worker.BuildOne(ctx)
+			step := worker.MaintainArtifacts
+			if retained {
+				step = worker.BuildOne
+			}
+			_ = step(ctx)
 			waiting, err := s.Artifact(ctx, slot.BuildKey)
 			if err != nil || builder.calls != 1 || builder.builds != 0 || !waiting.CleanupPending ||
 				waiting.CleanupAttempts != 2 || waiting.CleanupNextAttemptAt == nil ||
@@ -162,13 +166,13 @@ func testParkedManagedBuildCleanup(t *testing.T) {
 				}
 			}
 			expireReservation()
-			_ = worker.BuildOne(ctx)
+			_ = step(ctx)
 			if builder.calls != 1 || builder.builds != 0 {
 				t.Fatalf("cleanup ignored backoff: calls=%d builds=%d", builder.calls, builder.builds)
 			}
 			expireReservation()
 			set(bson.M{"cleanup_next_attempt_at": now.Add(-time.Second)})
-			if err := worker.BuildOne(ctx); err != nil {
+			if err := step(ctx); err != nil {
 				t.Fatal(err)
 			}
 			closed, err := s.Artifact(ctx, slot.BuildKey)

@@ -6,7 +6,9 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [ "$INSTALL_HOST" = Darwin ] || { echo 'native ACL regression requires macOS' >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || { echo 'native ACL regression requires an unprivileged user' >&2; exit 1; }
 work=$(mktemp -d)
+fail() { echo "$*" >&2; exit 1; }
 cleanup() {
+ if [ -d "$work/diagnostics" ]; then /bin/chmod 0700 "$work/diagnostics"; fi
  /bin/chmod -N "$work/"* 2>/dev/null || true
  /bin/rm -rf "$work"
 }
@@ -20,7 +22,7 @@ sudo() {
  shift 2
  /bin/chmod "$@"
 }
-acl_entries() { /bin/ls -le "$1" | sed -n '/^[[:space:]]*[0-9][0-9]*: /p'; }
+acl_entries() { /bin/ls -lde "$1" | sed -n '/^[[:space:]]*[0-9][0-9]*: /p'; }
 metadata() { /usr/bin/stat -f '%u:%g:%Lp' "$1"; }
 fingerprint() { /usr/bin/shasum -a 256 "$1"; }
 
@@ -72,6 +74,29 @@ host_allow_user_read "$key"
 [ "$bytes_before" = "$(fingerprint "$key")" ]
 printf 'PANDBOX_INSTALLER_TEST_PASS:native-macos-acl-repeat\n'
 
+# Reproduce the Desktop user's lack of directory access without changing UID.
+dir="$work/diagnostics"
+mkdir "$dir"
+/bin/chmod -N "$dir"
+/bin/chmod 0000 "$dir"
+metadata_before=$(metadata "$dir")
+if mktemp "$dir/lease.tmp.XXXXXX" 2>/dev/null; then
+ echo 'negative control: diagnostics writable before ACL grant' >&2; exit 1
+fi
+# Simulate the numeric owner by keeping mode 0000 on this CI-owned directory.
+(
+ host_chown() { :; }
+ host_chmod_owned() { if [ "$2" != "$dir" ]; then /bin/chmod "$@"; fi; }
+ host_prepare_diagnostics "$dir"
+ acl_before=$(acl_entries "$dir")
+ before=$(/usr/bin/stat -f %i "$dir/lease")
+ host_prepare_diagnostics "$dir"
+ [ "$before" = "$(/usr/bin/stat -f %i "$dir/lease")" ]
+ [ "$acl_before" = "$(acl_entries "$dir")" ]
+ [ "$metadata_before" = "$(metadata "$dir")" ]
+)
+printf 'PANDBOX_INSTALLER_TEST_PASS:native-macos-diagnostics-lease\n'
+
 # Optional operator acceptance: real Desktop direct bind of a numeric-owned
 # fixture. The regular Mac CI case above needs no elevation or Docker.
 if [ "${1:-}" = --desktop-bind ]; then
@@ -80,6 +105,7 @@ if [ "${1:-}" = --desktop-bind ]; then
  image=${2:?pass an already-local Linux shell image ID}
  docker image inspect "$image" >/dev/null
  desktop_key="$work/desktop-key"
+ desktop_dir="$work/desktop-diagnostics"
  cidfile="$work/desktop-container.id"
  fixture_name="pandbox-native-acl-$(basename "$work")"
  cleanup_desktop() {
@@ -89,9 +115,16 @@ if [ "${1:-}" = --desktop-bind ]; then
    gtimeout 10s docker rm -fv "${receipt%% *}" >/dev/null || echo 'fixture cleanup unconfirmed' >&2
   fi
   sudo -n /bin/rm -f "$desktop_key"
+  if [ -d "$desktop_dir" ]; then host_chown "$(id -u)" "$desktop_dir"; fi
   cleanup
  }
  trap cleanup_desktop EXIT
+ mkdir "$desktop_dir"
+ host_prepare_diagnostics "$desktop_dir"
+ host_prepare_diagnostics "$desktop_dir"
+ [ "$(metadata "$desktop_dir")" = 65532:65532:700 ]
+ [ "$(metadata "$desktop_dir/lease")" = 65532:65532:600 ]
+ printf 'PANDBOX_INSTALLER_TEST_PASS:native-desktop-owned-lease\n'
  printf 'synthetic Desktop ACL fixture\n' >"$desktop_key"
  bytes_before=$(fingerprint "$desktop_key")
  sudo -n /bin/chmod -N "$desktop_key"

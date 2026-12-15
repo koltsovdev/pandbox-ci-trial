@@ -6,6 +6,25 @@ import { join } from 'node:path';
 import { contractForRole } from '../src/current-contract.mjs';
 import { resourceSnapshot, emitSnapshot } from '../src/resource-diagnostics.mjs';
 
+test('process inventory resolves observed parents and leaves missing parents unavailable', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pandbox-process-parent-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const proc = join(root, 'proc');
+  for (const [pid, parent, start] of [[10, 0, 0], [11, 10, 200], [12, 999, 300]]) {
+    const stat = Array(20).fill('0');
+    stat[0] = 'S';
+    stat[1] = String(parent);
+    stat[19] = String(start);
+    const dir = join(proc, String(pid));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'stat'), `${pid} (fixture) ${stat.join(' ')}\n`);
+  }
+  const snapshot = await resourceSnapshot({ proc, cgroup: join(root, 'cgroup') });
+  const byPID = new Map(snapshot.processes.map(process => [process.pid, process]));
+  assert.equal(byPID.get(11).parent_start_ticks, 0);
+  assert.equal(byPID.get(12).parent_start_ticks, 'unavailable');
+});
+
 test('PID snapshots and multipart export distinguish max, finite, zero and unavailable without payload data', async t => {
  const root=await mkdtemp(join(tmpdir(),'pandbox-pid-policy-'));t.after(()=>rm(root,{recursive:true,force:true}));
  await mkdir(join(root,'control'));await mkdir(join(root,'workloads'));
@@ -49,6 +68,11 @@ test('snapshot projection puts flat fields with units on part 0 only and reports
  await writeFile(join(proc,'loadavg'),'4.50 3.00 2.00 3/200 999\n');await writeFile(join(proc,'stat'),'cpu  1 2 3\ncpu0 1 2 3\ncpu1 1 2 3\nintr 5\n');
  await writeFile(join(proc,'sys','kernel','random','boot_id'),'0aba1d77-a4e1-48c6-bf3b-c6fccb68f239\n');
  await writeFile(join(proc,'self','mountinfo'),'1 0 0:1 / / rw - overlay overlay rw\n');
+ for(let index=0;index<5;index++){
+  const group=join(cgroup,'workloads',`pandbox-execution-${index}`);
+  await mkdir(group);
+  await writeFile(join(group,'pids.current'),'4');
+ }
  const snapshot=await resourceSnapshot({cgroup,proc,stateVolume:volume,inventory:false});
  const sandbox=snapshot.groups.find(g=>g.group==='sandbox').fields;
  assert.deepEqual(sandbox['cpu.max'],{quota_usec:'max',period_usec:100000});assert.equal(sandbox['memory.high'],'max');
@@ -56,8 +80,22 @@ test('snapshot projection puts flat fields with units on part 0 only and reports
  assert.equal(snapshot.engine_host.scope,'engine_host');assert.equal(snapshot.engine_host.cpu_count,2);
  assert.deepEqual(snapshot.engine_host.vmstat,{pswpin:1,pswpout:2,pgscan_kswapd:3,pgscan_direct:4,pgsteal_kswapd:5,pgsteal_direct:6,oom_kill:0});
  assert.deepEqual(snapshot.engine_host.runtime_state_volume,{path:volume,unavailable:'not_a_mount'},'statfs of a plain directory must not pose as engine free space');
+ const periodic=[];
+ await emitSnapshot({
+  ...snapshot, inventory_collected:true, processes:Array.from({length:512},(_,pid)=>({pid,state:'S',group:'/workloads/pandbox-execution-0'})),
+  disappeared_processes:[{pid:1,start_ticks:12}],
+ },async(_action,fields)=>periodic.push(fields));
+ assert.equal(periodic.length,1);
+ const periodicRaw=Buffer.from(periodic[0].liveness.snapshot_data,'base64');
+ assert.ok(periodicRaw.length>6000,'periodic baseline exceeds the incident chunk size');
+ const delivered=JSON.parse(periodicRaw);
+ assert.deepEqual(delivered.groups,snapshot.groups);
+ assert.deepEqual(delivered.engine_host,snapshot.engine_host);
+ assert.equal(delivered.inventory_truncated,true);
+ assert.equal(delivered.processes,undefined);
+ assert.equal(delivered.disappeared_processes,undefined);
  const padded={...snapshot,padding:'x'.repeat(9000)},parts=[];
- await emitSnapshot(padded,async(_action,fields)=>parts.push(fields),{reason:'periodic'});
+ await emitSnapshot(padded,async(_action,fields)=>parts.push(fields),{reason:'workload_pid_denial'});
  assert.ok(parts.length>1);assert.ok(parts.slice(1).every(p=>p.liveness.projection===undefined&&p.liveness.projection_unavailable===undefined));
  assert.ok(parts.every(p=>p.liveness.captured_at===snapshot.captured_at));
  const {projection,projection_unavailable,engine_scope,engine_host_boot_id,runtime_state_volume_filesystem}=parts[0].liveness;

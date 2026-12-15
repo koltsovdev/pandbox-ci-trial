@@ -54,7 +54,9 @@ FROM alpine:3.22.2@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8
 RUN mkdir -p /ipc/probe && chown 65532:65532 /ipc/probe && chmod 0700 /ipc/probe
 
 FROM ${WORKER_PREREQUISITE_IMAGE} AS tool-worker
-COPY --from=probe-ipc /ipc/ /var/lib/pandbox/ipc/
+# Keep both copies independent so BuildKit can reuse the registry base layers
+# without downloading and unpacking the worker toolchain to seed an empty dir.
+COPY --link --from=probe-ipc /ipc/ /var/lib/pandbox/ipc/
 COPY --link --from=go-build /opt/pandbox/go/pandbox-tool-worker /usr/local/bin/pandbox-tool-worker
 ARG PANDBOX_REVISION PANDBOX_SOURCE PANDBOX_VERSION
 LABEL org.opencontainers.image.revision=$PANDBOX_REVISION \
@@ -81,6 +83,7 @@ ARG PANDBOX_REVISION PANDBOX_SOURCE PANDBOX_VERSION
 LABEL org.opencontainers.image.revision=$PANDBOX_REVISION \
       org.opencontainers.image.source=$PANDBOX_SOURCE \
       org.opencontainers.image.version=$PANDBOX_VERSION \
+      io.pandbox.tool-unit.mode=volumes-v1 \
       io.pandbox.install.defaults=v1
 WORKDIR /app
 COPY --from=probe-ipc /ipc/ /var/lib/pandbox/ipc/
