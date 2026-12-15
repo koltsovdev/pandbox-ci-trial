@@ -2,14 +2,14 @@ import { createContext, useContext, useLayoutEffect, useRef, useState, type Reac
 import { api, APIError, type OwnerFeedSource, type OwnerView, type OwnerViewSettings } from "../../api";
 import { isAuthInterruption, resourceError } from "../auth/authOutcome";
 import { useProtectedRead } from "../auth/useProtectedRead";
-import { historySourceOrder } from "../conversationHistory/rows";
+import { messageFilterCategories } from "../conversationHistory/messageFilterCategories";
 
 type SidebarEdit = Partial<Omit<OwnerView, "hidden_feed_sources">>;
 type SourceEdits = Partial<Record<OwnerFeedSource, boolean>>;
 type ViewEdit = { sidebar?: SidebarEdit; sources?: SourceEdits };
 type ResolvedOwnerView = OwnerView & Required<Pick<OwnerView, "session_sort">>;
 
-const sources: ReadonlySet<OwnerFeedSource> = new Set(historySourceOrder);
+const sources: ReadonlySet<OwnerFeedSource> = new Set(messageFilterCategories.flatMap<OwnerFeedSource>(category => category.ownerSources));
 const sessionSorts: ReadonlyArray<OwnerView["session_sort"]> = ["activity", "name"];
 const sessionShows: ReadonlyArray<OwnerView["session_show"]> = ["all", "pairs", "solo"];
 const cachePrefix = "pandbox-owner-view";
@@ -25,7 +25,7 @@ const defaults: ResolvedOwnerView = {
 
 const OwnerViewContext = createContext({
   view: defaults, available: false, busy: false, error: "",
-  save: (_patch: SidebarEdit) => {}, setFeedSourceHidden: (_source: OwnerFeedSource, _hidden: boolean) => {},
+  save: (_patch: SidebarEdit) => {}, setFeedSourcesHidden: (_sources: readonly OwnerFeedSource[], _hidden: boolean) => {},
 });
 
 function validView(view: OwnerView | undefined): view is OwnerView {
@@ -223,7 +223,7 @@ export function OwnerViewProvider({ ownerID, children }: { ownerID: string; chil
     view, available: status === "ready", busy,
     error: status === "unavailable" || status === "unsupported" ? unavailableMessage : error,
     save: sidebar => schedule({ sidebar }),
-    setFeedSourceHidden: (source, hidden) => schedule({ sources: { [source]: hidden } }),
+    setFeedSourcesHidden: (sources, hidden) => schedule({ sources: Object.fromEntries(sources.map(source => [source, hidden])) }),
   }}>{children}</OwnerViewContext.Provider>;
 }
 

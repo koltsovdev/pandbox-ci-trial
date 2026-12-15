@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
 )
@@ -505,12 +504,10 @@ func (h *harness) startPrimary() string {
 // idleStop stops the primary's process as quiet and waits until it is idle.
 func (h *harness) idleStop() {
 	h.t.Helper()
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
 	h.eventually("idle", func() bool {
-		h.tick(time.Hour)
+		h.tick(idleTimeout)
 		return h.snapshot().View(Primary).State == AgentIdle
 	})
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 900 })
 }
 
 // emit changes the fake under its lock and wakes its readers: what apply

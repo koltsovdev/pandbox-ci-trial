@@ -47,7 +47,7 @@ type OwnerSessionVersions interface {
 }
 
 type ToolCatalog interface {
-	ReadyForRole(context.Context, string, string) (artifact.LocalImage, artifact.Ref, error)
+	ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error)
 }
 
 // artifactUseConfirmer confirms a stored binding before its image is used.
@@ -1249,10 +1249,14 @@ func (s *Service) runCodexLogin(ctx context.Context, state *flowState) {
 			s.setCleanupPending(state)
 		} else {
 			s.closeFlowConnection(state, state.containerID)
-			if errors.Is(err, appRuntime.ErrRuntimeUpgradeRequired) {
+			switch {
+			case appRuntime.ProvisioningReason(err) == codexSignInUnsupported:
+				s.setReason(state, codexSignInUnsupported)
+				s.finish(state, "failed", "The selected Codex version does not support sign-in")
+			case errors.Is(err, appRuntime.ErrRuntimeUpgradeRequired):
 				s.setReason(state, "runtime_upgrade_required")
 				s.finish(state, "failed", "Codex sign-in requires a newer runtime image")
-			} else {
+			default:
 				s.setReason(state, "runtime_preparation_failed")
 				s.finish(state, "failed", "Could not prepare the Codex login environment")
 			}

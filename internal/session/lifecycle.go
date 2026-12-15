@@ -83,6 +83,24 @@ type PreparationPlan struct {
 	// GitAccess is what workspace materialization actually granted. The
 	// environment guide states only this access.
 	GitAccess []GitAccess `bson:"git_access,omitempty" json:"-"`
+	// GitIdentity is the author workspace materialization wrote into the
+	// sandbox's global Git configuration. Older records lack it.
+	GitIdentity *GitIdentity `bson:"git_identity,omitempty" json:"-"`
+	// RepositoryWebURL is the repository's page on its source, derived from
+	// the resolved clone URL; nothing but its host and path is kept.
+	RepositoryWebURL string `bson:"repository_web_url,omitempty" json:"-"`
+}
+
+// GitIdentity is the commit author and committer of a sandbox.
+type GitIdentity struct {
+	Name  string `bson:"name" json:"-"`
+	Email string `bson:"email" json:"-"`
+}
+
+// MaterializedWorkspace is what workspace materialization granted and wrote.
+type MaterializedWorkspace struct {
+	GitAccess   []GitAccess
+	GitIdentity *GitIdentity
 }
 
 // GitAccess is one Git source whose credential was materialized in the
@@ -118,6 +136,38 @@ type FrozenServiceStep struct {
 	Health            string    `bson:"health,omitempty" json:"-"`
 	HealthFailures    int       `bson:"health_failures,omitempty" json:"-"`
 	ObservedAt        time.Time `bson:"observed_at,omitempty" json:"-"`
+	// StartFailure says why the service did not start with its sandbox, or at
+	// its last retry. Ready stays false: the service was never ready here.
+	StartFailure *ServiceStartFailure `bson:"start_failure,omitempty" json:"-"`
+	// StartRetryAt is when an explicit retry of a service that never started
+	// first observed its fresh container. Like StepStartedAt of
+	// observe_service at provisioning, it starts that retry's readiness bound
+	// after the image, volume and container are in place.
+	StartRetryAt *time.Time `bson:"start_retry_at,omitempty" json:"-"`
+	// StartedAt is when the service first became ready in this sandbox, at
+	// its start or at a retry. The profile's last-start mark reads it.
+	StartedAt *time.Time `bson:"started_at,omitempty" json:"-"`
+}
+
+// Stages of a service start that failed.
+const (
+	// No start was attempted: the image could not be obtained, or the
+	// sandbox's time for service starts ran out first.
+	ServiceNotStarted = "not_started"
+	// The process exited during startup.
+	ServiceExited = "exited"
+	// It ran but did not become ready within its bound.
+	ServiceNotReady = "not_ready"
+)
+
+// ServiceStartFailure is the launch observation of one service of one
+// sandbox. Message is bounded and redacted; ExitCode is the container's.
+type ServiceStartFailure struct {
+	Stage      string    `bson:"stage"`
+	ReasonCode string    `bson:"reason_code"`
+	ExitCode   *int      `bson:"exit_code,omitempty"`
+	Message    string    `bson:"message"`
+	At         time.Time `bson:"at"`
 }
 
 type ProvisionLifecycle struct {
@@ -288,7 +338,24 @@ func (l Lifecycle) Clone() Lifecycle {
 	cloned.Provision.Spec.Tools = append([]Tool(nil), l.Provision.Spec.Tools...)
 	cloned.Provision.Spec.AgentEnvironment = append([]string(nil), l.Provision.Spec.AgentEnvironment...)
 	cloned.Provision.Spec.ServiceSteps = append([]FrozenServiceStep(nil), l.Provision.Spec.ServiceSteps...)
+	for index := range cloned.Provision.Spec.ServiceSteps {
+		step := &cloned.Provision.Spec.ServiceSteps[index]
+		if step.StartFailure != nil {
+			failure := *step.StartFailure
+			if failure.ExitCode != nil {
+				code := *failure.ExitCode
+				failure.ExitCode = &code
+			}
+			step.StartFailure = &failure
+		}
+		step.StartRetryAt = cloneTime(step.StartRetryAt)
+		step.StartedAt = cloneTime(step.StartedAt)
+	}
 	cloned.Provision.Spec.Preparation.GitAccess = append([]GitAccess(nil), l.Provision.Spec.Preparation.GitAccess...)
+	if identity := l.Provision.Spec.Preparation.GitIdentity; identity != nil {
+		copied := *identity
+		cloned.Provision.Spec.Preparation.GitIdentity = &copied
+	}
 	if l.Provision.NoDispatchProof != nil {
 		proof := *l.Provision.NoDispatchProof
 		cloned.Provision.NoDispatchProof = &proof
@@ -375,6 +442,9 @@ type LifecyclePatch struct {
 type LifecycleRepository interface {
 	InsertSessionIntent(context.Context, Record, int) (LifecycleWriteOutcome, error)
 	RequestSessionDeletion(context.Context, string, string, bool, time.Time) (LifecycleWriteOutcome, error)
+	// RequestServiceRetry admits a degraded service in an open sandbox owned by
+	// the caller and fenced to this generation. The write advances the revision.
+	RequestServiceRetry(ctx context.Context, ownerID, id, serviceID string, generation int64, now time.Time) (Record, error)
 	ClaimSessionLifecycle(context.Context, string, int64, int64, time.Time) (Record, LifecycleWriteOutcome, error)
 	CommitSessionLifecycle(context.Context, string, int64, int64, string, LifecyclePatch, time.Time) (Record, LifecycleWriteOutcome, error)
 	ListDueSessionIDs(context.Context, time.Time, LifecycleCursor, int) ([]DueSession, error)
