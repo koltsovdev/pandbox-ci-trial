@@ -99,8 +99,8 @@ func TestCatalogScheduledRefreshIsSeparateFromFailedOperation(t *testing.T) {
 		t.Fatal("Retry-After not respected")
 	}
 	r.Continuation.Exact = "1"
-	if r.ScheduledRefreshDue(now.Add(3 * time.Hour)) {
-		t.Fatal("exact failure reopened")
+	if !r.ScheduledRefreshDue(now.Add(3 * time.Hour)) {
+		t.Fatal("legacy transient exact lookup cannot recover")
 	}
 	r.Continuation.Exact = ""
 	r.Failure.Retryable = false

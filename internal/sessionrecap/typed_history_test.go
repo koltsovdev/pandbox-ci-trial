@@ -85,6 +85,9 @@ func TestTypedHistoryThroughLongPromptWorker(t *testing.T) {
 	if generated != 1 || repo.saves != 1 || repo.sandbox.Recap == nil || repo.sandbox.Recap.SourceExecutionID != "long-prompt" {
 		t.Fatal(generated, repo.saves, repo.sandbox.Recap)
 	}
+	// The exporter's sender can still write a warning to stdout; Close waits
+	// for it to stop. Datagrams it already sent stay readable on the receiver.
+	exporter.Close()
 	events := recapLogRecords(t, &stdout)
 	assertRecapStages(t, events, "bind:bound", "read:history_read", "generate:generated", "publish:saved")
 	if err := receiver.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -121,6 +124,9 @@ func TestGenerationUsageSurvivesProductionLogging(t *testing.T) {
 	usage := &generationUsage{InputTokens: &in, OutputTokens: &out, CachedInput: &cache}
 	generated := logger.With("model", "haiku").With(usage.fields()...)
 	logRecapStage(t.Context(), generated, "generate", "generated", time.Second)
+	// The exporter's sender can still write a warning to stdout; Close waits
+	// for it to stop. Datagrams it already sent stay readable on the receiver.
+	exporter.Close()
 	events := recapLogRecords(t, &stdout)
 	if len(events) != 1 {
 		t.Fatalf("expected one generation event, got %d", len(events))

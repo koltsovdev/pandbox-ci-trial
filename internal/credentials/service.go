@@ -32,8 +32,10 @@ type Record struct {
 // ImageBinding names the artifact generation a credential lifecycle holds and
 // the holder generation that stored it. It contains no secret.
 type ImageBinding struct {
-	Artifact artifact.Ref `bson:"artifact" json:"-"`
-	Holder   string       `bson:"holder" json:"-"`
+	Artifact artifact.Ref         `bson:"artifact" json:"-"`
+	Holder   string               `bson:"holder" json:"-"`
+	Unit     *artifact.ToolUnit   `bson:"unit,omitempty" json:"-"`
+	Base     *artifact.LocalImage `bson:"base,omitempty" json:"-"`
 }
 
 type Repository interface {

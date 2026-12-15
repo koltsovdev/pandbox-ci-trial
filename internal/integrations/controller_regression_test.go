@@ -115,10 +115,7 @@ func TestManagerRestartContinuesAmbiguousCodexOwnerCreate(t *testing.T) {
 			runtime := &interruptedCodexCreateRuntime{fakeRuntime: &fakeRuntime{}, requests: make(chan appRuntime.ProvisioningSpec, 1)}
 			old := lifecycleRegressionService(t, runtime, fixedOwnerVersions(1))
 			pending := lifecycleRegressionMetadata(phase, stepEnsureContainer)
-			base, tool, err := old.toolCatalog.ReadyForRole(ctx, "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			base, tool := fixtureLegacyCodexBinding()
 			pending.Image, pending.LocalImage = base.ImageID, base
 			pending.ToolImage, pending.ToolLocalImage, pending.ToolArtifact = tool.LocalImage.ImageID, tool.LocalImage, &tool
 			pending.AgentEnvironment = []string{"PANDBOX_RUNTIME_CODEX_AUTH_GENERATION=" + pending.Generation}

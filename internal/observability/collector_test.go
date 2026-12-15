@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -437,5 +438,244 @@ func TestCollectorRunRepeatsAndStopsOnCancellation(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("collector did not stop after cancellation")
+	}
+}
+
+func TestCollectorBoundsPeriodicJournalReplayWithoutLosingCriticalEvents(t *testing.T) {
+	now := time.Date(2026, 12, 13, 4, 6, 0, 0, time.UTC)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	recorder := NewRecorder(logger, "installation-1")
+	sandbox := appRuntime.Sandbox{
+		ContainerID: "container-1", SessionID: "session-1", Role: appRuntime.RoleWorkspace,
+		Running: true, RuntimeProtocol: appRuntime.AgentProtocolV1, RuntimeContract: appRuntime.CurrentContractDigest(),
+	}
+	var events []Event
+	add := func(action, reason string, at time.Time, evidence *LivenessEvidence) {
+		events = append(events, Event{
+			Action: action, Reason: reason, OccurredAt: at, Liveness: evidence,
+			Sequence: uint64(len(events) + 1), Outcome: "observed",
+		})
+	}
+	yesterday := now.Add(-24 * time.Hour)
+	for range 30 {
+		add("diagnostic_snapshot_part", "periodic", now, &LivenessEvidence{CapturedAt: &yesterday, PartCount: 1})
+		add("diagnostic_delivery_gap", "local_capacity", yesterday, &LivenessEvidence{DroppedCount: 2, DroppedPeriodicCount: 2})
+	}
+	for range 40 {
+		add("diagnostic_snapshot_part", "periodic", now, &LivenessEvidence{PartCount: 3, SnapshotData: strings.Repeat("A", 8000)})
+		add("diagnostic_snapshot_part", "periodic", now, &LivenessEvidence{PartIndex: 1, PartCount: 3})
+		add("diagnostic_delivery_gap", "local_capacity", now, &LivenessEvidence{DroppedCount: 2, DroppedPeriodicCount: 2})
+	}
+	add("execution_root_completed", "execution_cancelled", yesterday, nil)
+	add("diagnostic_delivery_gap", "local_capacity", yesterday, &LivenessEvidence{DroppedCount: 2, DroppedPeriodicCount: 1})
+	add("diagnostic_delivery_gap", "local_capacity", now, &LivenessEvidence{DroppedCount: 1})
+	add("diagnostic_delivery_gap", "local_capacity", yesterday, nil)
+	runtime := collectorRuntime{sandboxes: []appRuntime.Sandbox{sandbox}, response: map[string]any{
+		"audit": map[string]any{"earliest_sequence": 1, "latest_sequence": len(events), "events": events},
+	}}
+	collector, err := NewCollector(runtime, recorder, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector.now = func() time.Time { return now }
+	if err := collector.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantAccepted := uint64(periodicPerInterval + retentionGapsPerInterval + 4)
+	wantShed := uint64(40 - periodicPerInterval + 40 - retentionGapsPerInterval)
+	if got := recorder.Snapshot(); got.AuditEventsTotal != wantAccepted+1 || got.TelemetryShedTotal != wantShed {
+		t.Fatalf("unexpected telemetry accounting: %+v, want %d accepted plus one summary and %d shed", got, wantAccepted, wantShed)
+	}
+	const marker = `"reason":"manager_admission"`
+	if strings.Count(logs.String(), marker) != 1 {
+		t.Fatal("expected one Manager summary")
+	}
+	summary := logs.String()[strings.Index(logs.String(), marker):]
+	if field := fmt.Sprintf(`"dropped_count":%d,`, 40-periodicPerInterval); !strings.Contains(summary, field) {
+		t.Fatalf("summary missing %s: %s", field, summary)
+	}
+	if got := recorder.LastSequence(collectorIdentity(sandbox).Incarnation); got != uint64(len(events)) {
+		t.Fatalf("cursor stopped at %d during replay, want %d", got, len(events))
+	}
+	recorder.skipTelemetry(Event{RuntimeIncarnation: collectorIdentity(sandbox).Incarnation,
+		Sequence: uint64(len(events) + 1), OccurredAt: now}, telemetryBudgetShed)
+	recorder.reportTelemetryLoss(now)
+	if got := strings.Count(logs.String(), `"reason":"manager_admission"`); got != 1 {
+		t.Fatalf("reported %d summaries in one interval", got)
+	}
+	now = now.Add(diagnosticBudgetInterval)
+	recorder.reportTelemetryLoss(now)
+	if got := strings.Count(logs.String(), `"reason":"manager_admission"`); got != 2 ||
+		!strings.Contains(logs.String(), `"dropped_count":1,`) {
+		t.Fatalf("next summary did not carry the pending shed: got %d summaries", got)
+	}
+	attachment := strings.Repeat("A", snapshotBase64Bytes)
+	sample := Event{Action: "diagnostic_snapshot_part", Reason: "periodic", OccurredAt: now,
+		RuntimeIncarnation: collectorIdentity(sandbox).Incarnation, Sequence: uint64(len(events) + 2),
+		Liveness: &LivenessEvidence{PartCount: 1, SnapshotData: attachment}}
+	if collector.admitTelemetry(&sample) != telemetryAdmit {
+		t.Fatal("maximum-size periodic sample was refused")
+	}
+	if accepted, err := recorder.RecordAgentDurable(sample); err != nil || !accepted ||
+		!strings.Contains(logs.String(), `"snapshot_data":"`+attachment+`"`) {
+		t.Fatalf("maximum-size periodic attachment was lost: accepted=%v err=%v", accepted, err)
+	}
+
+	part := Event{Action: "diagnostic_snapshot_part", Reason: "periodic", OccurredAt: now,
+		Liveness: &LivenessEvidence{PartCount: 3, SnapshotData: strings.Repeat("A", 8000), Checksum: "source-checksum"}}
+	if collector.admitTelemetry(&part) != telemetryAdmit || part.Liveness.PartCount != 0 || part.Liveness.SnapshotData != "" || part.Liveness.Checksum != "" {
+		t.Fatalf("legacy sample should export only its projection: %+v", part.Liveness)
+	}
+}
+
+func TestCollectorReplayFromPriorIncarnationDoesNotSpendBudget(t *testing.T) {
+	now := time.Now()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	recorder := NewRecorder(logger, "installation-1")
+	sandbox := appRuntime.Sandbox{
+		ContainerID: "container-1", SessionID: "session-1", Role: appRuntime.RoleWorkspace,
+		Running: true, RuntimeProtocol: appRuntime.AgentProtocolV1, RuntimeContract: appRuntime.CurrentContractDigest(),
+	}
+	recorder.AdvanceSequence("old-incarnation", periodicPerInterval)
+	var events []Event
+	for n := 1; n <= periodicPerInterval+1; n++ {
+		incarnation := "old-incarnation"
+		if n > periodicPerInterval {
+			incarnation = ""
+		}
+		events = append(events, Event{
+			Action: "diagnostic_snapshot_part", Reason: "periodic", OccurredAt: now,
+			Sequence: uint64(n), RuntimeIncarnation: incarnation,
+			Liveness: &LivenessEvidence{PartCount: 1, CapturedAt: &now},
+		})
+	}
+	runtime := collectorRuntime{sandboxes: []appRuntime.Sandbox{sandbox}, response: map[string]any{
+		"audit": map[string]any{"earliest_sequence": 1, "latest_sequence": len(events), "events": events},
+	}}
+	collector, err := NewCollector(runtime, recorder, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector.now = func() time.Time { return now }
+	if err := collector.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := recorder.Snapshot()
+	if snapshot.DuplicateAuditEventsTotal != periodicPerInterval || snapshot.AuditEventsTotal != 1 || snapshot.TelemetryShedTotal != 0 {
+		t.Fatalf("prior-incarnation replay affected admission: %+v", snapshot)
+	}
+}
+
+func TestSuppressedRetentionNoticeDoesNotCreateManagerLoss(t *testing.T) {
+	now := time.Now()
+	var logs bytes.Buffer
+	r := NewRecorder(slog.New(slog.NewJSONHandler(&logs, nil)), "installation-1")
+	r.skipTelemetry(Event{
+		Action: "diagnostic_delivery_gap", Reason: "local_capacity",
+		OccurredAt: now, RuntimeIncarnation: "runtime-1", Sequence: 7,
+		Liveness: &LivenessEvidence{DroppedCount: 40, DroppedPeriodicCount: 40},
+	}, telemetryBudgetShed)
+	r.reportTelemetryLoss(now)
+	if r.Snapshot().TelemetryShedTotal != 1 || logs.Len() != 0 {
+		t.Fatalf("suppression of a runtime notice created Manager loss evidence: %s", &logs)
+	}
+}
+
+func TestCollectorRestartSuppressesOldReplayAndLegacyMultipartTailWithoutLoss(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-time.Hour)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	sandbox := appRuntime.Sandbox{
+		ContainerID: "container-1", SessionID: "session-1", Role: appRuntime.RoleWorkspace,
+		Running: true, RuntimeProtocol: appRuntime.AgentProtocolV1, RuntimeContract: appRuntime.CurrentContractDigest(),
+	}
+	events := []Event{
+		{Action: "diagnostic_snapshot_part", Reason: "periodic", Sequence: 1, OccurredAt: old,
+			Liveness: &LivenessEvidence{PartCount: 1, CapturedAt: &old}},
+		{Action: "diagnostic_delivery_gap", Reason: "local_capacity", Sequence: 2, OccurredAt: old,
+			Liveness: &LivenessEvidence{DroppedCount: 12, DroppedPeriodicCount: 12, UncoveredInterval: "bounded", UncoveredFrom: &old, UncoveredUntil: &old}},
+		{Action: "diagnostic_snapshot_part", Reason: "periodic", Sequence: 3, OccurredAt: now,
+			Liveness: &LivenessEvidence{PartCount: 2, Projection: map[string]json.RawMessage{"sandbox_pids_current": json.RawMessage("8")}}},
+		{Action: "diagnostic_snapshot_part", Reason: "periodic", Sequence: 4, OccurredAt: now,
+			Liveness: &LivenessEvidence{PartCount: 2, PartIndex: 1}},
+	}
+	runtime := collectorRuntime{sandboxes: []appRuntime.Sandbox{sandbox}, response: map[string]any{
+		"audit": map[string]any{"earliest_sequence": 1, "latest_sequence": len(events), "events": events},
+	}}
+	// A restarted Manager has no previous recorder cursor even though these
+	// retained events may already be in Graylog.
+	recorder := NewRecorder(logger, "installation-1")
+	collector, err := NewCollector(runtime, recorder, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector.now = func() time.Time { return now }
+	if err := collector.Collect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := recorder.Snapshot()
+	if got.TelemetryShedTotal != 0 || got.AuditEventsTotal != 1 {
+		t.Fatalf("unexpected replay accounting: %+v", got)
+	}
+	if !strings.Contains(logs.String(), `"sandbox_pids_current":8`) ||
+		strings.Contains(logs.String(), `"event":"diagnostic_delivery_gap"`) {
+		t.Fatalf("wanted the fresh projection without any dropped gap: %s", &logs)
+	}
+	if recorder.LastSequence(collectorIdentity(sandbox).Incarnation) != uint64(len(events)) {
+		t.Fatal("replay cursor did not advance past suppressed records")
+	}
+}
+
+func TestCollectorSkipsMalformedPeriodicPartsWithoutSpendingBudget(t *testing.T) {
+	now := time.Now()
+	sandbox := appRuntime.Sandbox{
+		ContainerID: "container-1", SessionID: "session-1", Role: appRuntime.RoleWorkspace,
+		Running: true, RuntimeProtocol: appRuntime.AgentProtocolV1, RuntimeContract: appRuntime.CurrentContractDigest(),
+	}
+	for _, tc := range []struct {
+		name     string
+		evidence *LivenessEvidence
+	}{
+		{name: "missing liveness"},
+		{name: "negative index", evidence: &LivenessEvidence{PartCount: 2, PartIndex: -1}},
+		{name: "index equals count", evidence: &LivenessEvidence{PartCount: 2, PartIndex: 2}},
+		{name: "zero count", evidence: &LivenessEvidence{PartCount: 0}},
+		{name: "oversized count", evidence: &LivenessEvidence{PartCount: maxDiagnosticSnapshotParts + 1, PartIndex: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			recorder := NewRecorder(logger, "installation-1")
+			events := []Event{{
+				Action: "diagnostic_snapshot_part", Reason: "periodic",
+				Sequence: 1, OccurredAt: now, Liveness: tc.evidence,
+			}}
+			for range periodicPerInterval {
+				events = append(events, Event{
+					Action: "diagnostic_snapshot_part", Reason: "periodic", Sequence: uint64(len(events) + 1),
+					OccurredAt: now, Liveness: &LivenessEvidence{PartCount: 1},
+				})
+			}
+			runtime := collectorRuntime{sandboxes: []appRuntime.Sandbox{sandbox}, response: map[string]any{
+				"audit": map[string]any{"earliest_sequence": 1, "latest_sequence": len(events), "events": events},
+			}}
+			collector, err := NewCollector(runtime, recorder, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collector.now = func() time.Time { return now }
+			if err := collector.Collect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got := recorder.Snapshot()
+			if got.TelemetryShedTotal != 0 || got.AuditEventsTotal != periodicPerInterval {
+				t.Fatalf("unexpected malformed telemetry accounting: %+v", got)
+			}
+			if strings.Contains(logs.String(), `"event":"diagnostic_delivery_gap"`) {
+				t.Fatalf("malformed evidence generated a Manager loss notice: %s", &logs)
+			}
+		})
 	}
 }
