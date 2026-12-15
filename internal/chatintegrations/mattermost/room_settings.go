@@ -223,8 +223,6 @@ func roomMessengerError(err error) string {
 		return "Messenger can be switched while the conversation is active."
 	case "messenger_unsupported":
 		return "The sandbox runtime does not support Messenger."
-	case "messenger_unavailable":
-		return "Messenger is off. This command switches a room between All and This project."
 	case "messenger_repository_required":
 		return "This project requires a repository. Messenger is still set to All."
 	case "messenger_stale":

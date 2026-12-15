@@ -4,17 +4,73 @@ import {basename,dirname,join} from 'node:path';
 // 112 MiB retained + append/compaction copies + 64 MiB raw trace tmpfs stay
 // below the per-Sandbox 512 MiB metadata ceiling, independently of executions.
 export const DIAGNOSTIC_RETAINED_BYTES = 112 * 1024 * 1024;
-// Retention eviction names the source-time envelope it no longer covers.
-// Retained critical events inside that envelope are still delivered; an
-// evicted record without a readable time makes the interval unavailable.
-export function uncoveredInterval(ranges){
- const times=ranges.map(range=>range.occurred_at);
- if(!times.length||times.some(time=>!Number.isFinite(time)))return {uncovered_interval:'unavailable'};
- return {uncovered_interval:'bounded',uncovered_from:new Date(times.reduce((a,b)=>Math.min(a,b))).toISOString(),
-  uncovered_until:new Date(times.reduce((a,b)=>Math.max(a,b))).toISOString(),dropped_periodic_count:ranges.filter(range=>range.class==='periodic').length};
+export const RETENTION_GAP_INTERVAL_MS = 60_000;
+
+class RetentionLoss {
+ constructor() {
+  this.count = 0; this.periodic = 0;
+  this.first = Infinity; this.last = 0;
+  this.earliest = Infinity; this.latest = -Infinity;
+  this.timed = true; this.sequenced = true;
+ }
+ add(cursor, stream, event) {
+  if (event?.action !== 'diagnostic_delivery_gap') {
+   const occurred = Date.parse(event?.occurred_at);
+   this.include(cursor, cursor, occurred, occurred, 1, Number(stream === 'periodic'));
+   return;
+  }
+  if (event.reason !== 'local_capacity' && event.reason !== 'producer_capacity') return;
+  const loss = event.liveness ?? {};
+  const count = loss.dropped_count || 1;
+  const periodic = loss.dropped_periodic_count || 0;
+  if (count === periodic) return;
+  // Carry forward the original critical loss if its notice aged out. Count
+  // the lost records once in the new notice, rather than counting the notice.
+  const bounded = loss.uncovered_interval !== 'unavailable';
+  this.include(loss.source_sequence, loss.source_offset,
+   bounded ? Date.parse(loss.uncovered_from) : NaN, bounded ? Date.parse(loss.uncovered_until) : NaN, count, periodic);
+ }
+ include(first, last, earliest, latest, count, periodic) {
+  this.count += count;
+  this.periodic += periodic;
+  if (Number.isSafeInteger(first) && first > 0 && Number.isSafeInteger(last) && last >= first) {
+   this.first = Math.min(this.first, first); this.last = Math.max(this.last, last);
+  } else this.sequenced = false;
+  if (Number.isFinite(earliest) && Number.isFinite(latest) && latest >= earliest) {
+   this.earliest = Math.min(this.earliest, earliest); this.latest = Math.max(this.latest, latest);
+  } else this.timed = false;
+ }
+ summary() {
+  const interval = this.timed
+   ? { uncovered_interval: 'bounded', uncovered_from: new Date(this.earliest).toISOString(), uncovered_until: new Date(this.latest).toISOString() }
+   : { uncovered_interval: 'unavailable' };
+  const range = this.sequenced ? { source_sequence: this.first, source_offset: this.last } : {};
+  return { dropped_count: this.count, dropped_periodic_count: this.periodic, ...range, ...interval };
+ }
 }
+
 export class DiagnosticJournal extends Journal {
- constructor(...args){super(...args);this.dropped=[];}
+ constructor(...args) {
+  super(...args);
+  this.retentionLoss = new RetentionLoss();
+  this.nextRetentionGap = 0;
+ }
+ async flushRetentionGap(now, makeEvent) {
+  if (!this.retentionLoss.count || now < this.nextRetentionGap) return false;
+  const event = makeEvent(this.retentionLoss.summary(), this.latest + 1);
+  // appendOwned preserves a staged event on ambiguous IO failure. Rotate
+  // only once it has a sequence, so any loss incurred by this append carries
+  // forward to the next interval.
+  const previous = this.retentionLoss;
+  this.retentionLoss = new RetentionLoss();
+  try {
+   await this.append('critical', Buffer.from(JSON.stringify(event)));
+  } finally {
+   if (this.latest >= event.sequence) this.nextRetentionGap = now + RETENTION_GAP_INTERVAL_MS;
+   else this.retentionLoss = previous;
+  }
+  return true;
+ }
  async appendOwned(stream,data){
   // A failed fsync/append has an ambiguous tail. Preserve that exact in-memory
   // event/sequence, repair through the existing atomic compaction owner before
@@ -27,10 +83,10 @@ export class DiagnosticJournal extends Journal {
   while(this.bytes>this.limitBytes && this.chunks.length>1){
    let index=this.chunks.findIndex(x=>x.stream==='periodic');if(index<0)index=0;
    const [removed]=this.chunks.splice(index,1);this.bytes-=removed.bytes;
-   // Keep the source time of the evicted event, so the retention gap can name
-   // the interval it no longer covers (null when the record is unreadable).
-   let occurred=null;try{occurred=Date.parse(JSON.parse(Buffer.from(removed.data,'base64').toString()).occurred_at);}catch{}
-   this.dropped ??=[];this.dropped.push({from:removed.cursor,through:removed.cursor,class:removed.stream,occurred_at:Number.isFinite(occurred)?occurred:null});this.truncated=true;
+   let event;
+   try { event = JSON.parse(Buffer.from(removed.data, 'base64')); } catch {}
+   this.retentionLoss.add(removed.cursor, removed.stream, event);
+   this.truncated = true;
   }
   this.earliest=this.chunks[0]?.cursor ?? this.latest+1;
  }

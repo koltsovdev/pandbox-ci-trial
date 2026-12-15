@@ -32,6 +32,9 @@ func (w *worker) resumePresence(r *room, checkpoints roomCheckpoints, generation
 	r.stopPresence()
 	ctx, cancel := context.WithCancel(w.ctx)
 	presence := w.newRoomPresence(source, checkpoints, generation)
+	if recovery := r.outputRecovery.Load(); recovery != nil && recovery.generation == generation {
+		presence.recovery = recovery
+	}
 	presence.headerWritten = func(text string) {
 		r.writtenHeader.Store(&writtenChannelHeader{link: checkpoints.link, generation: generation, text: text})
 	}

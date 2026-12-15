@@ -12,7 +12,9 @@ import (
 
 func (s *Store) preparationClaims(ctx context.Context, slots []tools.PreparationSlot, now time.Time) (preparationClaims, error) {
 	var result preparationClaims
-	filter := bson.M{"status": tools.ArtifactBuilding}
+	filter := bson.M{"status": tools.ArtifactBuilding, "$nor": bson.A{
+		bson.M{"tool": "codex", "stage": "freezing_inputs", "attempt": bson.M{"$exists": false}, "execution_attempts": int64(0)},
+	}}
 	var buildKeys []string
 	for _, slot := range slots {
 		if slot.Kind == "build" && slot.BuildKey != "" {
@@ -22,18 +24,28 @@ func (s *Store) preparationClaims(ctx context.Context, slots []tools.Preparation
 	if len(buildKeys) != 0 {
 		// Preserve dispatched work tracked by a slot during dependency backoff
 		// and pending cleanup.
-		tracked := bson.M{"_id": bson.M{"$in": buildKeys}, "attempt.dispatched": true, "$or": bson.A{
-			bson.M{"status": tools.ArtifactQueued},
-			bson.M{"status": tools.ArtifactFailed, "cleanup_pending": true},
+		tracked := bson.M{"_id": bson.M{"$in": buildKeys}, "$or": bson.A{
+			bson.M{"status": tools.ArtifactQueued, "attempt.dispatched": true},
+			bson.M{"status": tools.ArtifactFailed, "cleanup_pending": true, "attempt.dispatched": true},
 		}}
 		filter = bson.M{"$or": bson.A{filter, tracked}}
 	}
-	fields := options.Find().SetProjection(bson.M{"generation": 1, "lease_expires_at": 1, "attempt": 1})
+	fields := options.Find().SetProjection(bson.M{"generation": 1, "status": 1, "claimant": 1, "lease_expires_at": 1, "attempt": 1, "cleanup_failure": 1})
 	cursor, err := s.database.Collection(ToolArtifactsCollection).Find(ctx, filter, fields)
 	if err != nil {
 		return result, err
 	}
 	if err := cursor.All(ctx, &result.artifacts); err != nil {
+		return result, err
+	}
+	var unitKeys []string
+	for _, slot := range slots {
+		if slot.Kind == "unit" && slot.BuildKey != "" {
+			unitKeys = append(unitKeys, slot.BuildKey)
+		}
+	}
+	result.units, err = s.ListToolUnits(ctx, unitKeys)
+	if err != nil {
 		return result, err
 	}
 	result.profiles, err = s.preparationProfileClaims(ctx, now)
@@ -52,8 +64,18 @@ func (s *Store) preparationProfileClaims(ctx context.Context, now time.Time) ([]
 	return profiles, nil
 }
 
-func (s *Store) savePreparationSlots(ctx context.Context, pool preparationPool, slots []tools.PreparationSlot) (bool, error) {
-	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_revision": pool.Revision}, bson.M{"$set": bson.M{"preparation_slots": slots}, "$inc": bson.M{"preparation_revision": int64(1)}})
+const (
+	workerHeartbeatSeconds = 30
+	workerHeartbeatLease   = workerHeartbeatSeconds * time.Second
+)
+
+func (s *Store) savePreparationSlots(ctx context.Context, pool preparationPool, slots []tools.PreparationSlot, requiredWorker string) (bool, error) {
+	filter := bson.M{"_id": tools.WorkerStateID, "preparation_revision": pool.Revision}
+	if requiredWorker != "" {
+		filter["instance_id"] = requiredWorker
+		filter["heartbeat_at"] = bson.M{"$gt": time.Now().UTC().Add(-workerHeartbeatLease)}
+	}
+	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, filter, bson.M{"$set": bson.M{"preparation_slots": slots}, "$inc": bson.M{"preparation_revision": int64(1)}})
 	if err != nil {
 		return false, err
 	}

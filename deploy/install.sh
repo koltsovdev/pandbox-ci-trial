@@ -159,7 +159,7 @@ if [ -n "$CONFIG_FILE" ]; then
 	# Accept the old canonical fields on a repeat invocation. They do not
 	# supply runtime settings or influence a new installation.
 	jq -e '(has("workspace_build_cache")|not) or (.workspace_build_cache == "")' "$CONFIG_FILE" >/dev/null ||
-		fail "workspace_build_cache is retired; local BuildKit cache is used and only the previous empty value is accepted"
+		fail "workspace_build_cache is retired; only the previous empty value is accepted"
 	jq -e '(has("execution_output_storage_limit_bytes")|not) or (.execution_output_storage_limit_bytes == 1073741824)' "$CONFIG_FILE" >/dev/null ||
 		fail "execution_output_storage_limit_bytes is retired from installation config; only the previous 1 GiB default is accepted"
 	jq -e 'has("tls_mode")|not' "$CONFIG_FILE" >/dev/null || jq -e '.tls_mode == "edge" or .tls_mode == "managed"' "$CONFIG_FILE" >/dev/null || fail "tls_mode must be edge or managed"
@@ -587,23 +587,19 @@ export PANDBOX_PORT="$PORT" PANDBOX_BIND_ADDRESS=127.0.0.1
 [ -z "$PANDBOX_CONFIG_BIND" ] || PANDBOX_BIND_ADDRESS=$PANDBOX_CONFIG_BIND
 export PANDBOX_TOOL_PLATFORM="$TOOL_PLATFORM" PANDBOX_PUBLIC_ORIGIN="$URL"
 compose() { docker compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" --profile managed-mongo --profile managed-proxy "$@" </dev/null; }
+# A diagnostic is optional: it never calls fail, so it cannot replace the
+# failure being reported, and it is skipped near the work deadline.
+optional_compose() {
+ local remaining=$((INSTALL_WORK_DEADLINE - $(date +%s) - 5))
+ [ "$remaining" -ge 5 ] || return 0
+ command "$TIMEOUT_BIN" --signal=TERM --kill-after=2s "$((remaining < 30 ? remaining : 30))s" docker --context "$PINNED_DOCKER_CONTEXT" compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" --profile managed-mongo --profile managed-proxy "$@" </dev/null || true
+}
 bounded_compose_exec() { remaining=$((INSTALL_WORK_DEADLINE - $(date +%s))); [ "$remaining" -gt 0 ] || fail "installation work deadline expired"; command "$TIMEOUT_BIN" --signal=TERM --kill-after=15s "$((remaining < 660 ? remaining : 660))s" docker --context "$PINNED_DOCKER_CONTEXT" compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" exec -T --interactive=false "$@" </dev/null; }
 PANDBOX_DEPLOYMENT_OWNER="$PROJECT_NAME"
 PANDBOX_INSTALL_ATTEMPT="$INSTALL_ATTEMPT_ID"
 export PANDBOX_INSTALL_ATTEMPT
 export PANDBOX_DEPLOYMENT_OWNER
 compose config >/dev/null
-
-# Pull the preparation daemon before stopping the existing release.
-set_stage prepare_builder
-builder_image=$(python3 -B "$ROOT_DIR/deploy/release.py" buildkit-image) || fail "invalid pinned BuildKit image"
-remaining=$((INSTALL_WORK_DEADLINE - $(date +%s)))
-[ "$remaining" -gt 0 ] || fail "installation work deadline expired before BuildKit preparation"
-if ! docker image inspect "$builder_image" --format '{{.Id}}' >/dev/null 2>&1; then
- command "$TIMEOUT_BIN" --signal=TERM --kill-after=1s "$((remaining < 60 ? remaining : 60))s" docker pull --platform "$TOOL_PLATFORM" "$builder_image" >/dev/null || fail "could not prefetch the pinned BuildKit image"
-fi
-builder_platform=$(docker image inspect "$builder_image" --format '{{.Os}}/{{.Architecture}}') || fail "cannot confirm the pinned BuildKit image"
-[ "$builder_platform" = "$TOOL_PLATFORM" ] || fail "pinned BuildKit image platform does not match the selected Engine"
 
 # Quiesce both durable mutation owners before dependency replacement.
 set_stage quiesce
@@ -642,13 +638,11 @@ machine_run() {
  fi
  return "$result"
 }
-progress "verifying local artifact build/load and manager Engine access"
-set_stage local_artifact_verification
-local_probe=$(machine_run tool-worker local-artifact verify) || { INSTALL_REASON_CODE=local_artifact_verification_failed; fail "worker local build/load failed; inspect the preceding bounded provider error"; }
-probe_image=$(printf '%s' "$local_probe" | jq -er '.local_image.image_id | select(test("^sha256:[0-9a-f]{64}$"))') || fail "local artifact canary returned no exact image identity"
-[ "$(printf '%s' "$local_probe" | jq -r .local_image.engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$local_probe" | jq -r .local_image.platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "worker artifact does not belong to the selected Engine/platform"; }
-proxy_probe=$(machine_run -e DOCKER_HOST=tcp://docker-proxy:2375 -e "PANDBOX_LOCAL_IMAGE=$probe_image" -e "PANDBOX_LOCAL_ENGINE_ID=$SELECTED_ENGINE_ID" tool-worker local-artifact inspect) || { INSTALL_REASON_CODE=local_artifact_unavailable; fail "manager proxy cannot inspect the worker's exact local image"; }
-[ "$(printf '%s' "$proxy_probe" | jq -r .local_image.engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$proxy_probe" | jq -r .local_image.image_id)" = "$probe_image" ] && [ "$(printf '%s' "$proxy_probe" | jq -r .local_image.platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager proxy reports another local Engine/image/platform"; }
+progress "checking the worker's Docker Engine and sandbox base"
+set_stage worker_runtime_identity
+worker_engine=$(machine_run --entrypoint docker tool-worker info --format '{{.ID}}') || fail "worker Docker Engine unavailable"
+worker_base=$(machine_run --entrypoint docker tool-worker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$BASE_IMAGE_ID") || fail "worker sandbox base unavailable"
+[ "$worker_engine" = "$SELECTED_ENGINE_ID" ] && [ "$worker_base" = "$BASE_IMAGE_ID $TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "worker reports another Engine or sandbox base"; }
 set_stage owner_bootstrap
 status=$(machine_run pandbox auth bootstrap-status --output json) || fail "owner bootstrap status unavailable"
 owner_setup=$(printf '%s' "$status" | jq -er 'if (.setup_state|type)=="string" then .setup_state else error("invalid owner setup state") end') || fail "invalid owner bootstrap status"
@@ -691,14 +685,9 @@ write_manifest_json
 
 progress "verifying real manager Docker capabilities"
 set_stage runtime_capabilities
-machine_run pandbox runtime verify --installation-id "$INSTALLATION_ID" || fail "manager Docker capabilities unavailable"
-manager_probe=$(machine_run pandbox runtime verify-local-image --installation-id "$INSTALLATION_ID" --engine-id "$SELECTED_ENGINE_ID" --image-id "$probe_image" --platform "$TOOL_PLATFORM") || { INSTALL_REASON_CODE=local_artifact_unavailable; fail "manager runtime cannot use the verified worker local image"; }
-[ "$(printf '%s' "$manager_probe" | jq -r .engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$manager_probe" | jq -r .image_id)" = "$probe_image" ] && [ "$(printf '%s' "$manager_probe" | jq -r .platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager runtime reports another local Engine/image/platform"; }
-printf '%s' "$local_probe" | jq --argjson manager_verified true '. + {manager_verified:$manager_verified}' | atomic_write "$STATE_DIR/local-artifact-verification.json" 0600
-# A canary is unpublished and never becomes an accepted binding.
-machine_run -e "PANDBOX_LOCAL_IMAGE=$probe_image" -e "PANDBOX_LOCAL_ENGINE_ID=$SELECTED_ENGINE_ID" tool-worker local-artifact cleanup >/dev/null || { INSTALL_REASON_CODE=local_canary_cleanup_failed; fail "local artifact canary cleanup failed"; }
-
-
+manager_probe=$(machine_run pandbox runtime verify --installation-id "$INSTALLATION_ID") || fail "manager Docker capabilities unavailable"
+printf '%s' "$manager_probe" | jq -e --arg engine "$SELECTED_ENGINE_ID" --arg base "$BASE_IMAGE_ID" --arg platform "$TOOL_PLATFORM" '.status=="ready" and .local_image=={engine_id:$engine,image_id:$base,platform:$platform}' >/dev/null || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager reports another Engine or sandbox base"; }
+printf '%s\n' "$manager_probe" | atomic_write "$STATE_DIR/runtime-verification.json" 0600
 
 progress "starting backend and tool worker"
 set_stage application_readiness
@@ -743,18 +732,54 @@ check_worker_confirmation_socket() {
 }
 check_worker_confirmation_socket
 
-progress "requesting Default environment preparation"
 set_stage default_preparation
-if ! reconcile_output=$(bounded_compose_exec pandbox /app/pandbox tools reconcile --wait --require-ready default --timeout 10m 2>&1); then
-	printf 'Tool reconciliation failed:\n' >&2
+# The wait command bounds its whole run by --timeout and, when that ends
+# first, prints the last Default observation as one line. The timeout ends
+# 20 seconds inside the work window so that line is still read and saved.
+reconcile_window=$((INSTALL_WORK_DEADLINE - $(date +%s) - 20))
+[ "$reconcile_window" -le 600 ] || reconcile_window=600
+[ "$reconcile_window" -ge 10 ] || { INSTALL_REASON_CODE=installation_deadline_exceeded; fail "installation work deadline reached before Default preparation"; }
+# The mode follows the state found on entry. A fresh installation requests
+# nothing: Default prepares from the pins shipped in this release, and the
+# wait ends when Default admits sandboxes on a verified release. Existing
+# state, an interrupted first apply included, keeps the strict wait for a
+# requested reconcile.
+if [ "$EXISTING_MANIFEST" -eq 0 ]; then
+	progress "waiting for the Default environment"
+	default_confirmation='Default admits sandboxes on release '
+	default_unconfirmed='Pandbox did not confirm that Default admits sandboxes'
+	default_wait() { bounded_compose_exec pandbox /app/pandbox tools wait --require-admitted default --timeout "${reconcile_window}s"; }
+else
+	progress "requesting Default environment preparation"
+	default_confirmation='Default profile ready at revision '
+	default_unconfirmed='Pandbox did not confirm that Default is ready at the requested revision'
+	default_wait() { bounded_compose_exec pandbox /app/pandbox tools reconcile --wait --require-ready default --timeout "${reconcile_window}s"; }
+fi
+if ! reconcile_output=$(default_wait 2>&1); then
+	printf 'Default preparation did not finish:\n' >&2
 	printf '%s\n' "$reconcile_output" | tail -c 4096 >&2
-	compose exec -T --interactive=false pandbox /app/pandbox tools status --output json >&2 || true
-	compose logs --no-color --tail 100 tool-worker >&2 || true
-	fail "required tool warmup failed"
+	# The wait's plain line: what Default waits for at the deadline, or why
+	# its preparation failed. A failure line carries its own remedy.
+	observation=$(printf '%s\n' "$reconcile_output" | grep -E '^Default (is|could) |^Default preparation failed: ' | tail -n 1 || true)
+	# The full Worker state and log stay on this machine, in a private file:
+	# stderr may be published, as in hosted CI.
+	diagnostics=$({ optional_compose exec -T --interactive=false pandbox /app/pandbox tools status --output json; optional_compose logs --no-color --tail 100 tool-worker; } 2>&1)
+	if [ -n "$diagnostics" ] && printf '%s\n' "$diagnostics" | atomic_write "$STATE_DIR/default-preparation-diagnostics.txt" 0600; then
+		printf 'Default preparation diagnostics: %s\n' "$STATE_DIR/default-preparation-diagnostics.txt" >&2
+	fi
+	# A rerun waits for Default again; a retry time says when that can help.
+	case $observation in
+		'Default preparation failed: '*) instruction=;;
+		*' Pandbox will retry at '*) instruction='Run the installer again after that time.';;
+		?*) instruction='Run the installer again.';;
+		*) instruction=;;
+	esac
+	fail "${observation:-required tool warmup failed}${instruction:+ $instruction}"
 fi
 tools_status=$(compose exec -T --interactive=false pandbox /app/pandbox tools status --output json)
-printf '%s' "$tools_status" | grep -q '"status":"ready"' || fail "tool builder is not ready"
-printf '%s' "$reconcile_output" | grep -F 'Default profile ready at revision ' >/dev/null || fail "Default profile was not confirmed Ready"
+# Nested Metadata, Builder and Materializer conditions also carry a status.
+printf '%s' "$tools_status" | jq -e '.status == "ready"' >/dev/null || fail "tool builder is not ready"
+printf '%s' "$reconcile_output" | grep -F "$default_confirmation" >/dev/null || fail "$default_unconfirmed"
 if [ "$PRIVATE_GATEWAY" -eq 0 ]; then check_worker_confirmation_socket; fi
 
 record_completed_installation() {

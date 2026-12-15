@@ -235,7 +235,6 @@ func TestStaleExpectedTurnFallsBackToTurnStart(t *testing.T) {
 // message is accepted and delivered without the user.
 func TestManyMessagesForOneTaskNeverPauseThePair(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MessagesPerMinute = 120 })
 	primaryID, peerID := h.executionOf(Primary), h.executionOf(Peer)
 	const messages = 45 // well above the former limit of 30 per task
 	// In waves well inside the inbox bound, as a long task sends them.
@@ -250,6 +249,7 @@ func TestManyMessagesForOneTaskNeverPauseThePair(t *testing.T) {
 		}
 		delivered := min(start+wave, messages)
 		h.eventually(fmt.Sprintf("%d delivered", delivered), func() bool { return len(h.eventsOf(EventMessageDelivered)) == delivered })
+		h.clock.Add(peerRateWindow + time.Second)
 	}
 	if refused := h.eventsOf(EventMessageRefused); len(refused) != 0 {
 		t.Fatalf("refused = %+v", refused)
@@ -270,14 +270,13 @@ func TestManyMessagesForOneTaskNeverPauseThePair(t *testing.T) {
 
 func TestLengthLimitRefusesWithReason(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MaxMessageChars = 100 })
 	primaryID := h.executionOf(Primary)
-	h.executions.sendToPeer(primaryID, "r1", strings.Repeat("я", 101))
+	h.executions.sendToPeer(primaryID, "r1", strings.Repeat("я", maxMessageChars+1))
 	h.eventually("length refusal", func() bool { return len(h.eventsOf(EventMessageRefused)) == 1 })
 	if refused := h.eventsOf(EventMessageRefused)[0]; refused.Data["code"] != "message_too_long" {
 		t.Fatalf("length refusal = %+v", refused)
 	}
-	h.executions.sendToPeer(primaryID, "r2", strings.Repeat("я", 100))
+	h.executions.sendToPeer(primaryID, "r2", strings.Repeat("я", maxMessageChars))
 	h.eventually("accepted", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 1 })
 }
 
@@ -286,9 +285,8 @@ func TestLengthLimitRefusesWithReason(t *testing.T) {
 // held message never leaves before an earlier one of the same sender.
 func TestHeldMessagesLeaveInOrderWhenTheWindowEndsDuringTheScan(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MessagesPerMinute = 2; s.QueueLimit = 2 })
-	assertBurstDecisions(t, h.sendBurst(Primary, 4), 4, "")
-	h.eventually("first two delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 2 })
+	h.fillPartnerRateWindow(t)
+	assertBurstDecisions(t, h.sendBurst(Primary, 2), 2, "")
 	var held, chosen []string
 	h.onRunner(func(r *runner) {
 		for _, entry := range r.conv.Inbox {
@@ -340,18 +338,17 @@ func TestHeldMessagesLeaveInOrderWhenTheWindowEndsDuringTheScan(t *testing.T) {
 // queue refuses, with a reason.
 func TestRateLimitDelaysABurstInsteadOfPausing(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MessagesPerMinute = 2; s.QueueLimit = 2 })
-	replies := h.sendBurst(Primary, 5)
-	assertBurstDecisions(t, replies, 4, "rate_queue_full")
-	h.eventually("first two delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 2 })
-	if held := h.held(Primary); held != 2 || !h.releaseArmed(Primary) {
+	h.fillPartnerRateWindow(t)
+	replies := h.sendBurst(Primary, messageQueueLimit+1)
+	assertBurstDecisions(t, replies, messageQueueLimit, "rate_queue_full")
+	if held := h.held(Primary); held != messageQueueLimit || !h.releaseArmed(Primary) {
 		t.Fatalf("held = %d, release timer armed = %v", held, h.releaseArmed(Primary))
 	}
 	// The window frees: the held messages leave without anyone's action.
 	h.clock.Add(peerRateWindow + time.Second)
 	h.onRunner(func(r *runner) { r.housekeeping() })
-	h.eventually("held delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 4 })
-	if got := partnerBodies(codexTexts(t, h.executions.process(h.executionOf(Peer)))); !slices.Equal(got, []string{"burst 0", "burst 1", "burst 2", "burst 3"}) {
+	h.eventually("held delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == messagesPerMinute+messageQueueLimit })
+	if got := partnerBodies(codexTexts(t, h.executions.process(h.executionOf(Peer)))); !slices.Equal(got, burstBodies(messagesPerMinute+messageQueueLimit)) {
 		t.Fatalf("delivered in order %v", got)
 	}
 	h.assertNoPauseOrUser()
@@ -361,20 +358,20 @@ func TestRateLimitDelaysABurstInsteadOfPausing(t *testing.T) {
 // hold queue: the bound holds across the save retry.
 func TestRateHoldBoundCountsMessagesAwaitingTheirSave(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MessagesPerMinute = 1; s.QueueLimit = 2 })
-	h.sendBurst(Primary, 1)
-	h.eventually("first delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 1 })
+	h.fillPartnerRateWindow(t)
 	h.failMessageEvents(true)
-	for i := 1; i <= 3; i++ {
+	for i := messagesPerMinute; i <= messagesPerMinute+messageQueueLimit; i++ {
 		h.executions.sendToPeer(h.executionOf(Primary), fmt.Sprintf("r%d", i), fmt.Sprintf("burst %d", i))
 	}
-	h.eventually("three decided while the store fails", func() bool { return h.decisionsAwaitingSave() == 3 })
+	h.eventually("decided while the store fails", func() bool { return h.decisionsAwaitingSave() == messageQueueLimit+1 })
 	h.failMessageEvents(false)
 	h.onRunner(func(r *runner) { r.housekeeping() })
-	h.eventually("all answered", func() bool { return len(h.executions.process(h.executionOf(Primary)).replies) == 4 })
-	assertBurstDecisions(t, h.executions.process(h.executionOf(Primary)).replies, 3, "rate_queue_full")
-	if held := h.held(Primary); held != 2 {
-		t.Fatalf("held = %d, want the bound of 2", held)
+	h.eventually("all answered", func() bool {
+		return len(h.executions.process(h.executionOf(Primary)).replies) == messagesPerMinute+messageQueueLimit+1
+	})
+	assertBurstDecisions(t, h.executions.process(h.executionOf(Primary)).replies, messagesPerMinute+messageQueueLimit, "rate_queue_full")
+	if held := h.held(Primary); held != messageQueueLimit {
+		t.Fatalf("held = %d, want %d", held, messageQueueLimit)
 	}
 }
 
@@ -406,7 +403,7 @@ func (h *harness) decisionsAwaitingSave() int {
 // held is the number of one agent's accepted messages not handed over yet.
 func (h *harness) held(from Role) int {
 	held := 0
-	h.onRunner(func(r *runner) { held = r.heldPartnerMessages(from, r.currentSettings().MessagesPerMinute) })
+	h.onRunner(func(r *runner) { held = r.heldPartnerMessages(from) })
 	return held
 }
 
@@ -416,11 +413,25 @@ func (h *harness) sendBurst(from Role, n int) []execution.PeerDecision {
 	h.t.Helper()
 	id := h.executionOf(from)
 	before := len(h.executions.process(id).replies)
-	for i := range n {
+	for i := before; i < before+n; i++ {
 		h.executions.sendToPeer(id, fmt.Sprintf("r%d", i), fmt.Sprintf("burst %d", i))
 	}
 	h.eventually("burst decided", func() bool { return len(h.executions.process(id).replies) == before+n })
 	return h.executions.process(id).replies[before:]
+}
+
+func (h *harness) fillPartnerRateWindow(t *testing.T) {
+	t.Helper()
+	assertBurstDecisions(t, h.sendBurst(Primary, messagesPerMinute), messagesPerMinute, "")
+	h.eventually("rate window filled", func() bool { return len(h.eventsOf(EventMessageDelivered)) == messagesPerMinute })
+}
+
+func burstBodies(count int) []string {
+	bodies := make([]string, count)
+	for i := range bodies {
+		bodies[i] = fmt.Sprintf("burst %d", i)
+	}
+	return bodies
 }
 
 // assertBurstDecisions checks that the first accepted decisions are OK and
@@ -551,7 +562,6 @@ func (h *harness) idleBoth(d time.Duration) {
 
 func TestIdleStopsBothAndNextInputResumesWithQueue(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600; s.QueueLimit = 2 })
 	firstPrimary, firstPeer := h.executionOf(Primary), h.executionOf(Peer)
 	sessionID := h.snapshot().View(Primary).ConversationID
 	h.idleBoth(61 * time.Minute)
@@ -622,9 +632,6 @@ func TestFullInboxRefusesMessagesWhileResuming(t *testing.T) {
 // to that recipient, including user messages, count toward the bound. A high
 // rate allowance cannot raise it. User sends are bounded by the inbox only.
 func TestQueueLimitBoundsPartnerMessagesWhileTheRecipientTakesNoInput(t *testing.T) {
-	settings := func(limit int) func(*Settings) {
-		return func(s *Settings) { s.QueueLimit, s.MessagesPerMinute = limit, 120 }
-	}
 	holdInitialize := func(h *harness) {
 		h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.silent = map[string]bool{"initialize": true} })
 	}
@@ -685,7 +692,7 @@ func TestQueueLimitBoundsPartnerMessagesWhileTheRecipientTakesNoInput(t *testing
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, manager restart %v", c.name, restart), func(t *testing.T) {
 				h := c.hold(t)
-				h.setSettings(settings(1))
+
 				if restart {
 					h.restart()
 					h.attached(Primary)
@@ -701,24 +708,21 @@ func TestQueueLimitBoundsPartnerMessagesWhileTheRecipientTakesNoInput(t *testing
 					h.eventually("decided", func() bool { return len(h.executions.process(primary).replies) == before+1 })
 					return h.executions.process(primary).replies[before]
 				}
-				// A Codex handshake the previous Manager did not finish starts
-				// again (restarting): its partner messages wait like those of a
-				// start, bounded by the queue limit. The user's
-				// message fills the queue of one.
-				if got := decide("r1", "first"); got.OK || got.Code != "queue_full" {
-					t.Fatalf("partner message beside a full resume queue = %+v", got)
+				for range messageQueueLimit - 2 {
+					if _, err := h.send(freshKey(), Peer, "queued user message"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := decide("r1", "fills the queue"); !got.OK {
+					t.Fatalf("partner message below the queue limit = %+v", got)
+				}
+				if got := decide("r2", "over the limit"); got.OK || got.Code != "queue_full" {
+					t.Fatalf("partner message beside a full queue = %+v", got)
 				}
 				if _, err := h.send(freshKey(), Peer, "user again"); err != nil {
 					t.Fatalf("user message bounded by the queue limit: %v", err)
 				}
-				h.setSettings(settings(3))
-				if got := decide("r2", "second"); !got.OK {
-					t.Fatalf("partner message below the queue limit = %+v", got)
-				}
-				if got := decide("r3", "third"); got.OK || got.Code != "queue_full" {
-					t.Fatalf("partner message beyond the queue limit = %+v", got)
-				}
-				if view := h.snapshot().Snapshot().Participants[Peer.index()]; view.State != state || len(view.Inbox) != 3 {
+				if view := h.snapshot().Snapshot().Participants[Peer.index()]; view.State != state || len(view.Inbox) != messageQueueLimit+1 {
 					t.Fatalf("the peer took input meanwhile: %+v", view)
 				}
 			})
@@ -945,26 +949,6 @@ func TestCreateReplaysAnAcceptedPairAfterItsModelIsRetired(t *testing.T) {
 	}
 }
 
-func TestSettingsValidation(t *testing.T) {
-	if !DefaultSettings().Valid() {
-		t.Fatal("defaults must be valid")
-	}
-	defaults := DefaultSettings()
-	if defaults.IdleSeconds != 900 || defaults.MaxMessageChars != 20000 || defaults.QueueLimit != 10 || defaults.MessagesPerMinute != 10 {
-		t.Fatalf("defaults = %+v", defaults)
-	}
-	for _, mutate := range []func(*Settings){
-		func(s *Settings) { s.MaxMessageChars = MaxMessageCharsCeiling + 1 },
-		func(s *Settings) { s.QueueLimit = 0 }, func(s *Settings) { s.IdleSeconds = -1 }, func(s *Settings) { s.IdleSeconds = MaxIdleSeconds + 1 }, func(s *Settings) { s.MessagesPerMinute = 0 },
-	} {
-		value := DefaultSettings()
-		mutate(&value)
-		if value.Valid() {
-			t.Fatalf("accepted %+v", value)
-		}
-	}
-}
-
 // A failed save may or may not have been applied; either way later saves
 // succeed and the store ends up equal to the runner's state.
 func TestSavesRecoverFromUnappliedAndAmbiguousWrites(t *testing.T) {
@@ -1038,7 +1022,6 @@ func TestManagerRestartFinishesAnUnconfirmedStop(t *testing.T) {
 
 func TestIdleStopRetriesAFailedCancel(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
 	primary, peer := h.executionOf(Primary), h.executionOf(Peer)
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.failCancels = 2 })
 	h.clock.Add(61 * time.Minute)
@@ -1105,7 +1088,7 @@ func TestCreateSendsCapabilitiesThatSessionAdmissionAccepts(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			sandboxes := &fakeSandboxes{}
 			repo := newMemoryRepository()
-			service := NewService(repo, repo, sandboxes, newFakeExecutions(), nil)
+			service := NewService(repo, sandboxes, newFakeExecutions(), nil)
 			defer service.Close()
 			_, err := service.Create(context.Background(), CreateRequest{OwnerID: "owner", IdempotencyKey: "key", ProfileID: "profile", ProfileRevision: 1, RepositoryID: c.repository,
 				Primary: AgentSpec{Kind: c.primary, Model: catalogModel(c.primary), Effort: "high"}, Peer: &AgentSpec{Kind: c.peer, Model: catalogModel(c.peer), Effort: "high"}})
@@ -1130,19 +1113,17 @@ func TestCreateSendsCapabilitiesThatSessionAdmissionAccepts(t *testing.T) {
 // before it, and then leave in order, each counted once.
 func TestRateWindowSurvivesAManagerRestart(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.MessagesPerMinute = 2; s.QueueLimit = 2 })
-	replies := h.sendBurst(Primary, 4)
-	assertBurstDecisions(t, replies, 4, "")
-	h.eventually("first two delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 2 })
+	h.fillPartnerRateWindow(t)
+	assertBurstDecisions(t, h.sendBurst(Primary, 2), 2, "")
 	h.restart()
 	h.onRunner(func(r *runner) { r.housekeeping() })
-	if delivered := len(h.eventsOf(EventMessageDelivered)); delivered != 2 || h.held(Primary) != 2 {
+	if delivered := len(h.eventsOf(EventMessageDelivered)); delivered != messagesPerMinute || h.held(Primary) != 2 {
 		t.Fatalf("after the restart: %d delivered, %d held", delivered, h.held(Primary))
 	}
 	h.clock.Add(peerRateWindow + time.Second)
 	h.onRunner(func(r *runner) { r.housekeeping() })
-	h.eventually("held delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 4 })
-	if got := partnerBodies(codexTexts(t, h.executions.process(h.executionOf(Peer)))); !slices.Equal(got, []string{"burst 0", "burst 1", "burst 2", "burst 3"}) {
+	h.eventually("held delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == messagesPerMinute+2 })
+	if got := partnerBodies(codexTexts(t, h.executions.process(h.executionOf(Peer)))); !slices.Equal(got, burstBodies(messagesPerMinute+2)) {
 		t.Fatalf("delivered in order %v", got)
 	}
 	// The window holds the two sends since it freed (older ones expired):

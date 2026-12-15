@@ -4,6 +4,7 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -13,11 +14,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget covers the
+// TestArtifactCleanupBlocksTerminally covers the
 // production shape: a failed artifact with an unresolved attempt and a huge
-// historic cleanup counter becomes terminal, leaves the cleanup queue and can
-// still be retried explicitly.
-func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
+// historic cleanup counter becomes terminal and leaves the cleanup queue.
+func TestArtifactCleanupBlocksTerminally(t *testing.T) {
 	baseURI := os.Getenv("MONGO_TEST_URI")
 	if baseURI == "" {
 		if os.Getenv("REQUIRE_MONGO") == "1" {
@@ -39,7 +39,7 @@ func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
 	if _, _, err := store.EnsureArtifact(ctx, artifact, 2); err != nil {
 		t.Fatal(err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker", time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("claim=%t %v", ok, err)
 	}
@@ -73,61 +73,7 @@ func TestArtifactCleanupBlocksTerminallyAndRetryRestoresBudget(t *testing.T) {
 	if deferred, err := store.DeferArtifactCleanup(ctx, key, claimed.Generation, 49_601, time.Second, "late"); err != nil || deferred {
 		t.Fatalf("late defer resurrected blocked cleanup: %t %v", deferred, err)
 	}
-	retried, err := store.RetryArtifact(ctx, key, claimed.Generation, "retry-after-block", 2)
-	if err != nil {
-		t.Fatalf("retry after blocked cleanup: %v", err)
-	}
-	if retried.Status != tools.ArtifactQueued || retried.CleanupBlocked || retried.CleanupBlockedAt != nil || retried.CleanupAttempts != 0 || retried.CleanupFailure != "" || retried.Attempt != nil {
-		t.Fatalf("retry kept cleanup state: %+v", retried)
-	}
-}
-
-func TestArtifactCleanupCompletionClosesAttempt(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-	for index, withAttempt := range []bool{true, false} {
-		key := strings.Repeat(string(rune('5'+index)), 64)
-		artifact := tools.Artifact{BuildKey: key, Tool: "codex", Version: "5.5.5", SourceIdentity: "npm:5.5.5", SourceURL: "https://example.invalid/codex.tgz", Integrity: "sha512-five", Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("b", 64), RecipeRevision: tools.CurrentRecipeRevision, Priority: 10, Status: tools.ArtifactQueued}
-		if _, _, err := store.EnsureArtifact(ctx, artifact, 4); err != nil {
-			t.Fatal(err)
-		}
-		claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
-		if err != nil || !ok || claimed.BuildKey != key {
-			t.Fatalf("claim=%+v %t %v", claimed, ok, err)
-		}
-		failure := tools.Failure{Class: tools.FailureCompatibility, Code: "workspace_command_failed", Stage: "workspace_verification", Message: "probe failed"}
-		if applied, err := store.RecordArtifactFailure(ctx, key, "worker", claimed.Generation, failure); err != nil || !applied {
-			t.Fatalf("failure=%t %v", applied, err)
-		}
-		if withAttempt {
-			attempt := bson.M{"id": strings.Repeat("a", 64), "locator": "pandbox-artifact:" + strings.Repeat("a", 64), "engine_id": "engine", "generation": claimed.Generation, "claimant": "worker", "dispatched": true, "finished": false}
-			if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": key}, bson.M{"$set": bson.M{"attempt": attempt}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if applied, err := store.CompleteArtifactCleanup(ctx, key, claimed.Generation); err != nil || !applied {
-			t.Fatalf("complete=%t %v", applied, err)
-		}
-		stored, err := store.Artifact(ctx, key)
-		if err != nil || stored.CleanupPending || stored.CleanupAttempts != 0 {
-			t.Fatalf("completed artifact=%+v err=%v", stored, err)
-		}
-		if withAttempt != (stored.Attempt != nil) || withAttempt && !stored.Attempt.Finished {
-			t.Fatalf("attempt was not closed (or was invented): %+v", stored.Attempt)
-		}
+	if _, err := store.RetryArtifact(ctx, key, claimed.Generation, "retry-after-block", 2); !errors.Is(err, tools.ErrLegacyImageRetry) {
+		t.Fatalf("blocked legacy cleanup became fresh image work: %v", err)
 	}
 }
