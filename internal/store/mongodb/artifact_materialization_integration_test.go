@@ -22,7 +22,7 @@ func TestLocalArtifactMaterializationPublicationRecovery(t *testing.T) {
 	if _, _, err := s.EnsureArtifact(ctx, initial, 2); err != nil {
 		t.Fatal(err)
 	}
-	a, ok, err := s.ClaimArtifact(ctx, "worker-a", time.Minute)
+	a, ok, err := s.claimLegacyImageFixture(ctx, "worker-a", time.Minute)
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestLocalArtifactMaterializationPublicationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close(context.Background())
-	current, ok, err := reopened.ClaimArtifact(ctx, "worker-b", time.Minute)
+	current, ok, err := reopened.claimLegacyImageFixture(ctx, "worker-b", time.Minute)
 	if err != nil || !ok || current.Attempt == nil || current.Attempt.Candidate == nil || *current.Attempt.Candidate != local || current.ExecutionAttempts != 1 || !current.CycleStartedAt.Equal(a.CycleStartedAt) {
 		t.Fatalf("takeover lost attempt/budget: %+v %v", current, err)
 	}
@@ -121,18 +121,13 @@ func TestLocalArtifactMaterializationPublicationRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retried, err := reopened.RetryArtifact(ctx, current.BuildKey, current.Generation, "new-preparation-explicit", 2)
-	if err != nil || retried.Attempt != nil || retried.LocalImage.ImageID != "" || retried.ExecutionAttempts != 0 {
-		t.Fatalf("Retry stale identity %+v %v", retried, err)
+	if _, err := reopened.RetryArtifact(ctx, current.BuildKey, current.Generation, "new-preparation-explicit", 2); !errors.Is(err, tools.ErrLegacyImageRetry) {
+		t.Fatalf("missing retained image was approved for legacy preparation: %v", err)
 	}
-	// Original accepted value is immutable; explicit preparation serves new intents.
 	if ready.LocalImage != local {
-		t.Fatal("retry rewrote frozen accepted identity")
+		t.Fatal("verification rewrote the original frozen identity")
 	}
-	if _, err := reopened.RetryArtifact(ctx, current.BuildKey, current.Generation, "other-retry", 2); !errors.Is(err, tools.ErrRetryConflict) {
-		t.Fatalf("retry budget reset twice %v", err)
-	}
-	t.Log("local-artifact-mongo-recovery: PASS; actual Mongo committed lost ACK for intent/candidate/publication; takeover fences engine and generation; durable budget and frozen identity retained; missing admission verification + explicit Retry")
+	t.Log("local-artifact-mongo-recovery: PASS; actual Mongo committed lost ACK for intent/candidate/publication; takeover fences engine and generation; durable budget and frozen identity retained; missing admission verification + legacy Retry refusal")
 }
 
 // These checks use independent Store clients and real Mongo CAS. Expiring only
@@ -315,7 +310,7 @@ func TestLocalArtifactVerificationDurableRecovery(t *testing.T) {
 	t.Log("local-artifact-verification-recovery: PASS; real Mongo replacement/crash budget; bounded reservation and backoff; repeated admission coalesced; late attempts and request epochs fenced; immutable Ready binding across cooldown")
 }
 
-func TestMissingImageCapabilityHandoffCAS(t *testing.T) {
+func TestReportedMissingImageVerificationFencesReplacement(t *testing.T) {
 	store, ctx, uri := catalogIntegrationStore(t)
 	replacement, err := Open(ctx, uri)
 	if err != nil {
@@ -330,50 +325,20 @@ func TestMissingImageCapabilityHandoffCAS(t *testing.T) {
 	if _, err := store.database.Collection(ToolArtifactsCollection).InsertOne(ctx, doc); err != nil {
 		t.Fatal(err)
 	}
-	first, found, err := store.ClaimArtifactCapabilityRetry(ctx, "first", time.Minute)
-	if err != nil || !found {
-		t.Fatalf("first claim: %t %v", found, err)
-	}
-	for _, change := range []func(*tools.Artifact){
-		func(a *tools.Artifact) { a.Generation++ },
-		func(a *tools.Artifact) { a.CapabilityRetryGeneration++ },
-		func(a *tools.Artifact) { a.CapabilityRetryClaimant = "another" },
-		func(a *tools.Artifact) {
-			a.LocalImage.ImageID = "sha256:" + strings.Repeat("b", 64)
-			a.Image = a.LocalImage.ImageID
-		},
-	} {
-		stale := first
-		change(&stale)
-		if applied, err := replacement.RequestArtifactVerificationFromCapabilityRetry(ctx, stale); err != nil || applied {
-			t.Fatalf("stale handoff: %t %v", applied, err)
-		}
-	}
-	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": doc.BuildKey},
-		bson.M{"$set": bson.M{"capability_retry_lease_expires_at": time.Unix(0, 0)}}); err != nil {
+	lease := time.Now().Add(time.Minute).UTC()
+	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateByID(ctx, doc.BuildKey,
+		bson.M{"$set": bson.M{"capability_retry_lease_expires_at": lease}}); err != nil {
 		t.Fatal(err)
-	}
-	if applied, err := store.RequestArtifactVerificationFromCapabilityRetry(ctx, first); err != nil || applied {
-		t.Fatalf("expired capability lease was transferable: %t %v", applied, err)
-	}
-	first, found, err = store.ClaimArtifactCapabilityRetry(ctx, "replacement", time.Minute)
-	if err != nil || !found {
-		t.Fatalf("replacement claim: %t %v", found, err)
 	}
 	if err := store.ReportUnavailable(ctx, doc.BuildKey, doc.LocalImage); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := replacement.ArtifactVerificationCandidate(ctx); err != nil || found {
-		t.Fatalf("verification raced an active capability claim: %t %v", found, err)
+		t.Fatalf("verification raced an active previous Worker claim: %t %v", found, err)
 	}
-	if applied, err := store.RequestArtifactVerificationFromCapabilityRetry(ctx, first); err != nil || !applied {
-		t.Fatalf("handoff: %t %v", applied, err)
-	}
-	if applied, err := replacement.RequestArtifactVerificationFromCapabilityRetry(ctx, first); err != nil || applied {
-		t.Fatalf("repeat handed off the same claim again: %t %v", applied, err)
-	}
-	if _, found, err := replacement.ClaimArtifactCapabilityRetry(ctx, "parallel", time.Minute); err != nil || found {
-		t.Fatalf("capability claim crossed the verification handoff: %t %v", found, err)
+	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateByID(ctx, doc.BuildKey,
+		bson.M{"$set": bson.M{"capability_retry_lease_expires_at": time.Unix(0, 0)}}); err != nil {
+		t.Fatal(err)
 	}
 	reserved, found, err := replacement.ArtifactVerificationCandidate(ctx)
 	if err != nil || !found || reserved.VerificationRevision != 1 || reserved.VerificationAttempts != 1 {

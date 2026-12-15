@@ -56,6 +56,7 @@ type voiceFixture struct {
 	keys     *voiceKeys
 	logs     *bytes.Buffer
 	upstream *httptest.Server
+	slots    *openai.Admission
 }
 
 func newVoiceFixture(t *testing.T, upstream http.HandlerFunc) *voiceFixture {
@@ -72,9 +73,10 @@ func newVoiceFixture(t *testing.T, upstream http.HandlerFunc) *voiceFixture {
 	keys := &voiceKeys{values: map[string][]byte{}}
 	logs := &bytes.Buffer{}
 	mux := http.NewServeMux()
-	voiceAPI{auth: authAPI{service: ownerAuth, publicOrigin: voiceOrigin}, credentials: keys, openai: openai.NewClient(server.URL), slots: newVoiceSlots(maxGlobalVoiceJobs)}.register(mux)
+	slots := openai.NewAdmission(openai.MaxConcurrentTranscriptions)
+	voiceAPI{auth: authAPI{service: ownerAuth, publicOrigin: voiceOrigin}, credentials: keys, openai: openai.NewClient(server.URL), slots: slots}.register(mux)
 	logger := slog.New(slog.NewJSONHandler(&lockedWriter{w: logs}, nil))
-	return &voiceFixture{t: t, handler: requestLogging(logger, mux), keys: keys, logs: logs, upstream: server}
+	return &voiceFixture{t: t, handler: requestLogging(logger, mux), keys: keys, logs: logs, upstream: server, slots: slots}
 }
 
 type lockedWriter struct {
@@ -108,6 +110,10 @@ func multipartBody(parts ...audioPart) (*bytes.Buffer, string) {
 	return body, writer.FormDataContentType()
 }
 
+type voiceResponseRecorder struct{ *httptest.ResponseRecorder }
+
+func (voiceResponseRecorder) SetReadDeadline(time.Time) error { return nil }
+
 func (f *voiceFixture) upload(origin, credential string, body io.Reader, contentType string) *httptest.ResponseRecorder {
 	f.t.Helper()
 	request := httptest.NewRequest(http.MethodPost, voiceTranscriptPath, body)
@@ -121,7 +127,7 @@ func (f *voiceFixture) upload(origin, credential string, body io.Reader, content
 		request.Header.Set("Authorization", credential)
 	}
 	response := httptest.NewRecorder()
-	f.handler.ServeHTTP(response, request)
+	f.handler.ServeHTTP(voiceResponseRecorder{response}, request)
 	return response
 }
 
@@ -136,13 +142,19 @@ func webmPart(data string) audioPart {
 
 func errorCode(t *testing.T, response *httptest.ResponseRecorder) string {
 	t.Helper()
+	code, _ := apiError(response)
+	return code
+}
+
+func apiError(response *httptest.ResponseRecorder) (code, message string) {
 	var body struct {
 		Error struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(response.Body.Bytes(), &body)
-	return body.Error.Code
+	return body.Error.Code, body.Error.Message
 }
 
 func postVoice(ctx context.Context, url string) (*http.Response, error) {
@@ -163,6 +175,6 @@ func (f *voiceFixture) connect(origin, body string) *httptest.ResponseRecorder {
 	request.Header.Set("Origin", origin)
 	request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: voiceCookie})
 	response := httptest.NewRecorder()
-	f.handler.ServeHTTP(response, request)
+	f.handler.ServeHTTP(voiceResponseRecorder{response}, request)
 	return response
 }

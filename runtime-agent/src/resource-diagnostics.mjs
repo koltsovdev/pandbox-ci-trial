@@ -1,3 +1,4 @@
+import periodicSnapshotBytes from './periodic-snapshot-limit.json' with { type: 'json' };
 import { CURRENT_CONTRACT, contractForRole } from './current-contract.mjs';
 import { readFile, opendir, readlink, statfs } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -159,7 +160,8 @@ export async function resourceSnapshot({ proc = '/proc', cgroup = '/sys/fs/cgrou
       thread_inventory_unavailable: tasks.unavailable, thread_inventory_truncated: tasks.truncated,
     });
   }
-  for (const process of processes) process.parent_start_ticks = processes.find(parent => parent.pid === process.ppid)?.start_ticks ?? 'unavailable';
+  const startTicksByPID = new Map(processes.map(process => [process.pid, process.start_ticks]));
+  for (const process of processes) process.parent_start_ticks = startTicksByPID.get(process.ppid) ?? 'unavailable';
   return { captured_at, runtime_contract: contractForRole(role).digest, pid_policy: CURRENT_CONTRACT.pid_policy, groups, engine_host, processes, inventory_collected: inventory, inventory_unavailable: inventoryResult.unavailable,
     inventory_truncated: inventoryResult.truncated, ancestor_visibility: 'namespace_root_only',
     stack_capability: 'unavailable_no_privileged_hook', complete: !signal.aborted };
@@ -207,16 +209,36 @@ export function snapshotProjection(snapshot) {
     runtime_state_volume_filesystem: volume ? volume.filesystem ?? 'unavailable' : undefined };
 }
 
+const SNAPSHOT_PART_BYTES = 6000;
+export const PERIODIC_SNAPSHOT_BYTES = periodicSnapshotBytes;
+
+function periodicPayload(snapshot) {
+  const full = Buffer.from(JSON.stringify(snapshot));
+  if (full.length <= PERIODIC_SNAPSHOT_BYTES) return full;
+  const { processes, disappeared_processes, ...sample } = snapshot;
+  const withoutInventory = Buffer.from(JSON.stringify({ ...sample, inventory_truncated: true }));
+  if (withoutInventory.length <= PERIODIC_SNAPSHOT_BYTES) return withoutInventory;
+  // The indexed projection still comes from the original sample.
+  const { captured_at, sampling, complete, inventory_collected } = sample;
+  const summary = Buffer.from(JSON.stringify({
+    captured_at, sampling, complete, inventory_collected,
+    inventory_truncated: true, detail_truncated: true,
+  }));
+  return summary.length <= PERIODIC_SNAPSHOT_BYTES ? summary : Buffer.from('{"detail_truncated":true}');
+}
+
 export async function emitSnapshot(snapshot, emit, { diagnosticID, executionID, reason = 'periodic' } = {}) {
-  const raw = Buffer.from(JSON.stringify(snapshot)), checksum = createHash('sha256').update(raw).digest('hex');
+  const raw = reason === 'periodic' ? periodicPayload(snapshot) : Buffer.from(JSON.stringify(snapshot));
+  const checksum = createHash('sha256').update(raw).digest('hex');
   // Only part 0 carries the projection; later parts keep today's size.
   const projection = snapshotProjection(snapshot);
-  const snapshotID = randomUUID(), count = Math.ceil(raw.length / 6000);
+  const partBytes = reason === 'periodic' ? PERIODIC_SNAPSHOT_BYTES : SNAPSHOT_PART_BYTES;
+  const snapshotID = randomUUID(), count = Math.ceil(raw.length / partBytes);
   for (let index = 0; index < count; index++) await emit('diagnostic_snapshot_part', {
     resource_type: executionID ? 'execution' : 'runtime', resource_id: executionID, reason,
     liveness: { authority: 'trusted_runtime', diagnostic_id: diagnosticID, snapshot_id: snapshotID,
       part_index: index, part_count: count, checksum, captured_at: snapshot.captured_at, ...(index === 0 ? projection : {}),
-      snapshot_data: raw.subarray(index * 6000, (index + 1) * 6000).toString('base64') },
+      snapshot_data: raw.subarray(index * partBytes, (index + 1) * partBytes).toString('base64') },
   });
   return { snapshot_id: snapshotID, part_count: count, checksum, bytes: raw.length };
 }
