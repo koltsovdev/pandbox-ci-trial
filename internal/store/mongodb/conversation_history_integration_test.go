@@ -19,7 +19,7 @@ import (
 )
 
 func TestConversationHistoryMongoPagingAndRetention(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for seq := uint64(1); seq <= 80; seq++ {

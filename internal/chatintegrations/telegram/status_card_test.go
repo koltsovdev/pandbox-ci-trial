@@ -270,6 +270,42 @@ func TestTelegramStatusCardUsesOneQuietPinAndExactID(t *testing.T) {
 	}
 }
 
+func TestTelegramStatusCardPausesDuringOutputDelayAndKeepsExplicitCleanup(t *testing.T) {
+	f := newStatusCardFixture(t, testOwner)
+	p := f.presence
+	card := statusCard{presence: p}
+	snapshot := statusCardSnapshot()
+	mode := credentials.ChannelHeaderWithoutContext
+	policy := f.mode(mode)
+	if err := card.reconcile(t.Context(), policy, mode, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	f.requireWrites("sendMessage pinChatMessage")
+
+	p.room.deliveryDelay.Store(&outputDelay{linkedRoom: p.current})
+	snapshot.Participants[0].Process.CLIVersion = "0.172.0"
+	if err := card.reconcile(t.Context(), policy, mode, snapshot); !errors.Is(err, errPresenceOutputDelayed) {
+		t.Fatalf("status card with delayed output: %v", err)
+	}
+	f.requireWrites("")
+
+	mode = credentials.ChannelHeaderOff
+	if err := card.reconcile(t.Context(), f.mode(mode), mode, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	f.requireWrites("unpinChatMessage")
+	if f.links.statusMessageID.Load() != 42 {
+		t.Fatal("explicit cleanup replaced or discarded the stored card")
+	}
+
+	p.room.deliveryDelay.Store(nil)
+	mode = credentials.ChannelHeaderWithoutContext
+	if err := card.reconcile(t.Context(), f.mode(mode), mode, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	f.requireWrites("editMessageText pinChatMessage")
+}
+
 func TestTelegramStatusCardRePinsAfterCanceledUnpinAcknowledgement(t *testing.T) {
 	f := newStatusCardFixture(t, testGroup)
 	f.pinRight = true
@@ -346,9 +382,10 @@ func TestTelegramStatusCardLeavesUnconfirmedCreateAloneAndFencesOldLink(t *testi
 }
 
 type statusSummaryStore struct {
-	sandbox session.Record
-	end     context.CancelFunc
-	reads   int
+	sandbox        session.Record
+	end            context.CancelFunc
+	reads          int
+	beforeDispatch func()
 }
 
 func (s *statusSummaryStore) Get(context.Context, string, string) (session.Record, error) {
@@ -357,6 +394,9 @@ func (s *statusSummaryStore) Get(context.Context, string, string) (session.Recor
 }
 
 func (s *statusSummaryStore) BeginRecapHeader(ctx context.Context, _, _, expected string) (context.Context, func(), error) {
+	if s.beforeDispatch != nil {
+		s.beforeDispatch()
+	}
 	var summary string
 	if visible := s.sandbox.VisibleRecap(); visible != nil {
 		summary = visible.Summary
@@ -367,6 +407,21 @@ func (s *statusSummaryStore) BeginRecapHeader(ctx context.Context, _, _, expecte
 	request, cancel := context.WithCancel(ctx)
 	s.end = cancel
 	return request, cancel, nil
+}
+
+func TestTelegramStatusCardChecksOutputDelayAfterRecapFence(t *testing.T) {
+	f := newStatusCardFixture(t, testOwner)
+	p := f.presence
+	p.worker.service.deps.Sandboxes = &statusSummaryStore{beforeDispatch: func() {
+		p.room.deliveryDelay.Store(&outputDelay{linkedRoom: p.current})
+	}}
+	snapshot := statusCardSnapshot()
+	mode := credentials.ChannelHeaderFull
+	card := statusCard{presence: p}
+	if err := card.reconcile(t.Context(), f.mode(mode), mode, snapshot); !errors.Is(err, errPresenceOutputDelayed) {
+		t.Fatalf("status card after output became delayed: %v", err)
+	}
+	f.requireWrites("")
 }
 
 func TestFullStatusCardReconcilesRecapAfterLostEditAcknowledgement(t *testing.T) {

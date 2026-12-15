@@ -88,7 +88,7 @@ func TestArtifactRetentionReleasesOnlyUnheldImagesOnDocker(t *testing.T) {
 	sawRemoving := false
 	deadline := time.Now().Add(90 * time.Second)
 	for {
-		if err := worker.BuildOne(ctx); err != nil {
+		if err := worker.MaintainArtifacts(ctx); err != nil {
 			t.Logf("worker step: %v", err)
 		}
 		current := readArtifact(t, store, released.BuildKey)
@@ -145,7 +145,7 @@ func TestArtifactRetentionReleasesOnlyUnheldImagesOnDocker(t *testing.T) {
 	if err != nil || !created || requeued.Status != tools.ArtifactQueued || requeued.Attempt != nil {
 		t.Fatalf("requeue = %+v %v %v", requeued, created, err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker-2", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker-2", time.Minute)
 	if err != nil || !ok || claimed.BuildKey != released.BuildKey || claimed.Generation != released.Generation+1 {
 		t.Fatalf("claim = %+v %v %v", claimed, ok, err)
 	}
@@ -170,7 +170,7 @@ func (b *lockedBuffer) String() string {
 }
 
 // retentionHeartbeatRepository stands in for the heartbeat loop of
-// Worker.Run, which BuildOne alone does not start: every fenced retention
+// Worker.Run: every fenced retention
 // step first renews the live ownership of the stepping worker.
 type retentionHeartbeatRepository struct{ *Store }
 

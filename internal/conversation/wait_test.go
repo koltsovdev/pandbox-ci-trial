@@ -397,12 +397,14 @@ func TestQuietPartnerIdlesWhileTheOtherStartWaits(t *testing.T) {
 	session := h.snapshot().View(Primary).ConversationID
 	h.claudeTurnOpens(primary, session, "t1")
 	h.eventually("primary working", func() bool { return h.snapshot().View(Primary).State == AgentWorking })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(2)
+	h.tick(idleTimeout)
+	h.housekeep(1)
 	if h.idleEnding(Primary) {
 		t.Fatal("a working partner was stopped for inactivity")
 	}
 	h.claudeTurnCloses(primary, session, "t1")
+	h.eventually("turn ended", func() bool { return h.snapshot().View(Primary).State == AgentReady })
+	h.tick(idleTimeout)
 	h.eventually("primary idle", func() bool { return h.idleEnding(Primary) })
 	h.eventually("primary ended", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
 	for _, e := range h.eventsOf(EventConversationStatus) {
@@ -470,10 +472,8 @@ func TestLateIdleStopBesideAStartedPartnerIsNoIdleConversation(t *testing.T) {
 	h.eventually("peer waiting", func() bool { return h.storedParticipant(Peer).Wait != nil })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.slowCancels = true })
 	primary := h.executionOf(Primary)
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
+	h.tick(idleTimeout)
 	h.eventually("primary ending", func() bool { return h.idleEnding(Primary) })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 }) // the peer is not stopped once it runs
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.createRefusal, f.slowCancels = nil, false })
 	h.housekeep(1)
 	h.eventually("peer ready", func() bool { return h.snapshot().View(Peer).State == AgentReady })
@@ -588,10 +588,8 @@ func TestLateIdleStopBesideBackgroundWorkIsNoIdleConversation(t *testing.T) {
 	h.eventually("peer waiting", func() bool { return h.storedParticipant(Peer).Wait != nil })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.slowCancels = true })
 	primary := h.executionOf(Primary)
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
+	h.tick(idleTimeout)
 	h.eventually("primary ending", func() bool { return h.idleEnding(Primary) })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.createRefusal, f.slowCancels = nil, false })
 	h.housekeep(1)
 	h.eventually("peer ready", func() bool { return h.snapshot().View(Peer).State == AgentReady })
@@ -617,10 +615,8 @@ func TestLateIdleStopBesideBackgroundWorkIsNoIdleConversation(t *testing.T) {
 // start: the conversation is not stopped until it is resolved.
 func TestStopDuringShutdownKeepsAStartThatMayExist(t *testing.T) {
 	h := newSoloHarness(t, "claude")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
+	h.tick(idleTimeout)
 	h.eventually("idle", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.lostCreateAcks = 1 })
 	h.onRunner(func(r *runner) {
 		running := r.ctx

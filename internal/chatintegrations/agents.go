@@ -2,6 +2,7 @@ package chatintegrations
 
 import (
 	"slices"
+	"time"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/conversation"
@@ -12,13 +13,14 @@ import (
 // ReadyAgents returns the configured providers installed in this profile's
 // admitted release, in catalog order. Create still validates admission.
 func ReadyAgents(profile environment.Profile, status integrations.Status) []agents.Agent {
-	if profile.Ready == nil {
+	_, release := profile.Admit(time.Now())
+	if release == nil {
 		return nil
 	}
 	var result []agents.Agent
 	for _, agent := range agents.All() {
 		available, _ := status.AgentLaunch(agent.Kind)
-		installed := slices.ContainsFunc(profile.Ready.Tools, func(tool environment.Tool) bool { return tool.ID == agent.ToolID })
+		installed := slices.ContainsFunc(release.Tools, func(tool environment.Tool) bool { return tool.ID == agent.ToolID })
 		if available && installed {
 			result = append(result, agent)
 		}

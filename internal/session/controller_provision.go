@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
@@ -51,13 +52,21 @@ func (c *Controller) advanceProvision(record Record) error {
 		record.Lifecycle = lifecycle
 		return c.fail(record, op, "Sandbox preparation exceeded its 10 minute deadline")
 	}
-	if lifecycle.Provision.Step == StepObserveService && !c.now().UTC().Before(lifecycle.Provision.StepStartedAt.Add(2*time.Minute)) {
-		lifecycle.Retry.Reason = "service_health_timeout"
-		record.Lifecycle = lifecycle
-		return c.failServiceHealth(record, op)
-	}
+	// An unanswered mutation is resolved first, also at the services' cutoff:
+	// an owned resource is adopted, a foreign one fails the sandbox, and one
+	// that cannot be settled keeps the sandbox waiting until its deadline.
 	if lifecycle.Provision.UncertainStep != "" && lifecycle.Provision.UncertainStep == lifecycle.Provision.Step {
 		return c.resolveUncertainResource(record)
+	}
+	// Optional services settle on their own: past the services' share of the
+	// deadline, or past one service's readiness bound, that service is marked
+	// failed and the sandbox goes on.
+	if serviceStartStep(lifecycle.Provision.Step) && nextService(lifecycle.Provision.Spec) >= 0 &&
+		!c.now().UTC().Before(serviceStartDeadline(lifecycle.Provision)) {
+		return c.settleServiceStarts(record)
+	}
+	if lifecycle.Provision.Step == StepObserveService && !c.now().UTC().Before(lifecycle.Provision.StepStartedAt.Add(serviceReadyBound)) {
+		return c.serviceNotReady(record)
 	}
 	if lifecycle.Provision.Step != StepWorkspaceRecorded && lifecycle.Provision.Step != StepComplete && lifecycle.Provision.Step != StepVerifyPreparation && lifecycle.Provision.Step != StepVerifyRuntime {
 		if lifecycle.Provision.DispatchAttempts >= 3 {
@@ -142,20 +151,47 @@ type ArtifactUseConfirmer interface {
 	ConfirmArtifactUse(context.Context, artifact.Ref) (bool, error)
 }
 
+type ToolUnitUseConfirmer interface {
+	ConfirmToolUnitUse(context.Context, []artifact.ToolUnit) (bool, error)
+}
+
+type ToolUnitLossRecorder interface {
+	RecordToolUnitLoss(context.Context, artifact.ToolUnit) error
+}
+
 func (c *Controller) resolveSpec(record Record) error {
 	if record.Environment == nil {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "accepted session has no frozen environment")
 	}
 	image, tools := record.SandboxImage, append([]Tool(nil), record.Tools...)
-	if image != record.Environment.WorkspaceImage || image == "" {
+	localImage := record.Environment.FrozenSandboxImage()
+	workspaceImage := record.Environment.WorkspaceImage
+	if record.Environment.Composition != nil {
+		workspaceImage = localImage.ImageID
+	}
+	if image != workspaceImage || image == "" {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "frozen environment image does not match the accepted session")
 	}
 	// The stored session is the root of its image. Confirm the exact frozen
 	// artifact generation before anything uses it; an unknown outcome is
 	// retried and never treated as a released image.
-	if confirmer, ok := c.images.(ArtifactUseConfirmer); ok {
+	if record.Environment.Composition != nil {
+		confirmer, ok := c.repository.(ToolUnitUseConfirmer)
+		if !ok {
+			return c.fail(record, record.Lifecycle.Provision.OperationID, "tool unit confirmation is unavailable")
+		}
 		confirmCtx, confirmCancel := c.provisionContext(record, 10*time.Second)
-		allowed, confirmErr := confirmer.ConfirmArtifactUse(confirmCtx, artifact.Ref{BuildKey: record.Environment.WorkspaceBuildKey, Generation: record.Environment.ArtifactGeneration, LocalImage: record.Environment.LocalImage})
+		allowed, confirmErr := confirmer.ConfirmToolUnitUse(confirmCtx, record.Environment.FrozenToolUnits())
+		confirmCancel()
+		if confirmErr != nil {
+			return c.retry(record, record.Lifecycle.Provision.OperationID, StepResolveSpec, confirmErr)
+		}
+		if !allowed {
+			return c.fail(record, record.Lifecycle.Provision.OperationID, "a frozen tool unit is no longer available; create the sandbox again")
+		}
+	} else if confirmer, ok := c.images.(ArtifactUseConfirmer); ok {
+		confirmCtx, confirmCancel := c.provisionContext(record, 10*time.Second)
+		allowed, confirmErr := confirmer.ConfirmArtifactUse(confirmCtx, artifact.Ref{BuildKey: record.Environment.WorkspaceBuildKey, Generation: record.Environment.ArtifactGeneration, LocalImage: localImage})
 		confirmCancel()
 		if confirmErr != nil {
 			return c.retry(record, record.Lifecycle.Provision.OperationID, StepResolveSpec, confirmErr)
@@ -169,7 +205,7 @@ func (c *Controller) resolveSpec(record Record) error {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "local artifact verification is unavailable")
 	}
 	verifyCtx, verifyCancel := c.provisionContext(record, 10*time.Second)
-	verifyErr := verifier.VerifyLocalImage(verifyCtx, record.Environment.LocalImage)
+	verifyErr := verifier.VerifyLocalImage(verifyCtx, localImage)
 	verifyCancel()
 	if verifyErr != nil {
 		return c.retry(record, record.Lifecycle.Provision.OperationID, StepResolveSpec, verifyErr)
@@ -197,7 +233,7 @@ func (c *Controller) resolveSpec(record Record) error {
 		tools = []Tool{}
 	}
 	nested := requiresNestedSandbox(record.Capabilities, tools)
-	runtimeSpec := appRuntime.SandboxSpec{OutputOwnerID: record.OwnerID, SessionID: record.ID, Image: image, LocalImage: record.Environment.LocalImage, NestedSandbox: nested, AgentRuntime: true, Role: appRuntime.RoleWorkspace}
+	runtimeSpec := appRuntime.SandboxSpec{OutputOwnerID: record.OwnerID, SessionID: record.ID, Image: image, LocalImage: localImage, NestedSandbox: nested, AgentRuntime: true, Role: appRuntime.RoleWorkspace}
 	if record.Environment != nil && len(record.Environment.Services) != 0 {
 		runtimeSpec.NetworkName = "pandbox-" + record.ID + "-services"
 		encodedEnvironment, marshalErr := json.Marshal(serviceConnectionSettings(record.Environment.Services))
@@ -241,6 +277,10 @@ func (c *Controller) resolveSpec(record Record) error {
 			spec.ServiceSteps = append(spec.ServiceSteps, FrozenServiceStep{ID: service.ID})
 		}
 	}
+	var unitRelease string
+	if record.Environment.Composition != nil {
+		unitRelease = record.Environment.ReleaseID()
+	}
 	encoded, err := json.Marshal(struct {
 		Version                int             `json:"version"`
 		BaseImage              string          `json:"base_image"`
@@ -251,7 +291,8 @@ func (c *Controller) resolveSpec(record Record) error {
 		Preparation            PreparationPlan `json:"preparation"`
 		EnvironmentFingerprint string          `json:"environment_fingerprint,omitempty"`
 		NetworkName            string          `json:"network_name,omitempty"`
-	}{spec.Version, spec.BaseImage, spec.Tools, spec.NestedSandbox, spec.AgentEnvironment, spec.SecurityProfile, spec.Preparation, environmentFingerprint(record.Environment), spec.NetworkName})
+		ToolRelease            string          `json:"tool_release,omitempty"`
+	}{spec.Version, spec.BaseImage, spec.Tools, spec.NestedSandbox, spec.AgentEnvironment, spec.SecurityProfile, spec.Preparation, environmentFingerprint(record.Environment), spec.NetworkName, unitRelease})
 	if err != nil {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "cannot freeze provisioning specification")
 	}
@@ -289,21 +330,36 @@ func (c *Controller) ensureWorkspace(record Record) error {
 	ctx, cancel := c.provisionContext(record, 10*time.Second)
 	defer cancel()
 	var localImage artifact.LocalImage
-	if spec.Environment != nil {
-		localImage = spec.Environment.LocalImage
+	var units []artifact.ToolUnit
+	release := spec.Environment
+	if record.Environment != nil && record.Environment.Composition != nil {
+		// An older Manager can round-trip the lifecycle without preserving
+		// fields it does not understand. The accepted record owns these mounts.
+		if release != nil && release.Composition != nil && release.ReleaseID() != record.Environment.ReleaseID() {
+			return c.fail(record, record.Lifecycle.Provision.OperationID, "frozen tool mounts do not match the accepted session")
+		}
+		release = record.Environment
+	}
+	if release != nil {
+		localImage = release.FrozenSandboxImage()
+		units = release.FrozenToolUnits()
 	}
 	r, err := c.runtime.EnsureWorkspace(ctx, appRuntime.WorkspaceSpec{
 		SandboxSpec: appRuntime.SandboxSpec{
 			OutputOwnerID: record.OwnerID, SessionID: record.ID, Image: spec.BaseImage,
 			LocalImage: localImage, NetworkName: spec.NetworkName, NestedSandbox: spec.NestedSandbox,
+			ToolUnits:    units,
 			AgentRuntime: true, AgentEnvironment: spec.AgentEnvironment,
-			EnvironmentConfirmation: c.probeScope.probeGeneration(record) > 0,
-			CodexAuthProjection:     record.OwnerID != EnvironmentProbeOwner && hasTool(spec.Tools, agents.Codex),
-			ClaudeAuthOwner:         claudeProjectionOwner(record.OwnerID, spec.Tools),
-			DownloadCacheOwner:      spec.DownloadCacheOwner,
+			CodexAuthProjection: hasTool(spec.Tools, agents.Codex),
+			ClaudeAuthOwner:     claudeProjectionOwner(record.OwnerID, spec.Tools),
+			DownloadCacheOwner:  spec.DownloadCacheOwner,
 		},
 		OperationID: record.Lifecycle.Provision.OperationID, SpecFingerprint: spec.Fingerprint,
 	})
+	var missing *appRuntime.ToolUnitUnavailable
+	if errors.As(err, &missing) {
+		return c.rejectMissingToolUnit(ctx, record, StepEnsureWorkspace, missing)
+	}
 	if r.Sandbox.ContainerID != "" && record.ContainerID == "" && (r.Outcome == appRuntime.OutcomeConfirmed || r.Outcome == appRuntime.OutcomeUnknown) {
 		id := r.Sandbox.ContainerID
 		updated, applied, commitErr := c.commit(record, record.Lifecycle.Provision.OperationID, LifecyclePatch{ContainerID: &id, Lifecycle: record.Lifecycle})
@@ -330,6 +386,18 @@ func (c *Controller) ensureWorkspace(record Record) error {
 	return err
 }
 
+func (c *Controller) rejectMissingToolUnit(ctx context.Context, record Record, step LifecycleStep, missing *appRuntime.ToolUnitUnavailable) error {
+	op := record.Lifecycle.Provision.OperationID
+	recorder, ok := c.repository.(ToolUnitLossRecorder)
+	if !ok {
+		return c.retry(record, op, step, missing)
+	}
+	if err := recorder.RecordToolUnitLoss(ctx, missing.Unit); err != nil {
+		return c.retry(record, op, step, err)
+	}
+	return c.fail(record, op, missing.Error())
+}
+
 func hasTool(tools []Tool, name string) bool {
 	for _, tool := range tools {
 		if tool.Name == name {
@@ -342,7 +410,17 @@ func hasTool(tools []Tool, name string) bool {
 func (c *Controller) initialStart(record Record) error {
 	ctx, cancel := c.provisionContext(record, 10*time.Second)
 	defer cancel()
-	r, err := c.runtime.EnsureInitialWorkspaceStart(ctx, workspaceIdentity(record), operationIdentity(record, "workspace", ""))
+	workspace, operation := workspaceIdentity(record), operationIdentity(record, "workspace", "")
+	var units []artifact.ToolUnit
+	if release := record.Environment; release != nil {
+		units = release.FrozenToolUnits()
+	}
+	r, err := c.runtime.EnsureInitialWorkspaceStart(ctx, workspace, operation)
+	if err == nil && r.Outcome == appRuntime.OutcomePermanentFailure {
+		if missing := appRuntime.RejectedToolUnit(r.Sandbox, units); missing != nil {
+			return c.rejectMissingToolUnit(ctx, record, StepInitialStart, missing)
+		}
+	}
 	if err != nil || r.Outcome == appRuntime.OutcomeUnknown || r.Outcome == appRuntime.OutcomePending {
 		if confirmedRuntimeLoss(err) {
 			return c.runtimeLost(record, record.Lifecycle.Provision.OperationID, StepInitialStart, err, "sandbox runtime was lost before initial start; automatic replacement is disabled")
@@ -356,7 +434,7 @@ func (c *Controller) initialStart(record Record) error {
 	if !ok {
 		return c.fail(record, record.Lifecycle.Provision.OperationID, "sandbox runtime agent is unavailable")
 	}
-	identity, err := appRuntime.ProcessIdentity(ctx, agent, workspaceIdentity(record))
+	identity, err := appRuntime.ProcessIdentity(ctx, agent, workspace)
 	if err != nil {
 		var incompatible *appRuntime.RuntimeIncompatibility
 		if errors.As(err, &incompatible) {
@@ -366,6 +444,14 @@ func (c *Controller) initialStart(record Record) error {
 			return c.fail(record, record.Lifecycle.Provision.OperationID, "sandbox requires a newer runtime image before starting a new process")
 		}
 		if confirmedRuntimeLoss(err) {
+			if len(units) != 0 {
+				observed, observeErr := c.runtime.ObserveWorkspace(ctx, workspace, operation)
+				if observeErr == nil && observed.Outcome == appRuntime.OutcomeConfirmed {
+					if missing := appRuntime.RejectedToolUnit(observed.Sandbox, units); missing != nil {
+						return c.rejectMissingToolUnit(ctx, record, StepInitialStart, missing)
+					}
+				}
+			}
 			return c.runtimeLost(record, record.Lifecycle.Provision.OperationID, StepInitialStart, err, "sandbox runtime was lost before process profile binding; automatic replacement is disabled")
 		}
 		return c.retry(record, record.Lifecycle.Provision.OperationID, StepInitialStart, err)
@@ -398,7 +484,7 @@ func (c *Controller) materializeWorkspace(record Record) error {
 	ctx, cancel := c.provisionContext(record, 10*time.Second)
 	defer cancel()
 	if planner, ok := c.provisioner.(WorkspacePlanner); ok {
-		access, err := planner.MaterializeWorkspace(ctx, record, record.Lifecycle.Provision.Spec.Preparation)
+		materialized, err := planner.MaterializeWorkspace(ctx, record, record.Lifecycle.Provision.Spec.Preparation)
 		if err != nil {
 			if errors.Is(err, ErrPermanentProvisioning) {
 				return c.fail(record, record.Lifecycle.Provision.OperationID, err.Error())
@@ -409,7 +495,8 @@ func (c *Controller) materializeWorkspace(record Record) error {
 			return c.retry(record, record.Lifecycle.Provision.OperationID, StepMaterializeWorkspace, err)
 		}
 		lifecycle := record.Lifecycle.Clone()
-		lifecycle.Provision.Spec.Preparation.GitAccess = access
+		lifecycle.Provision.Spec.Preparation.GitAccess = materialized.GitAccess
+		lifecycle.Provision.Spec.Preparation.GitIdentity = materialized.GitIdentity
 		lifecycle.Provision.Step = StepPrepareRepository
 		return c.continueNow(record, lifecycle.Provision.OperationID, lifecycle)
 	}
@@ -652,10 +739,22 @@ func (c *Controller) observe(record Record) error {
 	if !sandbox.Running {
 		return c.runtimeLost(record, "", StepObserveReady, appRuntime.ErrSandboxContainerStopped, "sandbox container stopped; automatic restart is disabled")
 	}
+	// A retry of a service that never started is committed on its own: its
+	// download can outlast this observation's context, and a later failure
+	// of the observation must not lose it.
+	record, applied, err := c.retryServiceStarts(record)
+	if err != nil || !applied {
+		return err
+	}
+	ctx, cancel = context.WithTimeout(diagnostics.WithFailureObserver(c.ctx), 10*time.Second)
+	defer cancel()
 	lifecycle := record.Lifecycle.Clone()
 	observeAfter := 10 * time.Second
 	if record.Status == StateFailed {
 		observeAfter = time.Minute
+	}
+	if slices.ContainsFunc(lifecycle.Provision.Spec.ServiceSteps, retryingService) {
+		observeAfter = min(observeAfter, serviceRetryPoll)
 	}
 	next := c.now().UTC().Add(observeAfter)
 	lifecycle.NextAttemptAt = &next
@@ -737,7 +836,7 @@ func operationIdentity(record Record, role, step string) appRuntime.OperationIde
 }
 
 func claudeProjectionOwner(owner string, tools []Tool) string {
-	if owner != EnvironmentProbeOwner && hasTool(tools, agents.Claude) {
+	if hasTool(tools, agents.Claude) {
 		return owner
 	}
 	return ""

@@ -9,7 +9,6 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
-	"github.com/koltsovdev/pandbox/internal/preparationlimits"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -61,7 +60,7 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 	if spec.Image != spec.LocalImage.ImageID {
 		return notDispatchedResult(&appRuntime.ProvisioningFault{Reason: "image_identity_mismatch"})
 	}
-	engineCPUs, err := r.verifyLocalImage(ctx, spec.LocalImage)
+	_, err = r.verifyLocalImage(ctx, spec.LocalImage)
 	if err != nil {
 		return notDispatchedResult(err)
 	}
@@ -72,6 +71,9 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 		}
 	}
 	if err := spec.SandboxSpec.Validate(); err != nil {
+		return notDispatchedResult(err)
+	}
+	if err := r.verifyToolVolumes(ctx, spec.LocalImage, spec.ToolUnits); err != nil {
 		return notDispatchedResult(err)
 	}
 	if spec.ClaudeAuthOwner != "" {
@@ -111,13 +113,6 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 		if _, err := r.workspaceLimits.loadWorkspaceResourceLimits(ctx, &options.HostConfig.Resources); err != nil {
 			return notDispatchedResult(err)
 		}
-	}
-	if spec.EnvironmentConfirmation {
-		maxNanoCPUs, err := preparationlimits.NanoCPUs(engineCPUs)
-		if err != nil {
-			return notDispatchedResult(&appRuntime.ProvisioningFault{Reason: "engine_cpu_capacity_unavailable", Cause: err})
-		}
-		capConfirmationWorkspaceLimits(&options.HostConfig.Resources, maxNanoCPUs)
 	}
 	if err := r.checkMutation(ctx); err != nil {
 		return notDispatchedResult(err)

@@ -26,7 +26,7 @@ type claudeCheckSessions interface {
 	Delete(context.Context, string, string, bool) (session.CloseReport, error)
 }
 type claudeCheckRepository interface {
-	session.EnvironmentProfileRepository
+	session.EnvironmentAdmissionRepository
 	SessionByIdempotencyKey(context.Context, string) (session.Record, error)
 }
 

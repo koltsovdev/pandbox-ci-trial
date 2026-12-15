@@ -25,9 +25,10 @@ type claudeWorkspaceFixture struct {
 	profile          environment.Profile
 	created, deleted int
 	createErr        error
+	lastCreate       session.CreateRequest
 }
 
-func (f *claudeWorkspaceFixture) EnvironmentProfile(context.Context, string, string) (environment.Profile, error) {
+func (f *claudeWorkspaceFixture) EnvironmentProfileForAdmission(context.Context, string, string) (environment.Profile, error) {
 	return f.profile, nil
 }
 func (f *claudeWorkspaceFixture) SessionByIdempotencyKey(_ context.Context, key string) (session.Record, error) {
@@ -49,9 +50,54 @@ func (f *claudeWorkspaceFixture) Create(_ context.Context, r session.CreateReque
 		panic("check must use empty ordinary sandbox")
 	}
 	f.created++
+	f.lastCreate = r
 	record := session.Record{ID: r.IdempotencyKey, OwnerID: r.OwnerID, TaskDescription: r.TaskDescription, Status: session.StateReady, RuntimeReachable: true, RuntimeIncarnation: "owner-incarnation", Tools: []session.Tool{{Name: "claude"}}}
 	f.records[r.IdempotencyKey] = record
 	return record, nil
+}
+
+func TestClaudeCheckUsesAdmittedToolComposition(t *testing.T) {
+	for _, withLegacy := range []bool{false, true} {
+		name := "unit only"
+		if withLegacy {
+			name = "different legacy release retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			service, _, workspaces := newClaudeCheckFixture(t)
+			profile := &workspaces.profile
+			base := profile.Ready.LocalImage
+			base.ImageID = "sha256:" + strings.Repeat("b", 64)
+			verification := artifact.ToolUnitVerification{Base: base, Runtime: "runtime", Policy: "fixture"}
+			unit := artifact.ToolUnit{QueueKey: strings.Repeat("c", 64), InstallKey: strings.Repeat("d", 64), EngineID: base.EngineID,
+				AttemptID: "claude-attempt", Volume: "pandbox-fixture-claude", ManifestSHA256: strings.Repeat("e", 64),
+				Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"claude"}}}
+			unit.Verification = verification.Key(unit.InstallKey)
+			release := &environment.Resolution{LocalImage: base, WorkspaceImage: base.ImageID, Platform: base.Platform,
+				Tools: []environment.Tool{{ID: "claude"}}, Composition: &environment.ToolComposition{
+					Definition: profile.Definition.PublicationDefinition(), Verification: verification, Keys: []string{unit.QueueKey}, Units: []artifact.ToolUnit{unit}}}
+			var err error
+			release.WorkspaceBuildKey, release.EnvironmentFingerprint, err = release.Identity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile.UnitReady = release
+			if !withLegacy {
+				profile.Ready, profile.Desired = nil, nil
+			}
+			if err := service.CheckClaudeConnection(t.Context(), "owner"); err != nil {
+				t.Fatal(err)
+			}
+			if status := awaitClaudeCheck(t, service); status.State != "verified" {
+				t.Fatalf("Claude check did not complete: %+v", status)
+			}
+			workspaces.mu.Lock()
+			defer workspaces.mu.Unlock()
+			if req := workspaces.lastCreate; workspaces.created != 1 || req.ProfileID != profile.ID ||
+				req.ProfileRevision != profile.Revision || req.ReleaseID != release.ReleaseID() {
+				t.Fatalf("Claude check submitted the wrong release: %+v", req)
+			}
+		})
+	}
 }
 func (f *claudeWorkspaceFixture) Get(ctx context.Context, _ string, id string) (session.Record, error) {
 	return f.SessionByIdempotencyKey(ctx, id)
@@ -83,8 +129,11 @@ func newClaudeCheckFixture(t *testing.T) (*Service, *claudePublisherFixture, *cl
 		}
 	})
 	image := artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"}
-	ready := &environment.Resolution{LocalImage: image, WorkspaceImage: image.ImageID, Platform: image.Platform, EnvironmentFingerprint: "fixture"}
-	workspaces := &claudeWorkspaceFixture{records: map[string]session.Record{}, profile: environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Status: "ready", Ready: ready, Desired: ready}}
+	ready := &environment.Resolution{LocalImage: image, WorkspaceImage: image.ImageID, Platform: image.Platform, BuildContract: environment.LegacyWorkspaceBuildContract}
+	ready.WorkspaceBuildKey, ready.EnvironmentFingerprint, _ = ready.Identity()
+	profile := environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Status: "ready", Ready: ready, Desired: ready}
+	profile.PublishedDefinition = profile.Definition.PublicationDefinition()
+	workspaces := &claudeWorkspaceFixture{records: map[string]session.Record{}, profile: profile}
 	service.ConfigureClaude("base", nil)
 	service.ConfigureClaudeChecks(workspaces, workspaces)
 	if err := service.ConnectClaude(context.Background(), "owner", "subscription-secret"); err != nil {
