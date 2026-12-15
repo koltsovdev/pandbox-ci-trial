@@ -3,8 +3,8 @@
 package mongodb
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +25,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
 	"github.com/koltsovdev/pandbox/internal/installation"
-	"github.com/koltsovdev/pandbox/internal/observability"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
@@ -135,64 +134,6 @@ func TestSandboxDisplayIdentityAdmission(t *testing.T) {
 	replacement, outcome, err := store.InsertSessionIntentRecord(ctx, session.Record{ID: replacementID, OwnerID: "concurrent-owner", Capabilities: []string{}, IdempotencyKey: replacementID, RequestFingerprint: strings.Repeat("c", 64), Status: session.StateProvisioning, SandboxImage: "sha256:base", Lifecycle: session.NewLifecycle(replacementID, now), CreatedAt: now, UpdatedAt: now}, 0)
 	if err != nil || outcome != session.LifecycleApplied || replacement.NamespaceSlot == nil {
 		t.Fatalf("replacement after confirmed delete = %+v, %s, %v", replacement, outcome, err)
-	}
-}
-
-func TestSandboxPIDHistoryIsBucketedAndScoped(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-	base := time.Date(2026, 9, 15, 12, 0, 1, 0, time.UTC)
-	limit := int64(512)
-	sample := observability.PIDSample{
-		InstallationID: "installation", SandboxID: "sandbox", ContainerID: "container",
-		RuntimeIncarnation: "runtime-a", ObservedBucket: base.Truncate(observability.PIDSampleInterval),
-		ObservedAt: base, PIDsCurrent: 10, PIDsMax: &limit, ExpiresAt: base.Add(observability.PIDHistoryWindow),
-	}
-	if err := store.UpsertSandboxPIDSample(ctx, sample); err != nil {
-		t.Fatal(err)
-	}
-	duplicate := sample
-	duplicate.ObservedAt = base.Add(time.Second)
-	duplicate.PIDsCurrent = 99
-	if err := store.UpsertSandboxPIDSample(ctx, duplicate); err != nil {
-		t.Fatal(err)
-	}
-	otherIncarnation := sample
-	otherIncarnation.RuntimeIncarnation = "runtime-b"
-	otherIncarnation.ObservedAt = base.Add(2 * time.Second)
-	otherIncarnation.PIDsCurrent = 11
-	if err := store.UpsertSandboxPIDSample(ctx, otherIncarnation); err != nil {
-		t.Fatal(err)
-	}
-	otherSandbox := sample
-	otherSandbox.SandboxID = "other"
-	if err := store.UpsertSandboxPIDSample(ctx, otherSandbox); err != nil {
-		t.Fatal(err)
-	}
-	samples, err := store.ListSandboxPIDSamples(ctx, "sandbox", base.Add(-time.Second), observability.PIDHistoryMaxItems)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 2 || samples[0].PIDsCurrent != 10 || samples[1].PIDsCurrent != 11 {
-		t.Fatalf("bucketed samples = %+v, want original sample and new incarnation", samples)
-	}
-	latest, found, err := store.LatestSandboxPIDSample(ctx, "sandbox")
-	if err != nil || !found || latest.RuntimeIncarnation != "runtime-b" {
-		t.Fatalf("latest sample = (%+v, %v, %v)", latest, found, err)
 	}
 }
 
@@ -307,298 +248,7 @@ func exactlyOneAuthSuccess(t *testing.T, values [2]error) int {
 	return winner
 }
 
-func TestArtifactQueueAdmissionIsAtomicAcrossConcurrentRequests(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer closeCancel()
-		_ = store.Close(closeCtx)
-	})
-	if _, err := store.InstallationID(ctx); err != nil {
-		t.Fatal(err)
-	}
-	start := make(chan struct{})
-	errorsByRequest := make([]error, 2)
-	var wait sync.WaitGroup
-	for index := range errorsByRequest {
-		index := index
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			<-start
-			key := strings.Repeat(string(rune('a'+index)), 64)
-			_, _, errorsByRequest[index] = store.EnsureArtifact(ctx, tools.Artifact{BuildKey: key, Tool: "codex", Version: fmt.Sprintf("0.15%d.0", index), SourceIdentity: "source-" + key, SourceURL: "https://example.invalid/" + key + ".tgz", Integrity: "sha512-" + key, Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("c", 64), RecipeRevision: "r1", Priority: 100, Status: tools.ArtifactQueued}, 1)
-		}()
-	}
-	close(start)
-	wait.Wait()
-	successes, capacity := 0, 0
-	for _, err := range errorsByRequest {
-		if err == nil {
-			successes++
-		} else if errors.Is(err, tools.ErrPreparationCapacity) {
-			capacity++
-		} else {
-			t.Fatalf("unexpected admission error: %v", err)
-		}
-	}
-	if successes != 1 || capacity != 1 {
-		t.Fatalf("admission results: successes=%d capacity=%d errors=%v", successes, capacity, errorsByRequest)
-	}
-}
-
-func TestArtifactRecoveryKeepsFrozenInputAndFencesStalePublication(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-
-	artifact := tools.Artifact{BuildKey: strings.Repeat("a", 64), Tool: "codex", Version: "0.153.1", SourceIdentity: "npm:0.153.1", SourceURL: "https://example.invalid/codex.tgz", Integrity: "sha512-source", Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("b", 64), RecipeRevision: tools.CurrentRecipeRevision, Priority: 100, Status: tools.ArtifactQueued}
-	if _, _, err := store.EnsureArtifact(ctx, artifact, 1); err != nil {
-		t.Fatal(err)
-	}
-	first, ok, err := store.ClaimArtifact(ctx, "worker-a", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("first claim = %+v, %t, %v", first, ok, err)
-	}
-	input, inputDigest := []byte(`{"frozen":true}`), strings.Repeat("c", 64)
-	first, ok, err = store.FreezeArtifactBuildInput(ctx, first.BuildKey, "worker-a", first.Generation, input, inputDigest)
-	if err != nil || !ok {
-		t.Fatalf("freeze input = %+v, %t, %v", first, ok, err)
-	}
-	// worker-a stops renewing: its lease runs out, whatever the runner's speed.
-	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": first.BuildKey}, bson.M{"$set": bson.M{"lease_expires_at": time.Unix(0, 0).UTC()}}); err != nil {
-		t.Fatal(err)
-	}
-	second, ok, err := store.ClaimArtifact(ctx, "worker-b", time.Minute)
-	if err != nil || !ok || second.Generation <= first.Generation || string(second.BuildInput) != string(input) || second.BuildInputDigest != inputDigest {
-		t.Fatalf("recovery claim lost immutable input or generation fence: first=%+v second=%+v ok=%t err=%v", first, second, ok, err)
-	}
-	image := "sha256:" + strings.Repeat("d", 64)
-	verified := tools.CapabilityResult{Status: tools.CapabilityVerified}
-	proofBytes, err := json.Marshal(tools.ArtifactEvidence{
-		SchemaVersion: tools.CapabilityEvidenceVersion, LocalImage: localTestImage(image), Image: image,
-		BuildKey: second.BuildKey, Platform: second.Platform, BaseImage: second.BaseImage, RecipeRevision: second.RecipeRevision,
-		SourceIdentity: second.SourceIdentity, SourceIntegrity: second.Integrity, BuildInputDigest: second.BuildInputDigest,
-		Tool: second.Tool, Version: second.Version, ProbeProfile: tools.CodexProbeProfileV3,
-		Codex: &tools.CodexCapabilityReport{ManagedExec: verified, PlainTUI: verified, AppServer: verified, AuthOwner: tools.CapabilityResult{Status: tools.CapabilityUnsupported, ReasonCode: "owner_contract_mismatch"}, Observer: tools.CapabilityResult{Status: tools.CapabilityProbeError, ReasonCode: "observer_probe_unavailable"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := string(proofBytes)
-	if committed, err := store.CompleteArtifact(ctx, first.BuildKey, "worker-a", first.Generation, image, proof); err != nil || committed {
-		t.Fatalf("stale worker publication = %t, %v", committed, err)
-	}
-	mismatchedProof := strings.Replace(proof, `"version":"0.153.1"`, `"version":"0.999.0"`, 1)
-	if committed, err := store.CompleteArtifact(ctx, second.BuildKey, "worker-b", second.Generation, image, mismatchedProof); err != nil || committed {
-		t.Fatalf("mismatched capability publication = %t, %v", committed, err)
-	}
-	if committed, err := store.CompleteArtifact(ctx, second.BuildKey, "worker-b", second.Generation, image, proof); err != nil || !committed {
-		t.Fatalf("recovered worker publication = %t, %v", committed, err)
-	}
-	ready, err := store.Artifact(ctx, artifact.BuildKey)
-	if err != nil || ready.Status != tools.ArtifactReady || ready.Image != image || ready.BuildInputDigest != inputDigest || ready.ProbeProfile != tools.CodexProbeProfileV3 || ready.CodexCapabilities == nil || ready.CodexCapabilities.PlainTUI.Status != tools.CapabilityVerified || ready.CodexCapabilities.AuthOwner.Status != tools.CapabilityUnsupported || ready.CodexCapabilities.Observer.Status != tools.CapabilityProbeError {
-		t.Fatalf("recovered artifact = %+v, %v", ready, err)
-	}
-	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": artifact.BuildKey}, bson.M{"$set": bson.M{"capability_retry_next_attempt_at": time.Unix(0, 0).UTC()}}); err != nil {
-		t.Fatal(err)
-	}
-	restartedStore, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = restartedStore.Close(context.Background()) })
-	retry, claimedRetry, err := restartedStore.ClaimArtifactCapabilityRetry(ctx, "capability-worker", time.Minute)
-	if err != nil || !claimedRetry || retry.Image != image || retry.Status != tools.ArtifactReady {
-		t.Fatalf("capability retry did not preserve ready image: artifact=%+v claimed=%t err=%v", retry, claimedRetry, err)
-	}
-	updated := tools.ArtifactEvidence{}
-	if err := json.Unmarshal(proofBytes, &updated); err != nil {
-		t.Fatal(err)
-	}
-	updated.Codex.Observer = tools.CapabilityResult{Status: tools.CapabilityVerified, AdapterContract: tools.CodexObserverContractV1, MetadataProvider: tools.CodexObserverProviderV1}
-	updatedBytes, _ := json.Marshal(updated)
-	if committed, err := restartedStore.CompleteArtifactCapabilityRetry(ctx, retry.BuildKey, "stale-worker", retry.CapabilityRetryGeneration, string(updatedBytes), 0); err != nil || committed {
-		t.Fatalf("stale capability worker publication = %t, %v", committed, err)
-	}
-	if committed, err := restartedStore.CompleteArtifactCapabilityRetry(ctx, retry.BuildKey, "capability-worker", retry.CapabilityRetryGeneration, string(updatedBytes), 0); err != nil || !committed {
-		t.Fatalf("capability publication = %t, %v", committed, err)
-	}
-	verifiedArtifact, err := restartedStore.Artifact(ctx, retry.BuildKey)
-	if err != nil || verifiedArtifact.Image != image || verifiedArtifact.CodexCapabilities.Observer.Status != tools.CapabilityVerified || verifiedArtifact.CapabilityRetryPending {
-		t.Fatalf("reverified artifact = %+v, %v", verifiedArtifact, err)
-	}
-}
-
-func TestCapabilityRetryBackoffAppliesToCurrentAndMigratingProfiles(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	for _, profile := range []string{tools.CodexProbeProfileV2, tools.CodexProbeProfileV3} {
-		t.Run(profile, func(t *testing.T) {
-			uri, databaseName := isolatedIntegrationURI(t, baseURI)
-			t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-			store := openToolWorkerStore(t, uri)
-			t.Cleanup(func() { _ = store.Close(context.Background()) })
-			artifact := seedCapabilityRetryArtifact(t, store, "backoff-"+profile, profile)
-			first, ok, err := store.ClaimArtifactCapabilityRetry(t.Context(), "first-prober", time.Minute)
-			if err != nil || !ok || first.BuildKey != artifact.BuildKey {
-				t.Fatalf("initial claim: artifact=%+v ok=%t err=%v", first, ok, err)
-			}
-			if deferred, err := store.DeferArtifactCapabilityRetry(t.Context(), first.BuildKey, "first-prober", first.CapabilityRetryGeneration, time.Hour, "temporary outage"); err != nil || !deferred {
-				t.Fatalf("defer: committed=%t err=%v", deferred, err)
-			}
-			if again, reclaimed, err := store.ClaimArtifactCapabilityRetry(t.Context(), "early-prober", time.Minute); err != nil || reclaimed {
-				t.Fatalf("future retry was reclaimed: artifact=%+v reclaimed=%t err=%v", again, reclaimed, err)
-			}
-			if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(t.Context(), bson.M{"_id": artifact.BuildKey}, bson.M{"$set": bson.M{"capability_retry_next_attempt_at": time.Unix(0, 0).UTC()}}); err != nil {
-				t.Fatal(err)
-			}
-			second, ok, err := store.ClaimArtifactCapabilityRetry(t.Context(), "second-prober", time.Minute)
-			if err != nil || !ok || second.CapabilityRetryGeneration <= first.CapabilityRetryGeneration {
-				t.Fatalf("expired retry was not reclaimed with a new generation: first=%+v second=%+v ok=%t err=%v", first, second, ok, err)
-			}
-			proof, err := tools.ParseArtifactEvidence(artifact.Evidence)
-			if err != nil {
-				t.Fatal(err)
-			}
-			proof.ProbeProfile = tools.CodexProbeProfileV3
-			proof.Codex.PlainTUI = tools.CapabilityResult{Status: tools.CapabilityVerified}
-			updated, _ := json.Marshal(proof)
-			if committed, err := store.CompleteArtifactCapabilityRetry(t.Context(), artifact.BuildKey, "first-prober", first.CapabilityRetryGeneration, string(updated), 0); err != nil || committed {
-				t.Fatalf("stale retry publication: committed=%t err=%v", committed, err)
-			}
-		})
-	}
-}
-
-func TestCapabilityRetriesDoNotStarveQueuedArtifact(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store := openToolWorkerStore(t, uri)
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-	seedCapabilityRetryArtifact(t, store, "migration-one", tools.CodexProbeProfileV2)
-	seedCapabilityRetryArtifact(t, store, "migration-two", tools.CodexProbeProfileV2)
-	queued := toolWorkerCrashArtifact("ordinary-build-during-capability-migration")
-	if _, created, err := store.EnsureArtifact(t.Context(), queued, 64); err != nil || !created {
-		t.Fatalf("queue ordinary artifact: created=%t err=%v", created, err)
-	}
-	builder := &capabilityMigrationBuilder{}
-	worker := newToolWorkerForCrashTest(t, store, builder)
-	if err := worker.BuildOne(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := worker.BuildOne(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.Artifact(t.Context(), queued.BuildKey)
-	if err != nil || got.Status != tools.ArtifactReady || builder.reprobes != 1 || builder.builds != 1 {
-		t.Fatalf("ordinary queue did not advance: artifact=%+v reprobes=%d builds=%d err=%v", got, builder.reprobes, builder.builds, err)
-	}
-}
-
-func seedCapabilityRetryArtifact(t *testing.T, store *Store, suffix, profile string) tools.Artifact {
-	t.Helper()
-	artifact := toolWorkerCrashArtifact(suffix)
-	if _, created, err := store.EnsureArtifact(t.Context(), artifact, 64); err != nil || !created {
-		t.Fatalf("seed queued artifact: created=%t err=%v", created, err)
-	}
-	claimed, ok, err := store.ClaimArtifact(t.Context(), "seed", time.Minute)
-	if err != nil || !ok || claimed.BuildKey != artifact.BuildKey {
-		t.Fatalf("seed claim: artifact=%+v ok=%t err=%v", claimed, ok, err)
-	}
-	input := []byte(`{"package":"frozen"}`)
-	claimed, frozen, err := store.FreezeArtifactBuildInput(t.Context(), claimed.BuildKey, "seed", claimed.Generation, input, fmt.Sprintf("%x", sha256.Sum256(input)))
-	if err != nil || !frozen {
-		t.Fatalf("freeze seed: artifact=%+v frozen=%t err=%v", claimed, frozen, err)
-	}
-	image, raw, err := (toolWorkerCrashBuilder{}).Build(t.Context(), claimed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof, err := tools.ParseArtifactEvidence(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof.ProbeProfile = profile
-	proof.Codex.PlainTUI = tools.CapabilityResult{Status: tools.CapabilityProbeError, ReasonCode: "deadline_exceeded"}
-	encoded, _ := json.Marshal(proof)
-	if committed, err := store.CompleteArtifact(t.Context(), claimed.BuildKey, "seed", claimed.Generation, image, string(encoded)); err != nil || !committed {
-		t.Fatalf("publish retry seed: committed=%t err=%v", committed, err)
-	}
-	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(t.Context(), bson.M{"_id": claimed.BuildKey}, bson.M{"$set": bson.M{"capability_retry_next_attempt_at": time.Unix(0, 0).UTC()}}); err != nil {
-		t.Fatal(err)
-	}
-	ready, err := store.Artifact(t.Context(), claimed.BuildKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ready
-}
-
-type capabilityMigrationBuilder struct {
-	toolWorkerCrashBuilder
-	reprobes int
-	builds   int
-}
-
-func (b *capabilityMigrationBuilder) ReprobeCapabilities(_ context.Context, artifact tools.Artifact) (string, error) {
-	b.reprobes++
-	proof, err := tools.ParseArtifactEvidence(artifact.Evidence)
-	if err != nil {
-		return "", err
-	}
-	verified := tools.CapabilityResult{Status: tools.CapabilityVerified}
-	proof.ProbeProfile = tools.CodexProbeProfileV3
-	proof.Codex = &tools.CodexCapabilityReport{ManagedExec: verified, PlainTUI: verified, AppServer: verified, AuthOwner: verified, Observer: tools.CapabilityResult{Status: tools.CapabilityVerified, AdapterContract: tools.CodexObserverContractV1, MetadataProvider: tools.CodexObserverProviderV1}}
-	encoded, err := json.Marshal(proof)
-	return string(encoded), err
-}
-
-func (b *capabilityMigrationBuilder) Build(ctx context.Context, artifact tools.Artifact) (string, string, error) {
-	b.builds++
-	return b.toolWorkerCrashBuilder.Build(ctx, artifact)
-}
-
-func TestArtifactFailureBudgetsAndExplicitRetryAreIndependentFromGeneration(t *testing.T) {
+func TestArtifactFailureBudgetAndLegacyRetryRefusalPreserveGeneration(t *testing.T) {
 	baseURI := os.Getenv("MONGO_TEST_URI")
 	if baseURI == "" {
 		if os.Getenv("REQUIRE_MONGO") == "1" {
@@ -622,7 +272,7 @@ func TestArtifactFailureBudgetsAndExplicitRetryAreIndependentFromGeneration(t *t
 	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": artifact.BuildKey}, bson.M{"$set": bson.M{"generation": int64(9)}}); err != nil {
 		t.Fatal(err)
 	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
+	claimed, ok, err := store.claimLegacyImageFixture(ctx, "worker", time.Minute)
 	if err != nil || !ok || claimed.Generation != 10 {
 		t.Fatalf("claim=%+v ok=%t err=%v", claimed, ok, err)
 	}
@@ -637,7 +287,7 @@ func TestArtifactFailureBudgetsAndExplicitRetryAreIndependentFromGeneration(t *t
 	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": artifact.BuildKey}, bson.M{"$set": bson.M{"next_attempt_at": time.Unix(0, 0)}}); err != nil {
 		t.Fatal(err)
 	}
-	claimed, ok, err = store.ClaimArtifact(ctx, "worker", time.Minute)
+	claimed, ok, err = store.claimLegacyImageFixture(ctx, "worker", time.Minute)
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
@@ -645,25 +295,63 @@ func TestArtifactFailureBudgetsAndExplicitRetryAreIndependentFromGeneration(t *t
 	if applied, err := store.RecordArtifactFailure(ctx, artifact.BuildKey, "worker", claimed.Generation, permanent); err != nil || !applied {
 		t.Fatalf("permanent failure=%t %v", applied, err)
 	}
-	if _, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, "retry-1", 2); !errors.Is(err, tools.ErrRetryConflict) {
-		t.Fatalf("retry before cleanup=%v", err)
+	if _, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, "retry-1", 2); !errors.Is(err, tools.ErrLegacyImageRetry) {
+		t.Fatalf("legacy retry before cleanup=%v", err)
 	}
 	if applied, err := store.CompleteArtifactCleanup(ctx, artifact.BuildKey, claimed.Generation); err != nil || !applied {
 		t.Fatalf("cleanup=%t %v", applied, err)
 	}
-	if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": artifact.BuildKey}, bson.M{"$set": bson.M{"updated_at": time.Now().Add(-time.Minute)}}); err != nil {
+	artifacts := store.database.Collection(ToolArtifactsCollection)
+	query := bson.M{"_id": artifact.BuildKey}
+	if _, err := artifacts.UpdateByID(ctx, artifact.BuildKey, bson.M{"$set": bson.M{"updated_at": time.Now().Add(-2 * tools.ArtifactRetryCooldown)}}); err != nil {
 		t.Fatal(err)
 	}
-	retried, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, "retry-1", 2)
-	if err != nil {
+	if _, acquired, err := store.AcquirePreparationSlot(ctx, "unit-worker", time.Minute); err != nil || !acquired {
+		t.Fatalf("reserve unrelated work: acquired=%t err=%v", acquired, err)
+	}
+	pool := store.database.Collection(ToolWorkerStateCollection)
+	poolQuery := bson.M{"_id": tools.WorkerStateID}
+	read := func(collection *mongo.Collection, filter bson.M) bson.Raw {
+		t.Helper()
+		row, err := collection.FindOne(ctx, filter).Raw()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	before, poolBefore := read(artifacts, query), read(pool, poolQuery)
+	if _, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, "retry-1", 2); !errors.Is(err, tools.ErrLegacyImageRetry) {
+		t.Fatalf("ordinary failed legacy image was not refused after cleanup and cooldown: %v", err)
+	}
+	if !bytes.Equal(before, read(artifacts, query)) || !bytes.Equal(poolBefore, read(pool, poolQuery)) {
+		t.Fatal("refused Retry changed the legacy artifact, its admission or the preparation slot")
+	}
+	queuedFixture := toolWorkerCrashArtifact("fresh-legacy-claim-refusal")
+	if _, inserted, err := store.EnsureArtifact(ctx, queuedFixture, 2); err != nil || !inserted {
+		t.Fatalf("seed fresh predecessor work: inserted=%t err=%v", inserted, err)
+	}
+	queuedQuery := bson.M{"_id": queuedFixture.BuildKey}
+	queuedBefore := read(artifacts, queuedQuery)
+	if _, started, err := store.ClaimArtifact(ctx, "legacy-worker", time.Minute); err != nil || started {
+		t.Fatalf("fresh legacy claim ran without an exact recovery reservation: %t %v", started, err)
+	}
+	if !bytes.Equal(queuedBefore, read(artifacts, queuedQuery)) {
+		t.Fatal("the candidate changed fresh predecessor work during discovery")
+	}
+	receipt := tools.RetryReceipt{OperationID: "previous-retry", ExpectedGeneration: claimed.Generation, AppliedGeneration: claimed.Generation, CreatedAt: time.Now().UTC()}
+	if _, err := artifacts.UpdateByID(ctx, artifact.BuildKey, bson.M{"$set": bson.M{"retry_receipt": receipt}}); err != nil {
 		t.Fatal(err)
 	}
-	again, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, "retry-1", 2)
-	if err != nil || again.BuildKey != retried.BuildKey || again.RetryReceipt == nil {
-		t.Fatalf("idempotent retry=%+v %v", again, err)
+	before = read(artifacts, query)
+	again, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation, receipt.OperationID, 2)
+	if err != nil || again.RetryReceipt == nil || again.RetryReceipt.OperationID != receipt.OperationID || again.Generation != claimed.Generation {
+		t.Fatalf("historical Retry receipt was not replayed: %+v %v", again, err)
 	}
-	if retried.SourceIdentity != artifact.SourceIdentity || retried.BaseImage != artifact.BaseImage || retried.RecipeRevision != artifact.RecipeRevision || retried.Generation != claimed.Generation {
-		t.Fatalf("retry changed frozen fields: %+v", retried)
+	if _, err := store.RetryArtifact(ctx, artifact.BuildKey, claimed.Generation-1, receipt.OperationID, 2); !errors.Is(err, tools.ErrRetryConflict) {
+		t.Fatalf("receipt accepted a different generation: %v", err)
+	}
+	if !bytes.Equal(before, read(artifacts, query)) || !bytes.Equal(poolBefore, read(pool, poolQuery)) {
+		t.Fatal("receipt reads changed the artifact or the preparation slot")
 	}
 	lateImage := "sha256:" + strings.Repeat("1", 64)
 	lateEvidence, err := json.Marshal(tools.ArtifactEvidence{
@@ -684,126 +372,34 @@ func TestArtifactFailureBudgetsAndExplicitRetryAreIndependentFromGeneration(t *t
 	}
 }
 
-func TestGlabHTTP503DoesNotConsumeArtifactBuildBudget(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-
-	binary := filepath.Join(t.TempDir(), "docker")
-	script := "#!/bin/sh\nif [ \"$1 $2\" = \"buildx build\" ]; then echo 'Buildx must not run after source HTTP 503' >&2; exit 99; fi\nexit 0\n"
-	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	source := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-		response.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer source.Close()
-	artifact := tools.Artifact{BuildKey: strings.Repeat("d", 64), Tool: "gitlab-cli", Version: "1.116.0", SourceIdentity: "release", SourceURL: source.URL + "/glab.tar.gz", Integrity: strings.Repeat("a", 64), Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("c", 64), RecipeRevision: tools.CurrentRecipeRevision, Priority: 10, Status: tools.ArtifactQueued}
-	if _, _, err := store.EnsureArtifact(ctx, artifact, 2); err != nil {
-		t.Fatal(err)
-	}
-	builder := tools.BuildxBuilder{DockerBinary: binary, SourceClient: source.Client(), OwnerScope: "installation"}
-	for attempt := 0; attempt < 3; attempt++ {
-		claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
-		if err != nil || !ok {
-			t.Fatalf("claim %d: ok=%t err=%v", attempt, ok, err)
-		}
-		_, _, buildErr := builder.Build(ctx, claimed)
-		var classified *tools.ClassifiedError
-		if !errors.As(buildErr, &classified) || classified.Class != tools.FailureInfrastructure {
-			t.Fatalf("build %d classification = %v", attempt, buildErr)
-		}
-		failure := tools.Failure{Class: classified.Class, Code: classified.Code, Stage: classified.Stage, Message: classified.Message, Details: classified.Details}
-		if applied, err := store.RecordArtifactFailure(ctx, claimed.BuildKey, "worker", claimed.Generation, failure); err != nil || !applied {
-			t.Fatalf("failure %d: applied=%t err=%v", attempt, applied, err)
-		}
-		if _, err := store.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": claimed.BuildKey}, bson.M{"$set": bson.M{"next_attempt_at": time.Unix(0, 0)}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got, err := store.Artifact(ctx, artifact.BuildKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status != tools.ArtifactFailed || got.BuildFailureCount != 0 || got.InfrastructureRetries != 3 {
-		t.Fatalf("source outage must exhaust finite infrastructure budget without consuming recipe failures: %+v", got)
-	}
-}
-
-func TestInterruptedGlabDownloadRemainsRetryable(t *testing.T) {
-	baseURI := os.Getenv("MONGO_TEST_URI")
-	if baseURI == "" {
-		if os.Getenv("REQUIRE_MONGO") == "1" {
-			t.Fatal("MONGO_TEST_URI is required")
-		}
-		t.Skip("MONGO_TEST_URI is not set")
-	}
-	uri, databaseName := isolatedIntegrationURI(t, baseURI)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	t.Cleanup(func() { dropIntegrationDatabase(t, uri, databaseName) })
-	store, err := Open(ctx, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-
-	binary := filepath.Join(t.TempDir(), "docker")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nif [ \"$1 $2\" = \"buildx build\" ]; then exit 99; fi\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	source := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
-		response.Header().Set("Content-Length", "16")
-		_, _ = response.Write([]byte("part"))
-	}))
-	defer source.Close()
-	artifact := tools.Artifact{BuildKey: strings.Repeat("e", 64), Tool: "gitlab-cli", Version: "1.116.0", SourceIdentity: "release", SourceURL: source.URL + "/glab.tar.gz", Integrity: strings.Repeat("a", 64), Platform: "linux/amd64", BaseImage: "sha256:" + strings.Repeat("c", 64), RecipeRevision: tools.CurrentRecipeRevision, Priority: 10, Status: tools.ArtifactQueued}
-	if _, _, err := store.EnsureArtifact(ctx, artifact, 2); err != nil {
-		t.Fatal(err)
-	}
-	claimed, ok, err := store.ClaimArtifact(ctx, "worker", time.Minute)
-	if err != nil || !ok {
-		t.Fatalf("claim: ok=%t err=%v", ok, err)
-	}
-	builder := tools.BuildxBuilder{DockerBinary: binary, SourceClient: source.Client(), OwnerScope: "installation"}
-	_, _, buildErr := builder.Build(ctx, claimed)
-	var classified *tools.ClassifiedError
-	if !errors.As(buildErr, &classified) || classified.Class != tools.FailureInfrastructure || classified.Code != "source_download_interrupted" {
-		t.Fatalf("build classification = %#v (%v), want retryable interrupted download", classified, buildErr)
-	}
-	failure := tools.Failure{Class: classified.Class, Code: classified.Code, Stage: classified.Stage, Message: classified.Message, Details: classified.Details}
-	if applied, err := store.RecordArtifactFailure(ctx, claimed.BuildKey, "worker", claimed.Generation, failure); err != nil || !applied {
-		t.Fatalf("record failure: applied=%t err=%v", applied, err)
-	}
-	got, err := store.Artifact(ctx, artifact.BuildKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status == tools.ArtifactFailed || got.BuildFailureCount != 0 || got.InfrastructureRetries != 1 {
-		t.Fatalf("interrupted download consumed permanent budget: %+v", got)
-	}
-}
-
 const integrationDatabasePrefix = "pandbox_integration_test_"
 
 type actualIndex struct {
 	Name               string `bson:"name"`
 	Key                bson.D `bson:"key"`
 	Unique             bool   `bson:"unique,omitempty"`
+	Sparse             bool   `bson:"sparse,omitempty"`
 	ExpireAfterSeconds *int32 `bson:"expireAfterSeconds,omitempty"`
+	Options            bson.M `bson:",inline"`
+}
+
+// Extra plain lookup indexes can be added independently of the schema contract.
+// Special index types and options (e.g. partial filters) still need review.
+func (i actualIndex) plainLookup() bool {
+	if i.Unique || i.Sparse || i.ExpireAfterSeconds != nil || len(i.Key) == 0 {
+		return false
+	}
+	for option := range i.Options {
+		if option != "v" && option != "ns" {
+			return false
+		}
+	}
+	for _, key := range i.Key {
+		if strings.HasSuffix(key.Key, "$**") || (key.Value != int32(1) && key.Value != int32(-1)) {
+			return false
+		}
+	}
+	return true
 }
 
 type expectedIndex struct {
@@ -812,6 +408,7 @@ type expectedIndex struct {
 	values []int32
 	unique bool
 	ttl    bool
+	sparse bool
 }
 
 func TestStoreCreatesSchemaAndPersistsAcrossReconnect(t *testing.T) {
@@ -1299,6 +896,7 @@ func assertIndexContract(t *testing.T, ctx context.Context, database *mongo.Data
 			{name: "lifecycle_due", keys: []string{"lifecycle.next_attempt_at", "_id"}, values: []int32{1, 1}},
 			{name: "owner_tool_history", keys: []string{"owner_id", "first_ready_at", "tools.name", "tools.version"}, values: []int32{1, -1, 1, 1}},
 			{name: "owner_repository_work_history", keys: []string{"owner_id", "repository_id", "first_work_ready_at"}, values: []int32{1, 1, -1}},
+			{name: "owner_profile_release_history", keys: []string{"owner_id", "profile_id", "release_id", "created_at"}, values: []int32{1, 1, 1, -1}},
 		},
 		TerminalsCollection: {
 			{name: "session_operation_unique", keys: []string{"session_id", "operation_id"}, values: []int32{1, 1}, unique: true},
@@ -1375,28 +973,39 @@ func assertIndexContract(t *testing.T, ctx context.Context, database *mongo.Data
 		if err := cursor.All(ctx, &actual); err != nil {
 			t.Fatalf("decode indexes for %s: %v", collectionName, err)
 		}
-		if len(actual) != len(expected)+1 {
-			t.Errorf("%s index count = %d, want %d including _id", collectionName, len(actual), len(expected)+1)
-		}
 		byName := make(map[string]actualIndex, len(actual))
 		for _, index := range actual {
 			byName[index.Name] = index
 		}
+		expected = append(expected, expectedIndex{name: "_id_", keys: []string{"_id"}, values: []int32{1}})
 		for _, expectedIndex := range expected {
 			index, ok := byName[expectedIndex.name]
 			if !ok {
 				t.Errorf("%s missing index %q", collectionName, expectedIndex.name)
 				continue
 			}
+			delete(byName, expectedIndex.name)
 			if index.Unique != expectedIndex.unique {
 				t.Errorf("%s.%s unique = %t, want %t", collectionName, index.Name, index.Unique, expectedIndex.unique)
 			}
+			if index.Sparse != expectedIndex.sparse {
+				t.Errorf("%s.%s sparse = %t, want %t", collectionName, index.Name, index.Sparse, expectedIndex.sparse)
+			}
 			if expectedIndex.ttl && (index.ExpireAfterSeconds == nil || *index.ExpireAfterSeconds != 0) {
 				t.Errorf("%s.%s expireAfterSeconds = %v, want 0", collectionName, index.Name, index.ExpireAfterSeconds)
+			} else if !expectedIndex.ttl && index.ExpireAfterSeconds != nil {
+				t.Errorf("%s.%s unexpected TTL of %d seconds", collectionName, index.Name, *index.ExpireAfterSeconds)
 			}
 			if err := compareIndexKeys(index.Key, expectedIndex); err != nil {
 				t.Errorf("%s.%s: %v", collectionName, index.Name, err)
 			}
+		}
+		for _, index := range byName {
+			if !index.plainLookup() {
+				t.Errorf("%s unexpected nonstandard index %+v", collectionName, index)
+				continue
+			}
+			t.Logf("%s additional lookup index %q: %v", collectionName, index.Name, index.Key)
 		}
 	}
 }

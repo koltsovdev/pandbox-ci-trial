@@ -24,7 +24,7 @@ const (
 	richBlockLimit    = 500
 	richDepthLimit    = 16
 	richColumnLimit   = 20
-	richChromeBlocks  = 2    // Optional author and footer.
+	richChromeBlocks  = 3    // Optional author, footer and recovery notice.
 	richChromeBytes   = 4096 // Markup, escaped labels and an optional timestamp.
 	thinkingTextLimit = 4000
 	maxMarkdownBytes  = 64 << 10
@@ -48,13 +48,10 @@ func (b agentTextBody) append(next agentTextBody) agentTextBody {
 	const separator = "\n\n"
 	entities := make([]agentTextEntity, 0, len(b.entities)+len(next.entities))
 	entities = append(entities, b.entities...)
-	for _, entity := range next.entities {
-		entity.Offset += b.width + len(separator)
-		entities = append(entities, entity)
-	}
 	return agentTextBody{
 		rich: b.rich + next.rich, plain: b.plain + separator + next.plain,
-		entities: entities, width: b.width + len(separator) + next.width, blocks: b.blocks + next.blocks,
+		entities: appendShiftedEntities(entities, next.entities, b.width+len(separator)),
+		width:    b.width + len(separator) + next.width, blocks: b.blocks + next.blocks,
 	}
 }
 
@@ -65,9 +62,32 @@ func (b agentTextBody) fits(width int) bool {
 // agentTextRender is the full replaceable body, including any trusted author and
 // activity footer. Both formats derive from the same Markdown parse.
 type agentTextRender struct {
-	rich     string
-	plain    string
-	entities []agentTextEntity
+	possibleDuplicate bool
+	rich              string
+	plain             string
+	entities          []agentTextEntity
+}
+
+const (
+	possibleDuplicateNotice = "Possible duplicate"
+	possibleDuplicatePrefix = possibleDuplicateNotice + "\n\n"
+	deliveryTextLimit       = textLimit - len(possibleDuplicatePrefix)
+)
+
+func (content agentTextRender) markPossibleDuplicate() agentTextRender {
+	content.possibleDuplicate = true
+	content.rich = "<p>" + possibleDuplicateNotice + "</p>" + content.rich
+	content.plain = possibleDuplicatePrefix + content.plain
+	content.entities = shiftDuplicateEntities(content.entities)
+	return content
+}
+
+func shiftDuplicateEntities(entities []agentTextEntity) []agentTextEntity {
+	shifted := slices.Clone(entities)
+	for i := range shifted {
+		shifted[i].Offset += len(possibleDuplicatePrefix)
+	}
+	return shifted
 }
 
 type agentTextEntity struct {
@@ -78,7 +98,15 @@ type agentTextEntity struct {
 	Language string `json:"language,omitempty"`
 }
 
-func composeAgentText(body agentTextBody, author, footer string, startedAt time.Time) agentTextRender {
+func appendShiftedEntities(dst, src []agentTextEntity, offset int) []agentTextEntity {
+	for _, entity := range src {
+		entity.Offset += offset
+		dst = append(dst, entity)
+	}
+	return dst
+}
+
+func composeAgentText(body agentTextBody, author string, footer agentTextBody, startedAt time.Time) agentTextRender {
 	rich := body.rich
 	plain := body.plain
 	entities := append([]agentTextEntity(nil), body.entities...)
@@ -92,15 +120,17 @@ func composeAgentText(body agentTextBody, author, footer string, startedAt time.
 		rich = "<p><b>" + html.EscapeString(author) + "</b></p>" + rich
 		plain = prefix + plain
 	}
-	if footer = cardPlainText.Replace(strings.TrimSpace(footer)); footer != "" {
-		richFooter := richTextWithBreaks(footer)
+	if footer.width != 0 {
+		richFooter, plainFooter := footer.rich, footer.plain
 		if !startedAt.IsZero() {
 			richFooter += fmt.Sprintf(" · <tg-time unix=\"%d\" format=\"r\">started</tg-time>", startedAt.Unix())
 			// Keep the fallback readable on servers without relative date entities.
-			footer += " · started " + startedAt.UTC().Format("15:04 UTC")
+			plainFooter += " · started " + startedAt.UTC().Format("15:04 UTC")
 		}
 		rich += "<p>" + richFooter + "</p>"
-		plain += "\n\n" + footer
+		plain += "\n\n"
+		entities = appendShiftedEntities(entities, footer.entities, textWidth(plain))
+		plain += plainFooter
 	}
 	return agentTextRender{rich: rich, plain: plain, entities: entities}
 }
@@ -109,8 +139,33 @@ func richTextWithBreaks(value string) string {
 	return strings.ReplaceAll(html.EscapeString(value), "\n", "<br>")
 }
 
+func (r *agentBlockRenderer) writeBold(value string) {
+	start := r.width
+	r.open("b")
+	r.writeText(value)
+	r.close("b")
+	r.addStyle("bold", "", start, r.width)
+}
+
 func plainAgentText(value string) agentTextBody {
 	return plainAgentBody(cardPlainText.Replace(value))
+}
+
+// titleAgentText is a card title: one bold line in both payload forms.
+func titleAgentText(value string) agentTextBody {
+	return titledAgentBody(cardPlainText.Replace(value), "")
+}
+
+// titledAgentBody is a plain paragraph whose leading title is bold. Both
+// parts are already plain card text.
+func titledAgentBody(title, rest string) agentTextBody {
+	body := plainAgentBody(title + rest)
+	if body.width == 0 || strings.TrimSpace(title) == "" {
+		return body
+	}
+	body.rich = "<p><b>" + richTextWithBreaks(title) + "</b>" + richTextWithBreaks(rest) + "</p>"
+	body.entities = []agentTextEntity{{Type: "bold", Length: textWidth(title)}}
+	return body
 }
 
 func plainAgentBody(value string) agentTextBody {

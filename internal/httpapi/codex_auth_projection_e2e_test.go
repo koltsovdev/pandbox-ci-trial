@@ -724,10 +724,11 @@ func runSavedCodexOwnerRecoveryE2E(t *testing.T, ctx context.Context, store *mon
 	var service *integrations.Service
 	var workspace *workspaceDomain.Manager
 	var apiService atomic.Pointer[integrations.Service]
+	loginCatalog := seedMountedCodexE2E(t, ctx, installation, baseImage, codexImage)
 	start := func(generation int64) {
 		t.Helper()
 		var e error
-		service, e = integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, boundary, e2eLocalToolCatalog{Base: e2eLocalImage(t, ctx, baseImage), Bundle: e2eLocalImage(t, ctx, codexImage)}, slog.Default())
+		service, e = integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, boundary, loginCatalog, slog.Default())
 		if e != nil {
 			t.Fatal(e)
 		}

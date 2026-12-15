@@ -39,7 +39,7 @@ func (s *Service) recoverCloseOperations(ctx context.Context) {
 func (s *Service) recoverTabClose(ctx context.Context, op CloseOperation) {
 	bounded, cancel := context.WithTimeout(ctx, closeRecoveryTimeout)
 	defer cancel()
-	request := closeRequest{op.OwnerID, op.SessionID, op.TerminalID, op.Key, op.Force}
+	request := closeRequest{ownerID: op.OwnerID, sessionID: op.SessionID, terminalID: op.TerminalID, key: op.Key, force: op.Force}
 	if _, err := s.closeWorkspace(bounded, request); err != nil && ctx.Err() == nil {
 		s.logPendingClose(op, err)
 	}

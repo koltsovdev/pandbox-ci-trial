@@ -10,27 +10,41 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 from release_build import bounded_file, write_new
 from release_ci import NoRedirect
 from release_crypto import approved_anchor
-from release_host import PORT, PROJECT, host_engine, route_assets
-from release_payload import sha256
+from release_host import CONTEXT, PORT, PROJECT, acceptance_phase, host_engine, registry_blocked, route_assets
+from release_oci_layout import sha256
 import public_release as release
+import service_profile_smoke as service_smoke
 
 
-BASELINE_VERSION = "v0.1.0"
-BASELINE_SOURCE = "0980f33c557973006fd58573bbb4ef5f0bac5312"
+BASELINE_VERSION = "v0.1.1"
+BASELINE_SOURCE = "14f2fa349017aafff25c63a63725fb82b0f1b97f"
 BASELINE = {
     "install.py": "b32c24690aeaf7529510e2a0e001c386bf11d24647e161cadf2bcc01302bf127",
-    "release-manifest.json": "af712b7fd4f954233c13a658f55f0ccf2dbdbf0df7afece20004a8937ba2a9b4",
-    "release-manifest.signatures.json": "e5fe93cd2e1b3194e103391afc61566c3030c8ea53871da1da015bde076ad7cd",
-    "pandbox-v0.1.0-linux-arm64.tar.gz": "4a9d439008281b42a8543949208aabae36d8a0c256fdb585a7154fe08714d6e1",
+    "release-manifest.json": "cd7eafbf9c156fb16ec241a123ffe8647ddb8626124c3371960e0529f0cc42bf",
+    "release-manifest.signatures.json": "512c0a668028cc748c1efc2ef6f4ee600b1e254281372a4ac3bd10cd3b98caa5",
+    "pandbox-v0.1.1-linux-arm64.tar.gz": "4dca7a81c71e98d69d9acd902b6159ff7b0c22ecbf1564c212c4cc21d8e5ea09",
 }
 ASSET_PATH = "/koltsovdev/pandbox/releases/download"
+# The cold pull: a MongoDB other than the installation's own 7.0.30.
+COLD_MONGO = "7.0.29"
+# The registry outage: a Redis no other step pulls, and its guard.
+OUTAGE_REDIS = "7.4.5"
+GUARD_BUSYBOX = "1.37.0"
 
 
 class Browser:
     def __init__(self, engine):
         self.engine = engine
         self.origin = f"http://127.0.0.1:{PORT}"
-        self.client = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.cookies = http.cookiejar.CookieJar()
+        self.client = build_opener(ProxyHandler({}), NoRedirect(), HTTPCookieProcessor(self.cookies))
+
+    def api(self):
+        """The owner's session for the public API, as service_profile_smoke reads it."""
+        cookie = "; ".join(f"{item.name}={item.value}" for item in self.cookies)
+        if not cookie:
+            raise ValueError("release acceptance has no owner session for the API")
+        return service_smoke.API(self.origin, cookie, opener=build_opener(ProxyHandler({}), service_smoke.RefuseRedirects))
 
     def request(self, path, payload=None):
         data = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -62,8 +76,9 @@ def local_json(path):
     return json.loads(bounded_file(path, 4 * 1024 * 1024))
 
 
-def asset_routes(version, assets):
-    return {f"{ASSET_PATH}/{version}/{name}": data for name, data in assets.items()}
+def asset_routes(version, assets, selected):
+    names = (release.MANIFEST_NAME, release.SIGNATURES_NAME, selected.archive_name)
+    return {f"{ASSET_PATH}/{version}/{name}": assets[name] for name in names}
 
 
 def staged_candidate(signed, platform):
@@ -82,11 +97,11 @@ def archived_baseline(work):
         release.download_release_file(BASELINE_VERSION, path, release.MAX_ARCHIVE_BYTES)
         assets[name] = bounded_file(path, release.MAX_ARCHIVE_BYTES)
         if sha256(assets[name]) != digest:
-            raise ValueError("the archived v0.1.0 acceptance asset changed")
+            raise ValueError(f"the archived {BASELINE_VERSION} acceptance asset changed")
     selected = release.verify_manifest(assets[release.MANIFEST_NAME], assets[release.SIGNATURES_NAME],
                                        [approved_anchor()], BASELINE_VERSION, "linux/arm64")
     if selected.source_sha != BASELINE_SOURCE:
-        raise ValueError("the baseline manifest does not identify the published v0.1.0")
+        raise ValueError(f"the baseline manifest does not identify the published {BASELINE_VERSION}")
     release.verify_archive(selected, destination / selected.archive_name)
     return assets, selected
 
@@ -129,33 +144,75 @@ def assert_release(engine, state, platform, selected, assets):
     return receipt, current
 
 
-def clean_install(engine, work, state, version, bootstrap):
-    path = work / "install.py"
-    write_new(path, bootstrap)
-    result = engine.install(path, "--owner", "fixture-owner", "--project-name", PROJECT,
-                            "--port", str(PORT), "--state-dir", str(state), "--version", version)
-    match = re.search(rb"^Temporary password: (\S+)$", result.stdout, re.MULTILINE)
-    if match is None or (state / "public/install.py").read_bytes() != bootstrap:
-        raise ValueError("installer did not retain the exact bootstrap and owner handoff")
+def clean_install(engine, work, state, version, bootstrap, *, quota_reserve, asset_route=None):
+    with acceptance_phase("installer"):
+        path = work / "install.py"
+        write_new(path, bootstrap)
+        result = engine.install(path, "--owner", "fixture-owner", "--project-name", PROJECT,
+                                "--port", str(PORT), "--state-dir", str(state), "--version", version,
+                                clean_state=state, quota_reserve=quota_reserve, asset_route=asset_route)
+    with acceptance_phase("owner_handoff"):
+        match = re.search(rb"^Temporary password: (\S+)$", result.stdout, re.MULTILINE)
+        if match is None or (state / "public/install.py").read_bytes() != bootstrap:
+            raise ValueError("installer did not retain the exact bootstrap and owner handoff")
     browser = Browser(engine)
-    browser.login(match[1].decode("utf-8"), "set_password")
-    password = "release acceptance " + os.urandom(20).hex()
-    configured = browser.request("/api/v1/auth/password", {"password": password, "confirmation": password})
-    if configured.get("next_action") != "authenticated":
-        raise ValueError("release acceptance did not complete owner setup")
-    browser.prove_no_live_login()
-    return browser, browser.owner(), password
+    with acceptance_phase("owner_login"):
+        browser.login(match[1].decode("utf-8"), "set_password")
+    with acceptance_phase("owner_password_setup"):
+        password = "release acceptance " + os.urandom(20).hex()
+        configured = browser.request("/api/v1/auth/password", {"password": password, "confirmation": password})
+        if configured.get("next_action") != "authenticated":
+            raise ValueError("release acceptance did not complete owner setup")
+    with acceptance_phase("integrations"):
+        browser.prove_no_live_login()
+    with acceptance_phase("owner_identity"):
+        return browser, browser.owner(), password
 
 
-def smoke(signed, platform):
-    assets, selected = staged_candidate(signed, platform)
-    with host_engine(platform) as (engine, engine_id, work):
+def service_proofs(engine, browser, *, log=print):
+    """On this run's own Engine: a cold service pull, then a registry outage.
+
+    The cold pull opens a sandbox of a tool-less profile only after the
+    Worker, without credentials, has downloaded the absent image. The outage
+    blocks Docker Hub for the Engine, sees the Worker's own failure for the
+    Redis digest and a sandbox open without Redis, then restores the registry
+    and answers PING after Retry in the same sandbox.
+
+    Each proof fails with its own acceptance code, service_cold_pull or
+    service_outage, not the code of the enclosing host_engine phase.
+    """
+    api = browser.api()
+    reader = service_smoke.DockerEngine(context=CONTEXT, env=engine.environment)
+    report = lambda line: log(line, flush=True)
+    with acceptance_phase("service_cold_pull"):
+        mongo = service_smoke.hub_image("mongo", COLD_MONGO)
+        if not service_smoke.run(api, service="mongo", version=COLD_MONGO, expect_image=mongo, await_worker_image=True,
+                                 engine=reader, cold_project=PROJECT, deadline=engine.deadline, log=report):
+            raise ValueError("the cold service pull did not pass")
+    with acceptance_phase("service_outage"):
+        redis = service_smoke.hub_image("redis", OUTAGE_REDIS)
+        guard = service_smoke.hub_image("busybox", GUARD_BUSYBOX)
+        if not service_smoke.run_outage(api, engine=reader, blocked=lambda: registry_blocked(engine, guard), version=OUTAGE_REDIS,
+                                        expect_image=redis, deadline=engine.deadline, log=report):
+            raise ValueError("the service registry outage did not pass")
+
+
+def smoke(signed, platform, *, diagnostics=None):
+    with acceptance_phase("signed_candidate"):
+        assets, selected = staged_candidate(signed, platform)
+    with acceptance_phase("host_engine"), host_engine(platform, diagnostics=diagnostics) as (engine, engine_id, work):
         state = work / "state"
-        with route_assets(engine, work, asset_routes(signed.tag.version, assets)):
-            clean_install(engine, work, state, signed.tag.version, assets["install.py"])
+        routes = asset_routes(signed.tag.version, assets, selected)
+        with acceptance_phase("loopback_assets"), route_assets(engine, work, routes) as asset_route:
+            # The candidate prepares its first Default from the tool
+            # selections it ships, with no version lookup on the GitHub API.
+            browser, _, _ = clean_install(engine, work, state, signed.tag.version, assets["install.py"],
+                                          quota_reserve=None, asset_route=asset_route)
+        with acceptance_phase("deployment_identity"):
             assert_release(engine, state, platform, selected, assets)
+        service_proofs(engine, browser)
         return {"schema": 1, "platform": platform, "engine_id": engine_id, "clean": True,
-                "anonymous_ghcr": True, "result": "pass"}
+                "anonymous_ghcr": True, "service_cold_pull": True, "service_outage": True, "result": "pass"}
 
 
 def mongo(engine):
@@ -184,12 +241,22 @@ def markers(engine, container):
 
 def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, selected_b):
     platform = "linux/arm64"
-    browser, owner_id, password = clean_install(engine, work, state, BASELINE_VERSION, assets_a["install.py"])
+    # The archived release looks up Default's versions on the GitHub API: wait
+    # for anonymous core quota, keeping time for the remaining calls.
+    browser, owner_id, password = clean_install(
+        engine, work, state, BASELINE_VERSION, assets_a["install.py"], quota_reserve=1100,
+    )
     receipt_a, current_a = assert_release(engine, state, platform, selected_a, assets_a)
     container_a, volume_a = mongo(engine)
     insert(engine, container_a, "before-cutoff")
     saved = state / "public/install.py"
-    engine.install(saved, "update", "--version", signed.tag.version, "--state-dir", str(state))
+    routes = asset_routes(signed.tag.version, assets_b, selected_b)
+    # No quota wait: neither the saved launcher's update nor the checks below
+    # wait for Default. The upgraded Default is left to ordinary discovery.
+    with acceptance_phase("loopback_assets"), route_assets(engine, work, routes) as asset_route:
+        engine.install(saved, "update", "--version", signed.tag.version, "--state-dir", str(state),
+                       worker=running_image(engine, "tool-worker")["Id"], quota_reserve=None,
+                       asset_route=asset_route)
     receipt_b, current_b = assert_release(engine, state, platform, selected_b, assets_b)
     container_b, volume_b = mongo(engine)
     if (receipt_b["update"]["phase"] != "committed" or receipt_b["update"]["candidate_start_dispatched"] is not True
@@ -210,7 +277,9 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
             or parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0):
         raise ValueError("the sealed backup did not bind the installation and UTC cutoff")
     args = ("restore", "--backup", str(backup), "--state-dir", str(state))
-    refused = engine.install(saved, *args, success=False)
+    worker = running_image(engine, "tool-worker")["Id"]
+    # Restore uses the installed, verified archive and local pinned images.
+    refused = engine.install(saved, *args, success=False, worker=worker, quota_reserve=None)
     lines = refused.stderr.splitlines()
     reason = f"Pandbox public operation refused: restore loses records written after {cutoff}. Confirm by repeating: "
     if (b"Pandbox public operation stage: restore_backup_verification" not in lines
@@ -218,7 +287,7 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
         raise ValueError("restore did not refuse for the sealed data-loss cutoff")
     if markers(engine, container_b) != ["after-cutoff", "before-cutoff"]:
         raise ValueError("refused restore changed the running candidate data")
-    engine.install(saved, *args, "--confirm-loss-after", cutoff)
+    engine.install(saved, *args, "--confirm-loss-after", cutoff, worker=worker, quota_reserve=None)
     receipt, current = assert_release(engine, state, platform, selected_a, assets_a)
     restored, restored_volume = mongo(engine)
     browser.login(password)
@@ -229,13 +298,14 @@ def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, 
         raise ValueError("the real restore failed to recover the exact baseline and cutoff data")
 
 
-def restore(signed):
+def restore(signed, *, diagnostics=None):
     platform = "linux/arm64"
-    assets_b, selected_b = staged_candidate(signed, platform)
-    with host_engine(platform) as (engine, engine_id, work):
-        assets_a, selected_a = archived_baseline(work)
-        routes = asset_routes(BASELINE_VERSION, assets_a) | asset_routes(signed.tag.version, assets_b)
-        with route_assets(engine, work, routes):
+    with acceptance_phase("signed_candidate"):
+        assets_b, selected_b = staged_candidate(signed, platform)
+    with acceptance_phase("host_engine"), host_engine(platform, diagnostics=diagnostics) as (engine, engine_id, work):
+        with acceptance_phase("archived_baseline"):
+            assets_a, selected_a = archived_baseline(work)
+        with acceptance_phase("update_restore"):
             update_restore(engine, work, work / "state", signed, assets_a, selected_a, assets_b, selected_b)
         return {"schema": 1, "platform": platform, "engine_id": engine_id, "result": "pass",
                 "baseline_version": BASELINE_VERSION, "baseline_source": BASELINE_SOURCE,

@@ -44,6 +44,7 @@ var catalog = []Agent{
 		ObserverCapability: "codex_app_server_observer_v1", Label: "Codex",
 		Models: []Model{
 			{"gpt-6.1-sol", "GPT-6.1 Sol", true},
+			{"gpt-6.3-astra", "GPT-6.3 Astra", true},
 			{"gpt-6.2-astra", "GPT-6.2 Astra", true},
 			{"gpt-6.2-sol", "GPT-6.2 Sol", true},
 			{"gpt-6-astra", "GPT-6 Astra", true},

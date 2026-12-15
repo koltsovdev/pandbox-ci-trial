@@ -8,7 +8,11 @@ afterEach(cleanup);
 
 describe("profile editor preparation status", () => {
   it.each([
-    ["preparing", { state: "running", stage: "building" }, "Building environment"],
+    ["preparing", { state: "running", stage: "building", solving: true }, "Building environment"],
+    ["preparing", { state: "running", stage: "building", solving: false }, "Preparing environment"],
+    ["preparing", { state: "queued", stage: "sandbox_confirmation" }, "Waiting for sandbox confirmation"],
+    ["preparing", { state: "running", stage: "verifying" }, "Verifying tools"],
+    ["preparing", { state: "queued", stage: "service_images" }, "Preparing service images"],
     ["ready", undefined, "Environment ready"],
   ])("preserves the %s stage without a queue", (status, preparation, label) => {
     const profile = { status, preparation } as EnvironmentProfile;
