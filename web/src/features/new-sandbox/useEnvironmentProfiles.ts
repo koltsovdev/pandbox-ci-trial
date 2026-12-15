@@ -1,5 +1,5 @@
 import { profileDefinitionChanged, saveProfileDefinition, saveProfileAssignments, type ProfileDraft } from "./profileSave";
-import type { Editor } from "./ProfileEditor";
+import { startEditor, type Editor } from "./ProfileEditor";
 import type { APIConnectionList } from "../api-connections/ProfileAPIConnections";
 import { preparationIsOlder, mergeProfileProjection } from "./profileOrdering";
 import { subscribeProfiles, publishProfile, removeProfile, invalidateProfileReads } from "./profileSource";
@@ -120,9 +120,11 @@ export function useEnvironmentProfiles(
   };
   const saveDraft = async (draft: ProfileDraft, onSaved?: (profile: EnvironmentProfile) => void) => {
     if (removing.current) throw new Error("Profile deletion is already in progress.");
+    let created: EnvironmentProfile | undefined;
     try {
       let profile = await saveProfileDefinition(draft);
       if (profileDefinitionChanged(draft)) {
+        if (!draft.base) created = profile;
         publish(profile);
         // Keep the reviewed assignment revision until its independent CAS succeeds.
         onSaved?.({...profile, api_connection_ids: draft.base?.api_connection_ids ?? [], api_connections_revision: draft.base?.api_connections_revision ?? 0});
@@ -134,25 +136,27 @@ export function useEnvironmentProfiles(
       }
       return assigned;
     } catch (reason) {
-      await saveFailure(reason);
+      await saveFailure(reason, created && `${created.name} was created, but its API connections were not saved: `);
       throw reason;
     }
   };
-  const saveFailure = async (reason: unknown) => {
+  const saveFailure = async (reason: unknown, context = "") => {
     if (reason instanceof APIError && reason.code === "api_connection_conflict") {
       try {
         const snapshot = await api.environmentProfiles();
         for (const profile of snapshot.profiles) publishProfile(profile);
       } catch { /* Retain the draft if current assignments cannot be read. */ }
     }
-    setError(reason instanceof APIError && ["profile_revision_conflict", "profile_not_found"].includes(reason.code ?? "")
-      ? "Profile changed or was archived in another browser. Reload it before saving your draft." : message(reason));
+    setError(context + (reason instanceof APIError && ["profile_revision_conflict", "profile_not_found"].includes(reason.code ?? "")
+      ? "Profile changed or was archived in another browser. Reload it before saving your draft." : message(reason)));
   };
   const save = (base: EnvironmentProfile | null, name: string, definition: EnvironmentDefinition) => saveDraft({base, name, definition});
   const saveEditor = (editor: Editor, list: APIConnectionList, onChange: (update: (current: Editor | null) => Editor | null) => void) => {
     // An unloaded list cannot tell deleted IDs apart, so the assignment write waits for it.
     const ids = list.phase === "ready" ? editor.apiConnectionIDs.filter(id => list.connections.some(connection => connection.id === id)) : undefined;
-    return saveDraft({...editor, ids}, profile => onChange(current => current && ({...current, base: profile})));
+    // A created profile is edited from then on, so a failed assignment is retried alone.
+    return saveDraft({...editor, ids}, profile => onChange(current => current && (current.base ? {...current, base: profile}
+      : {...startEditor(profile, true), apiConnectionIDs: current.apiConnectionIDs, created: true})));
   };
   const completeArchive = (id: string, available = profiles) => {
     pendingArchive.current = null;

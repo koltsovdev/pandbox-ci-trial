@@ -308,9 +308,11 @@ func (readyProfileRepository) EnvironmentProfile(_ context.Context, _, id string
 	if id != environment.DefaultProfileID {
 		return environment.Profile{}, environment.ErrProfileNotFound
 	}
-	resolution := environment.Resolution{WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, Platform: "linux/amd64", Tools: []environment.Tool{}, Services: []environment.Service{}}
+	resolution := environment.Resolution{WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, Platform: "linux/amd64", BuildContract: environment.LegacyWorkspaceBuildContract, Tools: []environment.Tool{}, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	return environment.Profile{ID: id, Revision: 1, Status: "ready", Desired: &resolution, Ready: &resolution}, nil
+	profile := environment.Profile{ID: id, Revision: 1, Status: "ready", Desired: &resolution, Ready: &resolution}
+	profile.PublishedDefinition = profile.Definition.PublicationDefinition()
+	return profile, nil
 }
 
 func (*sandboxLimitRepository) SessionByID(context.Context, string) (session.Record, error) {

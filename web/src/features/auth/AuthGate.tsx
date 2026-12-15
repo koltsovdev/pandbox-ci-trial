@@ -8,6 +8,7 @@ import { Field } from '../../ui/Field'
 import { Input } from '../../ui/Input'
 import { advanceAuthContext, api, APIError, Owner } from '../../api'
 
+import { voiceDrafts } from "../voice/voiceDrafts"
 import { cancelAuthAttempt, retireAuthAttempt } from './authAttempt'
 import { readCurrentSession as readSession, publishSessionLost, type CurrentSession } from './sessionCheck'
 import { useAuthGateState } from './useAuthGateState'
@@ -198,7 +199,11 @@ export function AuthGate({ children }: { children: (owner: Owner, controls: Auth
     mfaConfirmation.current = { challengeID: -1, confirmed: false }
     setScreen('signing-out')
     try { await api.logout() }
-    finally { authPhase.current = 'anonymous'; setOwner(null); setAuthState(null); setUsername(''); clearSecrets(); setScreen('login') }
+    finally {
+      try { await voiceDrafts.clear() }
+      catch { setError('The browser could not delete saved recordings. Clear Pandbox site data to remove them.') }
+      authPhase.current = 'anonymous'; setOwner(null); setAuthState(null); setUsername(''); clearSecrets(); setScreen('login')
+    }
   }
   const controls: AuthControls = { logout, secureAccount: () => { setEnrollmentReturn('app'); clearSecrets(); startEnrollment() }, disableMFA: () => { clearSecrets(); startDisable() }, regenerateRecoveryCodes: () => { void regenerateRecoveryCodes() }, mfaOperationBusy, mfaOperationError, requestFresh: (action, onCancel, policy) => openFreshChallenge('custom', action, onCancel, policy), resumeAfterMFA: (action, onCancel) => {
     if (authPhase.current !== 'active' || pendingFreshAction.current) { onCancel(); return }
@@ -461,7 +466,7 @@ function AuthShell({ title, subtitle, centered = false, keepFocus = false, autoF
   const focusTrap = useFocusTrap(keepFocus)
   return (
     <main ref={focusTrap} className={`auth-shell${centered ? ' centered' : ''}`} aria-labelledby={title ? titleId : undefined}>
-      <p className="eyebrow">Pandbox</p>
+      <p className="eyebrow"><span className="brand-mark" aria-hidden="true" />Pandbox</p>
       {title && <h1 id={titleId} tabIndex={keepFocus ? -1 : undefined} data-autofocus={(keepFocus && autoFocusHeading) || undefined}>{title}</h1>}
       {subtitle && <p>{subtitle}</p>}
       {children}

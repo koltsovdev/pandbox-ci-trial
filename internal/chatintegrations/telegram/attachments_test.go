@@ -148,8 +148,8 @@ func TestTelegramAlbumKeepsCaptionAndGoodFilesAfterPerFileRefusal(t *testing.T) 
 		}
 		if len(f.posted) != 2 || f.posted[0].Reply == nil || f.posted[1].Reply == nil ||
 			f.posted[0].Reply.MessageID != 12 || f.posted[1].Reply.MessageID != 14 ||
-			f.posted[0].Text != "\"oversize.txt\" was not sent: it is larger than 10 MiB." ||
-			f.posted[1].Text != "File 3 was not sent: Pandbox could not verify the Telegram file." {
+			f.posted[0].Text != "\"oversize.txt\" was not sent: it is larger than 10 MiB. Resend a smaller attachment or upload a smaller file in Pandbox." ||
+			f.posted[1].Text != "File 3 was not sent: Pandbox could not verify the Telegram file. Resend the attachment or upload it in Pandbox." {
 			t.Fatalf("wrong file replies: %+v", f.posted)
 		}
 		t.Logf("Mixed album refusal payloads: %s | %s", f.posted[0].Text, f.posted[1].Text)
@@ -294,7 +294,8 @@ func TestTelegramAttachmentTimeoutStillNotifies(t *testing.T) {
 				item := attachmentUpdate(1, "")
 				size := int64(4)
 				item.Message.Document.Size = &size
-				waitFor, noticeChat := "Pandbox could not prepare the attachments.", testGroup
+				const resend = "Resend the attachment or upload it in Pandbox."
+				waitFor := resend
 				if stage == "preparation" {
 					f.worker.service.deps.Attachments = uploadFunc(func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 						<-ctx.Done()
@@ -302,15 +303,62 @@ func TestTelegramAttachmentTimeoutStillNotifies(t *testing.T) {
 					})
 				} else {
 					f.worker.service.deps.Conversations = timedInputSource{f.source}
-					waitFor, noticeChat = "Check its delivery in Pandbox before resending.", testGroup
+					waitFor = "Check its delivery in Pandbox before resending."
 				}
+				start := time.Now()
 				f.worker.processMessage(*item.Message)
-				if len(f.source.inputs) != 0 || f.count(waitFor, noticeChat) != 1 {
+				if elapsed := time.Since(start); elapsed > roomUpdateBudget+fileTransferAllowance(size)+time.Second {
+					t.Fatalf("the %s retry renewed the attachment episode: %s", stage, elapsed)
+				}
+				if len(f.source.inputs) != 0 || f.count(waitFor, testGroup) != 1 ||
+					stage == "acceptance" && f.count(resend, testGroup) != 0 {
 					t.Fatalf("expired %s did not post a notice", stage)
 				}
 			})
 		})
 	}
+}
+
+func TestTelegramAttachmentCooldownDoesNotRenewWorkBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, _, _ := attachmentFixture(t)
+		item := attachmentUpdate(1, "")
+		size := int64(4)
+		item.Message.Document.Size = &size
+		c := f.worker.client.http
+		original := c.Transport
+		probes := 0
+		c.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/getFile"):
+				probes++
+				if probes > 1 {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				time.Sleep(requestTimeout - time.Second)
+			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/documents/a.txt"):
+				time.Sleep(requestTimeout - time.Second)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": {"5"}},
+					Body:       http.NoBody,
+				}, nil
+			}
+			return original.RoundTrip(req)
+		})
+		start := time.Now()
+		if !f.worker.processMessage(*item.Message) {
+			t.Fatal("the timed out input did not settle")
+		}
+		want := roomUpdateBudget + fileTransferAllowance(size) + 5*time.Second
+		if elapsed := time.Since(start); elapsed != want || probes != roomUpdateTries || len(f.source.inputs) != 0 {
+			t.Fatalf("elapsed=%s probes=%d inputs=%d, want %s, %d probes and no admission", elapsed, probes, len(f.source.inputs), want, roomUpdateTries)
+		}
+		if f.count("Resend the attachment or upload it in Pandbox.", testGroup) != 1 {
+			t.Fatal("timed out transfer did not tell the owner how to deliver it")
+		}
+	})
 }
 
 func TestTelegramSlowAlbumCanFinishAfterRoomActionBudget(t *testing.T) {
