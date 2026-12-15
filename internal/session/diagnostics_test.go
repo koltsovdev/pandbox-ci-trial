@@ -282,6 +282,9 @@ func (r *diagnosticRepo) RequestSessionDeletion(_ context.Context, id, operation
 	r.record.Lifecycle.Revision++
 	return session.LifecycleApplied, nil
 }
+func (*diagnosticRepo) RequestServiceRetry(context.Context, string, string, string, int64, time.Time) (session.Record, error) {
+	return session.Record{}, session.ErrNotFound
+}
 func (r *diagnosticRepo) ClaimSessionLifecycle(_ context.Context, id string, revision, generation int64, now time.Time) (session.Record, session.LifecycleWriteOutcome, error) {
 	if revision != r.record.Lifecycle.Revision {
 		return r.record, session.LifecycleConflict, nil

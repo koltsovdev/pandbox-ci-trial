@@ -49,6 +49,21 @@ func (e postAPIError) Unwrap() error { return e.status }
 
 var errTransport = errors.New("could not reach Mattermost")
 var errResponse = errors.New("could not read Mattermost response")
+var errRequestTimeout = fmt.Errorf("request to Mattermost timed out: %w", errTransport)
+
+type operationError struct {
+	error
+	operation string
+}
+
+func (e operationError) Unwrap() error { return e.error }
+
+func withOperation(err error, operation string) error {
+	if err != nil {
+		return operationError{error: err, operation: operation}
+	}
+	return nil
+}
 
 type rateLimitError struct{ wait time.Duration }
 
@@ -88,6 +103,9 @@ func (c client) request(ctx context.Context, method, path string, input, result 
 	defer resp.Body.Close()
 	if result != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(result); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+				return errRequestTimeout
+			}
 			return errResponse
 		}
 	}
@@ -103,8 +121,14 @@ func (c client) do(ctx context.Context, method, path string, body io.Reader, con
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
+	if err := delivery.CheckMutation(ctx); err != nil {
+		return nil, err
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errRequestTimeout
+		}
 		return nil, errTransport
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -163,17 +187,18 @@ type post struct {
 func (c client) createPost(ctx context.Context, input post) (post, error) {
 	var result post
 	err := c.request(ctx, http.MethodPost, "/posts", input, &result)
-	return result, err
+	return result, withOperation(err, "create_post")
 }
 
 func (c client) editPost(ctx context.Context, id, text string, props map[string]any) error {
-	return c.request(ctx, http.MethodPut, "/posts/"+url.PathEscape(id)+"/patch", post{Message: text, Props: props}, nil)
+	err := c.request(ctx, http.MethodPut, "/posts/"+url.PathEscape(id)+"/patch", post{Message: text, Props: props}, nil)
+	return withOperation(err, "edit_post")
 }
 
 func (c client) getPost(ctx context.Context, id string) (post, error) {
 	var result post
 	err := c.request(ctx, http.MethodGet, "/posts/"+url.PathEscape(id), nil, &result)
-	return result, err
+	return result, withOperation(err, "read_post")
 }
 
 type channelPostList struct {
@@ -192,7 +217,7 @@ func (c client) channelPosts(ctx context.Context, channel, after string, limit i
 func (c client) readChannelPosts(ctx context.Context, channel string, query url.Values) (channelPostList, error) {
 	var list channelPostList
 	err := c.request(ctx, http.MethodGet, "/channels/"+url.PathEscape(channel)+"/posts?"+query.Encode(), nil, &list)
-	return list, err
+	return list, withOperation(err, "read_channel_posts")
 }
 
 type channel struct {

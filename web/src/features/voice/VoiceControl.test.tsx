@@ -56,7 +56,7 @@ describe("Voice control", () => {
     render(<VoiceDock controller={h.controller} blocked={false} />);
     expect(screen.getByRole("button", { name: "Copy" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Insert" })).toBeDisabled();
-    expect(screen.getByText("Audio is sent to OpenAI with your API key.")).toBeTruthy();
+    expect(screen.queryByText("Audio is sent to OpenAI with your API key.")).not.toBeInTheDocument();
   });
 
   it("keeps Stop and Cancel reachable in the dock while a dialog makes the terminal inert", async () => {

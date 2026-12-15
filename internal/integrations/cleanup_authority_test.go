@@ -107,7 +107,8 @@ func TestClosingRetainsTransientVolumeAuthorityAcrossLostRepliesAndRestart(t *te
 				t.Fatal("cleanup intent lost in GELF", intent)
 			}
 			incomplete := receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "")
-			if incomplete["_outcome"] != "incomplete" || incomplete["_container_id"] != actual.ContainerID || incomplete["_cause_0_error_type"] == nil || incomplete["_failure_operation"] != "docker_container_remove" {
+			causes := diagnosticCauses(t, incomplete)
+			if incomplete["_outcome"] != "incomplete" || incomplete["_container_id"] != actual.ContainerID || len(causes) == 0 || causes[0]["error_type"] == nil || incomplete["_failure_operation"] != "docker_container_remove" {
 				t.Fatal("incomplete cleanup lost in GELF", incomplete)
 			}
 			if r.calls != 1 {

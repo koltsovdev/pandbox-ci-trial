@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
 // PreparationConcurrency limits each worker and the shared installation pool.
@@ -29,6 +31,10 @@ type PreparationStatus struct {
 	ObservedAt            time.Time         `json:"observed_at"`
 	Jobs                  []PreparationSlot `json:"jobs"`
 	Queue                 *PreparationQueue `json:"queue,omitempty"`
+	// ServiceImages lists the live Worker's service image observations, one
+	// per digest. Downloads run outside the preparation slots and never
+	// change the counts above.
+	ServiceImages []environment.ServiceImageStatus `json:"service_images,omitempty"`
 }
 
 type PreparationQueue struct {
@@ -75,7 +81,10 @@ type PreparationSlot struct {
 	LeaseUntil  time.Time `bson:"lease_until" json:"lease_until"`
 	Recovery    bool      `bson:"-" json:"-"`
 	// Present when admission relied on continuing this exact dispatched attempt.
-	RecoveryAttemptID *string `bson:"-" json:"-"`
+	RecoveryAttempt *MaterializationAttempt `bson:"-" json:"-"`
+	// Present only when replacing a previous heartbeat owner's live claim.
+	RecoveryClaimant string    `bson:"-" json:"-"`
+	RecoveryLease    time.Time `bson:"-" json:"-"`
 }
 
 type PreparationWorkerRepository interface {
@@ -87,12 +96,19 @@ type PreparationWorkerRepository interface {
 
 type preparationSlotKey struct{}
 
-func PreparationRecoveryTarget(ctx context.Context) (buildKey string, attemptID *string) {
+func PreparationReservation(ctx context.Context) PreparationSlot {
+	if slot, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot); slot != nil {
+		return *slot
+	}
+	return PreparationSlot{}
+}
+
+func PreparationRecoveryTarget(ctx context.Context) PreparationSlot {
 	s, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot)
 	if s != nil && s.Recovery && s.Kind == "build" {
-		return s.BuildKey, s.RecoveryAttemptID
+		return *s
 	}
-	return "", nil
+	return PreparationSlot{}
 }
 
 func (w *Worker) acquirePreparation(ctx context.Context) (context.Context, func(), bool, error) {
@@ -104,15 +120,20 @@ func (w *Worker) acquirePreparation(ctx context.Context) (context.Context, func(
 	if err != nil || !acquired {
 		return ctx, func() {}, false, err
 	}
+	ctx, release := holdPreparationSlot(ctx, repository, slot)
+	return ctx, release, true, nil
+}
+
+func holdPreparationSlot(ctx context.Context, repository PreparationWorkerRepository, slot PreparationSlot) (context.Context, func()) {
 	ctx = context.WithValue(ctx, preparationSlotKey{}, &slot)
 	release := func() {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
 		if err := repository.ReleasePreparationSlot(cleanup, slot); err != nil {
-			slog.Warn("Preparation slot release unconfirmed", "event", "preparation_slot_release", "operation_id", slot.OperationID, "worker_id", w.id, "artifact_key", slot.BuildKey, "configured_concurrency", PreparationConcurrency, "error", err)
+			slog.Warn("Preparation slot release unconfirmed", "event", "preparation_slot_release", "operation_id", slot.OperationID, "worker_id", slot.WorkerID, "artifact_key", slot.BuildKey, "configured_concurrency", PreparationConcurrency, "error", err)
 		}
 	}
-	return ctx, release, true, nil
+	return ctx, release
 }
 
 func (w *Worker) preparationStage(ctx context.Context, a Artifact, kind, stage string) error {
@@ -124,37 +145,12 @@ func (w *Worker) preparationStage(ctx context.Context, a Artifact, kind, stage s
 	if slot.BuildKey == "" && a.BuildKey != "" {
 		slog.Info("Preparation claimed", "event", "preparation_claim", "operation_id", slot.OperationID, "worker_id", w.id, "artifact_key", a.BuildKey, "artifact_generation", a.Generation, "configured_concurrency", PreparationConcurrency, "queue_wait_ms", max(int64(0), w.now().Sub(a.CreatedAt).Milliseconds()))
 	}
-	slot.BuildKey, slot.Kind, slot.Stage, slot.Generation = a.BuildKey, kind, stage, a.Generation
-	// The durable reservation outlives its artifact claim, including time spent
-	// waiting for the serialized canary. Recovery can only reclaim expired work.
+	slot.BuildKey, slot.Kind, slot.Stage, slot.Generation, slot.ProfileID = a.BuildKey, kind, stage, a.Generation, ""
+	// A bound reservation must cover the claim it protects.
 	if a.LeaseExpiresAt != nil && slot.LeaseUntil.Before(a.LeaseExpiresAt.Add(time.Second)) {
 		slot.LeaseUntil = a.LeaseExpiresAt.Add(time.Second)
 	}
 	return repository.UpdatePreparationSlot(ctx, *slot)
-}
-
-func (w *Worker) acquireProfilePreparation(ctx context.Context, profileID, stage string) (context.Context, func(), bool, error) {
-	if slot, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot); slot != nil {
-		slot.Stage = stage
-		return ctx, func() {}, true, w.repository.(PreparationWorkerRepository).UpdatePreparationSlot(ctx, *slot)
-	}
-	ctx, release, acquired, err := w.acquirePreparation(ctx)
-	if err != nil || !acquired {
-		return ctx, release, acquired, err
-	}
-	slot, _ := ctx.Value(preparationSlotKey{}).(*PreparationSlot)
-	if slot != nil {
-		if slot.Recovery {
-			release()
-			return ctx, func() {}, false, nil
-		}
-		slot.Kind, slot.Stage, slot.ProfileID = "profile", stage, profileID
-		if err := w.repository.(PreparationWorkerRepository).UpdatePreparationSlot(ctx, *slot); err != nil {
-			release()
-			return ctx, func() {}, false, err
-		}
-	}
-	return ctx, release, true, nil
 }
 
 func (w *Worker) cleanupRecoveredArtifact(ctx context.Context, a Artifact) error {
@@ -165,64 +161,27 @@ func (w *Worker) cleanupRecoveredArtifact(ctx context.Context, a Artifact) error
 	if !ok {
 		return errors.New("artifact cleanup repository unavailable")
 	}
-	cleaner, ok := w.builder.(artifactResourceCleaner)
-	if !ok {
+	if _, ok := w.builder.(artifactResourceCleaner); !ok {
 		return errors.New("artifact cleaner unavailable")
 	}
 	w.cleanupMu.Lock()
 	defer w.cleanupMu.Unlock()
-	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	// Retain kind=build: an unconfirmed remote materialization must keep its
 	// capacity reservation even while we try to finish ownership-safe cleanup.
 	if err := w.preparationStage(ctx, a, "build", "recovering"); err != nil {
 		return err
 	}
 	if !cleanupDue(a, w.now()) {
-		// The retained reservation is re-dispatched every few seconds; honor
-		// the persisted backoff instead of retrying Docker on each dispatch.
-		return nil
-	}
-	if err := cleaner.CleanupArtifactResources(bounded, a); err != nil {
-		_, recordErr := w.recordCleanupFailure(ctx, repository, a, err)
-		return recordErr
-	}
-	completed, err := repository.CompleteArtifactCleanup(ctx, a.BuildKey, a.Generation)
-	if err == nil && !completed {
-		return errors.New("artifact cleanup state changed before completion")
-	}
-	return err
-}
-
-func (w *Worker) finishPreparationReconcile(ctx context.Context) error {
-	if !w.reconcileMu.TryLock() {
-		return nil
-	}
-	defer w.reconcileMu.Unlock()
-	repository, ok := w.repository.(WorkerControlRepository)
-	if !ok {
-		return nil
-	}
-	state, err := repository.WorkerState(ctx)
-	if err != nil || state.RequestedRevision <= state.CompletedRevision || len(state.TargetBuildKeys) != 2 {
-		return err
-	}
-	for _, key := range state.TargetBuildKeys {
-		a, err := repository.Artifact(ctx, key)
-		if err != nil || a.Status != ArtifactReady {
-			return err
+		bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		// Recheck the Solve while the alias backoff owns this attempt. That
+		// backoff needs no build slot once the Solve has stopped.
+		if observer, ok := w.builder.(interface {
+			managedAttemptStopped(context.Context, Artifact) bool
+		}); ok && observer.managedAttemptStopped(bounded, a) {
+			return w.retireStoppedManagedBuild(ctx, a)
 		}
-		if verifier, ok := w.builder.(ArtifactVerifier); ok {
-			if err := w.preparationStage(ctx, a, "verification", "verifying"); err != nil {
-				return err
-			}
-			bounded, stop := context.WithTimeout(ctx, ArtifactVerificationTimeout)
-			err := verifier.VerifyArtifact(bounded, a)
-			stop()
-			if err != nil {
-				return err
-			}
-		}
+		return nil
 	}
-	return repository.CompleteReconcile(ctx, w.id, state.RequestedRevision, state.TargetBuildKeys, w.now().UTC())
+	return w.executeArtifactCleanup(ctx, a, repository)
 }
