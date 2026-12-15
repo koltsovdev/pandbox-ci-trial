@@ -6,7 +6,7 @@
 .voice-status span { flex: 1 1 12rem; }
 .voice-result { display: grid; gap: .4rem; padding: .55rem; border: 1px solid var(--color-control); border-radius: .6rem; background: var(--color-input); }
 .voice-result textarea { width: 100%; min-height: 3.5rem; max-height: 10rem; resize: vertical; color: var(--color-text); background: var(--color-input); font: inherit; font-size: .8rem; }
-.voice-result small, .voice-privacy { color: var(--color-muted); text-transform: none; }
+.voice-result small { color: var(--color-muted); text-transform: none; }
 .voice-result-actions { display: flex; align-items: center; justify-content: flex-end; gap: .4rem; }
 /* Above every dialog layer: the sandbox dialog (200) and its confirmations (220). */
 .attachment-popover.voice-dock { position: fixed; z-index: 300; top: auto; right: 1rem; bottom: 1rem; }

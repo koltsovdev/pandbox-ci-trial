@@ -62,6 +62,9 @@ type InboxEntry struct {
 	Revision   int    `bson:"revision"`
 	PayloadRef string `bson:"payload_ref"`
 	Delivery   string `bson:"delivery"`
+	// ClientRef: the client's reference of the send that created the
+	// message (client_ref.go), empty without one.
+	ClientRef string `bson:"client_ref,omitempty"`
 	// AfterTurn and AfterGeneration: a message with delivery interrupt
 	// waits until this turn of that process no longer runs (it ended, or
 	// its process did), whatever its cancel's outcome: it is never written
@@ -154,6 +157,7 @@ type MessagePayload struct {
 	To             Role   `bson:"to"`
 	From           Role   `bson:"from,omitempty"`
 	Delivery       string `bson:"delivery"`
+	FromWeb        bool   `bson:"from_web,omitempty"`
 	// Text is what the process gets: with attachments, the user's text and
 	// the block of their paths (composedText), composed once at acceptance.
 	Text string `bson:"text"`
@@ -163,7 +167,10 @@ type MessagePayload struct {
 	Files          []FileAttachment `bson:"files,omitempty"`
 	IdempotencyKey string           `bson:"idempotency_key,omitempty"`
 	Fingerprint    string           `bson:"fingerprint,omitempty"`
-	CreatedAt      time.Time        `bson:"created_at"`
+	// ClientRef: the client's reference of the send that created the
+	// message (client_ref.go); later versions keep it.
+	ClientRef string    `bson:"client_ref,omitempty"`
+	CreatedAt time.Time `bson:"created_at"`
 	// Outside: the content of a message from another sandbox;
 	// Text then starts with V1's label of that source.
 	Outside *OutsideOrigin `bson:"outside,omitempty"`
@@ -187,6 +194,9 @@ type Message struct {
 	StateReason *string `bson:"state_reason,omitempty" json:"state_reason"`
 	Delivery    string  `bson:"delivery" json:"delivery"`
 	Revision    int     `bson:"revision" json:"revision"`
+	// ClientRef: the client's reference of the send that created the
+	// message (client_ref.go); absent without one.
+	ClientRef string `bson:"client_ref,omitempty" json:"client_ref,omitempty"`
 	// Text is the text the agent gets (with attachments, their block of
 	// paths too); Attachments the files of the current version, metadata
 	// a client does not add to the text a second time.
@@ -240,7 +250,7 @@ func (m Message) Finished() bool {
 // view is the public view of an entry that has no outcome yet.
 func (e InboxEntry) view(conversationID string) Message {
 	m := Message{ConversationID: conversationID, ID: e.ID, To: e.To, From: e.From, Outside: e.Outside, State: e.State, Delivery: e.Delivery,
-		Revision: e.Revision, PayloadRef: e.PayloadRef, AcceptedAt: e.AcceptedAt, SentAt: cloneTime(e.SentAt), ReceivedAt: cloneTime(e.ReceivedAt)}
+		Revision: e.Revision, PayloadRef: e.PayloadRef, ClientRef: e.ClientRef, AcceptedAt: e.AcceptedAt, SentAt: cloneTime(e.SentAt), ReceivedAt: cloneTime(e.ReceivedAt)}
 	if e.Send != nil {
 		generation := e.Send.Generation
 		m.Generation = &generation

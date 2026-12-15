@@ -28,6 +28,9 @@ type ChartProps = {
   capacity: number | undefined;
   reading: string;
   available: boolean;
+  /** One sandbox's own chart, as About sandbox shows it: no page heading or
+   * time-zone label, and CPU in vCPU rather than percent of the host. */
+  variant?: "sandbox";
 };
 
 export function StatisticsChart({ children, coverage, timing, lastMeasuredAt, ...plot }: ChartProps & {
@@ -41,12 +44,12 @@ export function StatisticsChart({ children, coverage, timing, lastMeasuredAt, ..
   const { formatDateTime } = useDateTime();
 
   return (
-    <article className="statistics-metric" data-metric={metric}>
-      <div className="statistics-metric-heading">
+    <article className="statistics-metric" data-metric={metric} data-variant={plot.variant}>
+      {plot.variant !== "sandbox" && <div className="statistics-metric-heading">
         <div><h3>{title}</h3><p>{label}</p></div>
         {timing ? <ComputeReading value={reading} coverage={coverage} timing={timing} /> :
           <strong className="statistics-reading">{reading}</strong>}
-      </div>
+      </div>}
       {children}
       <StatisticsPlot {...plot} />
       {lastMeasuredAt && <p className="statistics-stream-status">Last measured {formatDateTime(lastMeasuredAt)}</p>}
@@ -88,7 +91,7 @@ function StatisticsPlot(plot: ChartProps) {
           hostReading={hostPoint?.reading} selectedReading={overlayPoint?.reading} selection={selection} />
       )}
       <div className="statistics-visually-hidden" aria-live="polite">{announcement}</div>
-      {timeZone && <div className="statistics-zone">{timeZone}</div>}
+      {timeZone && plot.variant !== "sandbox" && <div className="statistics-zone">{timeZone}</div>}
     </div>
   );
 }
@@ -110,7 +113,8 @@ function StatisticsLines({ plot, time, hostPoint, overlayPoint, width, onResize 
   const overlayLine = useMemo(() => withGaps(overlay.points, overlay.step), [overlay.points, overlay.step]);
   const hostColor = "var(--statistics-metric-color)";
   const overlayColor = "var(--statistics-selection-color)";
-  const capacityLabel = (value: number) => `${formatNumber(value)}${metric === "cpu" ? "%" : value === gridMaximum ? " GiB" : ""}`;
+  const capacityLabel = (value: number) => `${formatNumber(value)}${metric === "cpu" && plot.variant !== "sandbox" ? "%"
+    : value === gridMaximum ? metric === "cpu" ? " vCPU" : " GiB" : ""}`;
   const longRange = range === "7d" || range === "30d";
   const tickLabel = (value: number) => {
     if (!longRange) return formatDateTime(value, { style: "axis" });

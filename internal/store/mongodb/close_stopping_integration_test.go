@@ -93,7 +93,7 @@ func TestOpenConversationIDOnFindsTheOwnersOpenConversation(t *testing.T) {
 // open conversation up in Mongo.
 func storeConversations(t *testing.T, store *Store) terminal.Option {
 	t.Helper()
-	engine := conversation.NewService(store, store, nil, nil, nil)
+	engine := conversation.NewService(store, nil, nil, nil)
 	t.Cleanup(engine.Close)
 	return terminal.WithCloseConversations(engine)
 }
@@ -118,7 +118,7 @@ func (s closeFenceSandboxes) List(context.Context, string) ([]session.Record, er
 // ErrSandboxClosing (not a panic) and stores nothing.
 func TestTheTerminalCloseFenceRefusesAConversationCreate(t *testing.T) {
 	store, tabs, _, _, record := closeRecoveryFixture(t)
-	engine := conversation.NewService(store, store, closeFenceSandboxes{record}, nil, nil)
+	engine := conversation.NewService(store, closeFenceSandboxes{record}, nil, nil)
 	t.Cleanup(engine.Close)
 	engine.SetSessionFence(tabs)
 	claude, _ := agents.Lookup("claude")

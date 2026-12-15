@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
@@ -22,6 +23,10 @@ func TestTelegramDeliveryDelayAllowsInputAndShowsOrderedStatus(t *testing.T) {
 		recovering.Store(true)
 		f.reply = func(input sendMessage) (*http.Response, error) {
 			if recovering.Load() && strings.HasSuffix(input.Text, "first held") {
+				if strings.HasPrefix(input.Text, possibleDuplicatePrefix) {
+					return botResponse(http.StatusTooManyRequests, map[string]any{"ok": false, "error_code": 429,
+						"parameters": map[string]int{"retry_after": 15}})
+				}
 				return nil, context.DeadlineExceeded
 			}
 			return nil, nil
@@ -37,7 +42,7 @@ func TestTelegramDeliveryDelayAllowsInputAndShowsOrderedStatus(t *testing.T) {
 		for i, text := range []string{"/status", "input while delivery waits", "/resume"} {
 			<-dispatchRoomCommand(w, telegramCommand(int64(i+1), at, text))
 		}
-		if f.count("Chat delivery is delayed at conversation event 1 (unconfirmed delivery). Later output is waiting.", testGroup) != 1 ||
+		if f.count("Chat delivery is delayed at conversation event 1 (rate limit). Later output is waiting.", testGroup) != 1 ||
 			len(f.source.inputs) != 2 || f.source.inputs[0].To != conversation.Primary || f.source.inputs[1].Text != "/resume" {
 			t.Fatalf("delay blocked input or retained the resume command: %+v", f.source.inputs)
 		}
@@ -53,6 +58,98 @@ func TestTelegramDeliveryDelayAllowsInputAndShowsOrderedStatus(t *testing.T) {
 		<-r.output.Reader.Done
 		if f.links.seq.Load() != 2 || f.count("later output", testGroup) != 1 || r.deliveryDelay.Load() != nil {
 			t.Fatal("later output did not follow the held event")
+		}
+	})
+}
+
+func TestTelegramMarkedRecoveryYieldsToAvailabilityBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupChatFixture(t, agentText(1, "pending"), agentText(2, "following"))
+		w := f.worker
+		r := w.room(testGroup)
+		r.freshGeneration = ""
+		var attempts atomic.Int32
+		firstAttempt := make(chan struct{})
+		f.reply = func(input sendMessage) (*http.Response, error) {
+			if !strings.HasPrefix(input.Text, possibleDuplicatePrefix) {
+				return nil, nil
+			}
+			if attempts.Add(1) == 1 {
+				close(firstAttempt)
+				return botResponse(http.StatusTooManyRequests, map[string]any{"ok": false, "error_code": 429,
+					"parameters": map[string]int{"retry_after": 10}})
+			}
+			return nil, nil
+		}
+		w.checkLinkedChat(testGroup)
+		select {
+		case <-firstAttempt:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the uncheckpointed head did not reach the provider")
+		}
+		synctest.Wait()
+		if delay := r.deliveryDelay.Load(); delay == nil || delay.seq != 1 || delay.class != "rate limit" ||
+			attempts.Load() != 1 || f.links.seq.Load() != 0 {
+			t.Fatalf("marked attempt kept the reader inside provider retries: delay=%+v attempts=%d cursor=%d", delay, attempts.Load(), f.links.seq.Load())
+		}
+		<-r.output.Reader.Done
+		if f.links.seq.Load() != 2 || attempts.Load() != 2 || f.count("following", testGroup) != 1 {
+			t.Fatal("retry did not settle the marked head before delivering the next event")
+		}
+	})
+}
+
+func TestTelegramMarkedTextKeepsRequestBudgetAfterAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupChatFixture(t)
+		sink := testOutputSink(f)
+		request := sendMessage{Text: "pending"}
+		f.reply = func(sendMessage) (*http.Response, error) { return nil, context.DeadlineExceeded }
+		if result := sink.writePlain(t.Context(), 1, "test", request, false); result.Outcome != delivery.Unconfirmed {
+			t.Fatalf("first text write was not ambiguous: %+v", result)
+		}
+		f.ownerProbe = func() (*http.Response, error) {
+			time.Sleep(6 * time.Second)
+			return nil, nil
+		}
+		confirmed := false
+		f.worker.client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/sendMessage") && !wait(r.Context(), 6*time.Second) {
+				return nil, r.Context().Err()
+			}
+			return f.request(r)
+		})
+		f.reply = func(input sendMessage) (*http.Response, error) {
+			confirmed = input.Text == possibleDuplicatePrefix+request.Text
+			return nil, nil
+		}
+		if result := sink.writePlain(t.Context(), 1, "test", request, false); result.Outcome != delivery.Delivered || !confirmed {
+			t.Fatalf("marked text did not get its own request budget: %+v, confirmed=%t", result, confirmed)
+		}
+	})
+}
+
+func TestTelegramRetriesMarkedRefusalWithoutRepostingRejectedEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		event := conversation.Event{Seq: 1, Type: conversation.EventOperationState, Role: conversation.Primary,
+			Data: map[string]any{"kind": conversation.OperationCancel, "state": conversation.OperationCompleted}}
+		f := setupChatFixture(t, event)
+		const notice = "Pandbox could not deliver conversation event 1 in full."
+		f.reply = func(input sendMessage) (*http.Response, error) {
+			switch input.Text {
+			case notice:
+				return nil, context.DeadlineExceeded
+			case possibleDuplicatePrefix + notice:
+				return nil, nil
+			default:
+				return botRefusal(http.StatusBadRequest, http.StatusBadRequest, "Bad Request: message is too long")
+			}
+		}
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		if f.links.seq.Load() != 1 || len(f.posted) != 3 || !strings.Contains(f.posted[0].Text, "target turn has ended") ||
+			f.posted[1].Text != notice || f.posted[2].Text != possibleDuplicatePrefix+notice {
+			t.Fatalf("refusal lost its exact pending notice: cursor=%d, posts=%+v", f.links.seq.Load(), f.posted)
 		}
 	})
 }
@@ -126,7 +223,7 @@ func TestTelegramUnconfirmedDocumentAutomaticallyRetriesBeforeLaterOutput(t *tes
 			if !strings.HasSuffix(r.URL.Path, "/sendDocument") {
 				return f.request(r)
 			}
-			checkDocumentRequest(t, r)
+			checkDocumentRequest(t, r, attempts > 0)
 			attempts++
 			if f.links.seq.Load() != 0 || f.count("after document", testGroup) != 0 {
 				t.Fatal("unconfirmed document did not hold the checkpoint")

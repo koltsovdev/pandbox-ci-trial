@@ -91,6 +91,7 @@ type codexConnectionMetadata struct {
 	// ToolLocalImage. Records stored before it existed are completed from
 	// the artifact store by the coordinator.
 	ToolArtifact       *artifact.Ref          `json:"tool_artifact,omitempty"`
+	ToolUnit           *artifact.ToolUnit     `json:"tool_unit,omitempty"`
 	ToolImage          string                 `json:"tool_image,omitempty"`
 	AgentEnvironment   []string               `json:"agent_environment,omitempty"`
 	RuntimeIncarnation string                 `json:"runtime_incarnation,omitempty"`
@@ -213,6 +214,9 @@ func codexToolRef(m codexConnectionMetadata) artifact.Ref {
 // until its installer is confirmed removed; a close or failure keeps it while
 // an installer may still exist, and only the closed state releases it.
 func codexToolBinding(m codexConnectionMetadata) *credentials.ImageBinding {
+	if m.ToolUnit != nil && m.ToolUnit.Validate() == nil && m.Phase != connectionClosed {
+		return &credentials.ImageBinding{Unit: m.ToolUnit, Base: &m.LocalImage, Holder: m.Generation}
+	}
 	if m.ToolLocalImage.Validate() != nil || m.Phase == connectionClosed {
 		return nil
 	}
@@ -267,7 +271,7 @@ func (s *Service) PublishRetentionBindings(ctx context.Context) error {
 			return err
 		}
 		next := normalizeCodexConnection(stored.Metadata)
-		if next.ToolArtifact == nil && codexToolBinding(next) != nil {
+		if next.ToolUnit == nil && next.ToolArtifact == nil && codexToolBinding(next) != nil {
 			finder, ok := s.toolCatalog.(interface {
 				ArtifactForLocalImage(context.Context, artifact.LocalImage) (artifact.Ref, bool, error)
 			})

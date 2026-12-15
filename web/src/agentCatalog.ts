@@ -2,18 +2,23 @@ import { useEffect, useState } from "react";
 import type { AgentKind } from "./agents";
 import { api, type AgentCatalog } from "./api";
 
-/** Reads the V1 agent catalog once per mount; an unreadable catalog is empty. */
-export function useAgentCatalog(): AgentCatalog {
-  const [catalog, setCatalog] = useState<AgentCatalog>({});
+export function useAgentCatalog(enabled = true) {
+  const [read, setRead] = useState<{ status: "loading" | "failed" | "ready"; catalog: AgentCatalog }>({ status: "loading", catalog: {} });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    setRead({ status: "loading", catalog: {} });
+    if (!enabled) return;
     const controller = new AbortController();
     api.agents(controller.signal).then(
-      (response) => { if (!controller.signal.aborted) setCatalog(response?.agents ?? {}); },
-      () => undefined,
+      (response) => {
+        if (!controller.signal.aborted) setRead(response?.agents
+          ? { status: "ready", catalog: response.agents } : { status: "failed", catalog: {} });
+      },
+      () => { if (!controller.signal.aborted) setRead({ status: "failed", catalog: {} }); },
     );
     return () => controller.abort();
-  }, []);
-  return catalog;
+  }, [enabled, attempt]);
+  return { ...read, retry: () => setAttempt(current => current + 1) };
 }
 
 /**

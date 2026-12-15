@@ -1,6 +1,10 @@
 package workspace
 
-import "time"
+import (
+	"time"
+
+	"github.com/koltsovdev/pandbox/internal/observability"
+)
 
 // Sources whose health the owner projection keeps a freshness deadline for.
 var freshnessSources = []string{"runtime", "preparation", "metrics", "integrations"}
@@ -8,8 +12,10 @@ var freshnessSources = []string{"runtime", "preparation", "metrics", "integratio
 const (
 	// inventoryFreshRefreshes full refresh periods keep inventory sources fresh.
 	inventoryFreshRefreshes = 2
-	// activityFreshTicks activity periods keep metrics and active preparation fresh.
+	// activityFreshTicks activity periods keep active preparation fresh.
 	activityFreshTicks = 3
+	// Allow half a collection interval for jitter before declaring metrics stale.
+	metricsFreshness = observability.DiagnosticCollectionInterval * 3 / 2
 )
 
 func (m *Manager) freshnessLocked(owner *ownerProjection) map[string]int64 {
@@ -66,7 +72,10 @@ func (m *Manager) freshnessRemaining(next *Snapshot, source string, observed tim
 		return max(time.Duration(0), next.Integrations.Codex.FreshUntil.Sub(m.cfg.Now()))
 	}
 	ttl := inventoryFreshRefreshes * m.cfg.RefreshEvery
-	if source == "metrics" || (source == "preparation" && preparationActive(*next)) {
+	switch {
+	case source == "metrics":
+		ttl = metricsFreshness
+	case source == "preparation" && preparationActive(*next):
 		ttl = activityFreshTicks * m.cfg.ActivityEvery
 	}
 	return min(ttl, max(time.Duration(0), ttl-m.cfg.Now().Sub(observed)))

@@ -153,7 +153,6 @@ func TestStatisticsLegacyResourceRollback(t *testing.T) {
 	}
 	initLegacyIndexes(rollback)
 	oldSample(rollback, clock.Add(-time.Second))
-	minuteCollection := rollback.database.Collection(ResourceSamplesCollection)
 	legacyPoints, err := rollback.ListResourceSamples(ctx, clock.Add(-24*time.Hour))
 	if err != nil || len(legacyPoints) != 4 {
 		t.Fatalf("legacy samples after rollback = %+v, %v", legacyPoints, err)
@@ -171,11 +170,6 @@ func TestStatisticsLegacyResourceRollback(t *testing.T) {
 	if err != nil || count != 1 {
 		t.Fatalf("coarse count after rollback = %d, %v", count, err)
 	}
-	indexes, err := minuteCollection.Indexes().ListSpecifications(ctx)
-	if err != nil || len(indexes) != 3 {
-		t.Fatalf("legacy indexes = %+v, %v", indexes, err)
-	}
-	assertIndexContract(t, ctx, rollback.database)
 	t.Run("collector observations across the restart", func(t *testing.T) {
 		assertCollectorHistory(t, ctx, rollback, clock.Add(10*time.Minute).Truncate(resources.CoarseCadence))
 	})

@@ -16,8 +16,10 @@ const (
 	retryDelay       = time.Second
 	idlePollInterval = 5 * time.Second
 
-	deferredReadAttempts  = 3
-	deferredProbeInterval = 30 * time.Second
+	deferredReadAttempts       = 3
+	deferredProbeInterval      = 30 * time.Second
+	pendingOutcomePoll         = 3 * time.Second
+	pendingOutcomeWatchTimeout = time.Second
 )
 
 // Checkpoint is the last complete event of an exact link. The generation is
@@ -63,8 +65,9 @@ const (
 	Refused
 	Delivered
 	Ignored
-	Skipped  // the sink confirms this event has no delivery for its destination
-	Deferred // no write took place, so the reader can retry at the same checkpoint
+	Skipped        // the sink confirms this event has no delivery for its destination
+	Deferred       // no write took place, so the reader can retry at the same checkpoint
+	PendingOutcome // the event needs a conversation outcome before it can be rendered
 )
 
 type Result struct {
@@ -79,8 +82,8 @@ type Gap struct {
 }
 
 // Sink delivers a whole event. It owns rendering and any parts and safe
-// retries of that event. A gap or permanent refusal is settled only after
-// its notice is delivered.
+// retries of that event. The sink delivers a gap or permanent refusal notice,
+// or explicitly settles it under its provider recovery policy.
 type Sink interface {
 	SendEvent(context.Context, conversation.Conversation, conversation.Event) Result
 	SendGap(context.Context, conversation.Conversation, Gap) Result
@@ -108,6 +111,7 @@ type Reader struct {
 	Source                  Source
 	Checkpoints             Checkpoints
 	Sink                    Sink
+	OnDeferred              func(*Blocked) // optional notification before the first deferral delay
 }
 
 // Run drains saved and live events through the same cursor. The caller owns
@@ -175,7 +179,7 @@ func (r Reader) readBatch(ctx context.Context, cursor *Checkpoint) (bool, error)
 	if current.Status.Terminal() && cursor.Seq >= current.EventSeq {
 		return true, nil
 	}
-	return false, waitForEvents(ctx, wake)
+	return false, waitForEvents(ctx, wake, idlePollInterval)
 }
 
 func (r Reader) sendBatch(ctx context.Context, cursor *Checkpoint, current conversation.Conversation, events []conversation.Event) error {
@@ -202,6 +206,11 @@ func (r Reader) sendBatch(ctx context.Context, cursor *Checkpoint, current conve
 }
 
 func (r Reader) sendEvent(ctx context.Context, cursor *Checkpoint, current conversation.Conversation, event conversation.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := admittedDelivery(ctx)
+	defer cancel()
 	result, err := r.sendWithDeferredRetry(ctx, current, event)
 	if err != nil {
 		return err
@@ -227,8 +236,18 @@ func (r Reader) sendEvent(ctx context.Context, cursor *Checkpoint, current conve
 func (r Reader) sendWithDeferredRetry(ctx context.Context, current conversation.Conversation, event conversation.Event) (Result, error) {
 	for attempt := 1; ctx.Err() == nil; attempt++ {
 		result := r.Sink.SendEvent(ctx, current, event)
+		if result.Outcome == PendingOutcome {
+			var err error
+			result, err = r.awaitPendingOutcome(ctx, current, event)
+			if err != nil {
+				return Result{}, err
+			}
+		}
 		if result.Outcome != Deferred {
 			return result, nil
+		}
+		if attempt == 1 && r.OnDeferred != nil {
+			r.OnDeferred(&Blocked{Seq: event.Seq, Kind: event.Type, Outcome: Deferred, Err: result.Err})
 		}
 		delay := deferredProbeInterval
 		switch {
@@ -244,13 +263,44 @@ func (r Reader) sendWithDeferredRetry(ctx context.Context, current conversation.
 	return Result{}, ctx.Err()
 }
 
+// Keep the durable cursor at this event until the conversation outcome is
+// stored. Subscribing before the fresh read closes the publication race.
+func (r Reader) awaitPendingOutcome(ctx context.Context, current conversation.Conversation, event conversation.Event) (Result, error) {
+	source, _ := r.Source.(LiveStateSource)
+	for ctx.Err() == nil {
+		var wake <-chan struct{}
+		if source != nil {
+			watch, cancel := context.WithTimeout(ctx, pendingOutcomeWatchTimeout)
+			wake, _ = source.WatchEvents(watch, r.OwnerID, r.ConversationID)
+			cancel()
+		}
+		result := r.Sink.SendEvent(ctx, current, event)
+		var err error
+		if result.Outcome == PendingOutcome {
+			err = waitForEvents(ctx, wake, pendingOutcomePoll)
+		}
+		if wake != nil {
+			source.ReleaseWaiter(r.ConversationID, wake)
+		}
+		if result.Outcome != PendingOutcome || err != nil {
+			return result, err
+		}
+	}
+	return Result{}, ctx.Err()
+}
+
 func (r Reader) sendGap(ctx context.Context, cursor *Checkpoint, current conversation.Conversation, through uint64) error {
+	ctx, cancel := admittedDelivery(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	result := r.Sink.SendGap(ctx, current, Gap{From: cursor.Seq + 1, Through: through})
 	return r.confirmNotice(ctx, cursor, through, "retention_gap", result)
 }
 
 func (r Reader) confirmNotice(ctx context.Context, cursor *Checkpoint, through uint64, kind string, result Result) error {
-	if result.Outcome != Delivered {
+	if result.Outcome != Delivered && result.Outcome != Skipped {
 		return &Blocked{Seq: through, Kind: kind, Outcome: result.Outcome, Err: result.Err,
 			PartiallyDelivered: result.PartiallyDelivered}
 	}
@@ -317,8 +367,8 @@ func (r Reader) readCheckpoint(ctx context.Context, generation string) (Checkpoi
 	}
 }
 
-func waitForEvents(ctx context.Context, wake <-chan struct{}) error {
-	timer := time.NewTimer(idlePollInterval)
+func waitForEvents(ctx context.Context, wake <-chan struct{}, interval time.Duration) error {
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

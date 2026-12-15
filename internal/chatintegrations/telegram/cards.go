@@ -95,24 +95,37 @@ func localCommandResult(event conversation.Event) (string, string) {
 	return label, result
 }
 
-func turnFooter(card outputCard) string {
-	var timing string
-	var selection, usage []string
+func turnFooter(card outputCard) agentTextBody {
+	var timing, selection, usage []cardField
 	for _, field := range card.fields {
 		switch field.label {
 		case "Model":
-			selection = append(selection, field.label+": "+activityLine(field.value, 32))
+			field.value = activityLine(field.value, 32)
+			selection = append(selection, field)
 		case "Effort", "Service Tier":
-			selection = append(selection, field.label+": "+activityLine(field.value, 16))
+			field.value = activityLine(field.value, 16)
+			selection = append(selection, field)
 		case "Input Total", "Output Total", "Cached Total":
-			usage = append(usage, field.label+": "+field.value)
+			usage = append(usage, field)
 		case "Execution time":
-			timing = field.label + ": " + field.value
+			timing = append(timing, field)
 		}
 	}
-	return strings.Join([]string{
-		card.title + " · " + timing, strings.Join(selection, " · "), strings.Join(usage, " · "),
-	}, "\n")
+	var footer agentBlockRenderer
+	footer.writeBold(card.title)
+	writeFooterFields(&footer, " · ", timing)
+	writeFooterFields(&footer, "\n", selection)
+	writeFooterFields(&footer, "\n", usage)
+	return footer.body()
+}
+
+func writeFooterFields(footer *agentBlockRenderer, separator string, fields []cardField) {
+	for _, field := range fields {
+		footer.writeText(separator)
+		footer.writeBold(field.label)
+		footer.writeText(": " + field.value)
+		separator = " · "
+	}
 }
 
 func addAdditionalUsage(card *outputCard, usage map[string]any, incomplete any) {
@@ -141,13 +154,20 @@ func eventString(event conversation.Event, key string) string {
 	return value
 }
 
-// Plain-text cards carry no entities or link preview. Keep @mentions inert.
+// Cards carry only the bold title entity and no link preview. Keep @mentions inert.
 var cardPlainText = strings.NewReplacer("@\u200b", "@\u200b", "@", "@\u200b", "\x00", "")
 
-func renderCard(prefix string, card outputCard) string {
+// cardAgentText is a card with a bold title. The prefix only reserves the
+// author line's width.
+func cardAgentText(prefix string, card outputCard) agentTextBody {
+	title, fields := renderCard(prefix, card)
+	return titledAgentBody(title, fields)
+}
+
+// renderCard returns the fitted title and the fields that follow it.
+func renderCard(prefix string, card outputCard) (string, string) {
 	var out strings.Builder
-	out.WriteString(prefix)
-	available := textLimit - textWidth(prefix)
+	available := deliveryTextLimit - textWidth(prefix)
 	fields := slices.Clone(card.fields)
 	// A long tool name cannot crowd out its own input and output.
 	titleLimit := available
@@ -155,7 +175,6 @@ func renderCard(prefix string, card outputCard) string {
 		titleLimit /= 4
 	}
 	title := fitText(cardPlainText.Replace(card.title), titleLimit)
-	out.WriteString(title)
 	available -= textWidth(title)
 	widths := make([]int, 0, len(fields))
 	for i := range fields {
@@ -171,7 +190,7 @@ func renderCard(prefix string, card outputCard) string {
 			out.WriteString(value)
 		}
 	}
-	return out.String()
+	return title, out.String()
 }
 
 func (f cardField) heading() string {
@@ -208,10 +227,8 @@ func fitText(value string, limit int) string {
 
 func (s *outputSink) sendCard(ctx context.Context, current conversation.Conversation, event conversation.Event, card outputCard) delivery.Result {
 	author := s.worker.outputAuthorLine(current, event)
-	prefix := author.prefix()
-	body := strings.TrimPrefix(renderCard(prefix, card), prefix)
 	_, result := s.sendActivity(ctx, event.Role, &activityCard{
-		body: plainAgentText(body), author: string(author), format: agentTextOrdinary,
+		body: cardAgentText(author.prefix(), card), author: string(author), format: agentTextOrdinary,
 	})
 	return result
 }

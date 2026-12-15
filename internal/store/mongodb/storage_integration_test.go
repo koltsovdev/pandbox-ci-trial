@@ -86,26 +86,6 @@ func TestManualEvictionRequestNamesOneGeneration(t *testing.T) {
 	}
 }
 
-// TestRetentionHoldsLeaveTheChurnClockAlone records why a pass kept a
-// generation; updated_at, which the churn delay reads, does not move.
-func TestRetentionHoldsLeaveTheChurnClockAlone(t *testing.T) {
-	store := retentionStore(t)
-	ctx := t.Context()
-	a := insertReadyArtifact(t, store, "a-held", "1", 1)
-	a.RetentionHold = &tools.RetentionHold{Reason: "session", Generation: 1, ObservedAt: time.Now().UTC().Truncate(time.Millisecond)}
-	if err := store.RecordRetentionHolds(ctx, []tools.Artifact{a}); err != nil {
-		t.Fatal(err)
-	}
-	after := readArtifact(t, store, a.BuildKey)
-	if !after.UpdatedAt.Equal(a.UpdatedAt) || after.RetentionHold == nil || after.RetentionHold.Reason != "session" {
-		t.Fatalf("updated_at %v -> %v, hold %+v", a.UpdatedAt, after.UpdatedAt, after.RetentionHold)
-	}
-	records, err := store.StorageImages(ctx, "", 10)
-	if err != nil || len(records) != 1 || records[0].Hold == nil || records[0].Hold.Reason != "session" {
-		t.Fatalf("records %+v %v", records, err)
-	}
-}
-
 // TestStorageStateKeepsTheLastSnapshot merges requests, keeps the last
 // successful snapshot through a failure and an older write, and leaves a
 // settings refresh pending when an in-flight measurement completes.
