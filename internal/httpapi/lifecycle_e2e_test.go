@@ -40,7 +40,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
 	"github.com/koltsovdev/pandbox/internal/environment"
-	"github.com/koltsovdev/pandbox/internal/environmentprobe"
 	"github.com/koltsovdev/pandbox/internal/execution"
 	"github.com/koltsovdev/pandbox/internal/gitlab"
 	"github.com/koltsovdev/pandbox/internal/installation"
@@ -54,7 +53,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/store/mongodb"
 	terminalDomain "github.com/koltsovdev/pandbox/internal/terminal"
-	"github.com/koltsovdev/pandbox/internal/testutil/preparationmeasurement"
 	"github.com/koltsovdev/pandbox/internal/testutil/retainedfiles"
 	"github.com/koltsovdev/pandbox/internal/tools"
 	workspaceDomain "github.com/koltsovdev/pandbox/internal/workspace"
@@ -70,7 +68,7 @@ type e2eResourceRecovery struct {
 }
 
 // e2eAuthProvisioningBarrier exposes the production boundary after Docker has
-// published the stopped auth-owner container and before its installer/start.
+// published the stopped auth-owner container and before its first start.
 // Readers exercised while this call is blocked must remain observational.
 type e2eAuthProvisioningBarrier struct {
 	*dockerRuntime.Runtime
@@ -84,14 +82,16 @@ func newE2EAuthProvisioningBarrier(runtime *dockerRuntime.Runtime) *e2eAuthProvi
 	return &e2eAuthProvisioningBarrier{Runtime: runtime, reached: make(chan struct{}), release: make(chan struct{})}
 }
 
-func (b *e2eAuthProvisioningBarrier) EnsureToolInstaller(ctx context.Context, spec appRuntime.ToolInstallerSpec) (appRuntime.ProvisioningResult, error) {
-	b.reachedOnce.Do(func() { close(b.reached) })
-	select {
-	case <-ctx.Done():
-		return appRuntime.ProvisioningResult{Outcome: appRuntime.OutcomeUnknown}, ctx.Err()
-	case <-b.release:
-		return b.Runtime.EnsureToolInstaller(ctx, spec)
+func (b *e2eAuthProvisioningBarrier) EnsureInitialStart(ctx context.Context, sandbox appRuntime.Sandbox, identity appRuntime.OperationIdentity) (appRuntime.ProvisioningResult, error) {
+	if sandbox.Role == appRuntime.RoleLogin && !strings.HasPrefix(sandbox.SessionID, "login-recovery-") {
+		b.reachedOnce.Do(func() { close(b.reached) })
+		select {
+		case <-ctx.Done():
+			return appRuntime.ProvisioningResult{Outcome: appRuntime.OutcomeUnknown}, ctx.Err()
+		case <-b.release:
+		}
 	}
+	return b.Runtime.EnsureInitialStart(ctx, sandbox, identity)
 }
 
 func (b *e2eAuthProvisioningBarrier) unblock() { b.releaseOnce.Do(func() { close(b.release) }) }
@@ -238,7 +238,17 @@ func TestAPISandboxLifecycle(t *testing.T) {
 	}
 	coldTools := os.Getenv("PANDBOX_E2E_COLD_TOOLS") == "1"
 	prepareCIAuthVolume(t, installationID)
-	runtime, err := dockerRuntime.Open(installationID, slog.Default())
+	var imageOutage *serviceImageOutageProxy
+	var runtime *dockerRuntime.Runtime
+	if coldTools {
+		// The environment family's one runtime, shared by the controller and
+		// the Worker, reaches the Engine through a forwarding proxy that can
+		// refuse one service image digest (environment_service_image_outage).
+		imageOutage = newServiceImageOutageProxy(t)
+		runtime, err = imageOutage.openRuntime(installationID)
+	} else {
+		runtime, err = dockerRuntime.Open(installationID, slog.Default())
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +259,7 @@ func TestAPISandboxLifecycle(t *testing.T) {
 	credentialSource := &e2eGitCredentials{token: gitFixture.token}
 	workspaceProvisioner := provisioning.Workspace{
 		GitLab:      e2eGitProvider{cloneURL: gitFixture.cloneURL, blockedCloneURL: gitFixture.blockedCloneURL, host: gitFixture.host, ca: gitFixture.ca},
-		Credentials: provisioning.EnvironmentProbeCredentials{Source: credentialSource}, Runtime: runtime,
+		Credentials: credentialSource, Runtime: runtime,
 	}
 	authService, err := auth.NewService(store)
 	if err != nil {
@@ -286,22 +296,8 @@ func TestAPISandboxLifecycle(t *testing.T) {
 
 	imageLabels := ciResourceLabels(t)
 	var toolWorker *tools.Worker
-	var probeSocket string
-	var preparationObserver preparationmeasurement.Observer
 	if coldTools {
-		preparationObserver = preparationmeasurement.New(t)
-		probeDir, err := os.MkdirTemp("", "pandbox-probe-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(probeDir) })
-		probeSocket = filepath.Join(probeDir, "manager.sock")
-		t.Setenv("BUILDX_CONFIG", t.TempDir())
 		mise := tools.MiseAdapter{Command: tools.LocalMiseCommand{Binary: "/usr/local/bin/mise", CacheRoot: "/opt/pandbox/mise-cache"}}
-		// This family builds Go/Node/browser workspaces through the real worker.
-		// Core Codex/CLI artifact builds belong to the tools and installer suites;
-		// warming them here can occupy the single artifact executor before the
-		// requested workspace's lock has been frozen.
 		workerRepository := &e2eWorkerRepository{Store: store}
 		workerStarted := time.Now()
 		defer func() {
@@ -310,18 +306,20 @@ func TestAPISandboxLifecycle(t *testing.T) {
 		// Production polls once per second. Each profile pass reads the full
 		// selected catalogs; a 20 ms fixture loop adds database contention while
 		// unrelated Docker workflows run, without proving another behavior.
-		toolWorker, err = tools.NewWorker(workerRepository, nil, tools.BuildxBuilder{DockerBinary: preparationObserver.Docker, OwnerScope: installationID, ImageLabels: imageLabels}, tools.WorkerConfig{PollEvery: time.Second, BuildTimeout: 8 * time.Minute, Lease: 9 * time.Minute, MaxQueued: toolConfig.MaxQueued, Service: toolConfig, EnvironmentProbe: environmentprobe.Client(probeSocket), Mise: mise, ServiceImages: tools.ServiceImageResolver{DockerBinary: "docker"}, Browser: tools.PlaywrightBrowserAdapter{}})
+		toolWorker, err = tools.NewWorker(workerRepository, nil, tools.BuildxBuilder{OwnerScope: installationID, ImageLabels: imageLabels}, tools.WorkerConfig{PollEvery: time.Second, BuildTimeout: 8 * time.Minute, Lease: 9 * time.Minute, MaxQueued: toolConfig.MaxQueued, Service: toolConfig, UnitVolumes: true, Mise: mise, ServiceImages: tools.ServiceImageResolver{EnsureImage: runtime.EnsureImage, EnsureCachedImage: runtime.EnsureCachedImage}, Browser: tools.PlaywrightBrowserAdapter{}})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	var defaultProfile environment.Profile
+	var loginCatalog e2eLocalToolCatalog
 	if !coldTools {
 		defaultProfile = seedReadyDefaultE2E(t, ctx, store, baseImageID, os.Getenv("PANDBOX_TEST_WORKSPACE_IMAGE"))
+		loginCatalog = seedMountedCodexE2E(t, ctx, installationID, image, codexAuthImage)
 	}
 	authProvisioning := newE2EAuthProvisioningBarrier(runtime)
 	defer authProvisioning.unblock()
-	integrationService, err := integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, authProvisioning, e2eLocalToolCatalog{Base: e2eLocalImage(t, ctx, image), Bundle: e2eLocalImage(t, ctx, codexAuthImage)}, slog.Default())
+	integrationService, err := integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, authProvisioning, loginCatalog, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,16 +421,6 @@ func TestAPISandboxLifecycle(t *testing.T) {
 	}
 	lifecycleController.Start()
 	defer lifecycleController.Close()
-	var preparationProbes *measuredProbeSessions
-	if coldTools {
-		preparationProbes = &measuredProbeSessions{Service: sessionService, samples: make(chan confirmationMeasurement, 1), denials: make(chan error, 1), nanoCPUs: preparationObserver.NanoCPUs}
-		probe := &environmentprobe.Manager{Scope: probeScope, Store: store, Sessions: preparationProbes, Runtime: runtime, Logger: slog.Default()}
-		closeProbe, err := environmentprobe.Listen(quotaManager.Context(), probeSocket, probe, slog.Default())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer closeProbe()
-	}
 	// A second Pandbox installation can share the Docker Engine but must never
 	// discover or delete this installation's containers during reconciliation.
 	foreignRuntime, err := dockerRuntime.Open("ffffffffffffffffffffffffffffffff", slog.Default())
@@ -525,7 +513,7 @@ func TestAPISandboxLifecycle(t *testing.T) {
 			},
 			Browser: &environment.BrowserChoice{ID: "playwright-chromium", Selector: environment.Selector{Kind: environment.SelectExact, Version: "1.63.0"}},
 		}
-		runEnvironmentProfileDockerE2E(t, ctx, server.URL, token, login.Token, store, sessionService, runtime, toolWorker, probeSocket, definition, gitFixture, quotaManager, preparationObserver, preparationProbes, limitCollector)
+		runEnvironmentProfileDockerE2E(t, ctx, server.URL, token, login.Token, store, sessionService, runtime, toolWorker, definition, gitFixture, quotaManager, limitCollector, imageOutage)
 		return
 	}
 	phase("fixture_setup")
@@ -561,6 +549,13 @@ func TestAPISandboxLifecycle(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("Codex auth owner did not reach the stopped-container provisioning boundary")
 	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stop()
+		if err := integrationService.Disconnect(cleanup, login.Owner.ID, "codex"); err != nil {
+			t.Errorf("disconnect the fixture login before removing its unit: %v", err)
+		}
+	}()
 	var stoppedOwner appRuntime.Sandbox
 	managedAtBoundary, err := runtime.ListManaged(ctx)
 	if err != nil {
@@ -775,7 +770,7 @@ func TestAPISandboxLifecycle(t *testing.T) {
 				closeConversations.replace(conversationService)
 				handlerConfig.Conversations = nil
 				if serveConversations {
-					engine := conversation.NewService(store, store, sessionService, replacement, slog.New(slog.NewTextHandler(io.Discard, nil)))
+					engine := conversation.NewService(store, sessionService, replacement, slog.New(slog.NewTextHandler(io.Discard, nil)))
 					engine.SetSessionFence(terminalService)
 					recovery, stopRecovery := context.WithTimeout(ctx, 30*time.Second)
 					err := engine.Recover(recovery)
@@ -896,6 +891,15 @@ for credential in "$HOME/.netrc" "$HOME/.gitconfig" "$HOME/.config/glab-cli/conf
   test "$(stat -c %u:%g "$credential")" = 1000:1000
   test "$(stat -c %a "$credential")" = 600
 done
+author=$(git var GIT_AUTHOR_IDENT)
+test "${author% * *}" = 'Pandbox Agent <agent@pandbox.invalid>'
+committer=$(git var GIT_COMMITTER_IDENT)
+test "${committer% * *}" = 'Pandbox Agent <agent@pandbox.invalid>'
+git config user.email repo@example.invalid
+test "$(git var GIT_AUTHOR_IDENT | cut -d '>' -f 1)" = 'Pandbox Agent <repo@example.invalid'
+git config --unset user.email
+test "$(git config --get-all remote.origin.fetch)" = '+refs/heads/*:refs/remotes/origin/*'
+git rev-parse --verify -q refs/remotes/origin/handoff/e2e >/dev/null
 printf authenticated-clone-ok`},
 		WorkingDir: "/workspace/repo", Environment: []string{"E2E_EXPECTED_CODEX_VERSION=" + expectedCodexVersion}, Timeout: 15 * time.Second,
 	})
@@ -2320,6 +2324,7 @@ fi
 printf repository_publish > /srv/setup-stage
 git -C /srv/source add .
 git -C /srv/source commit -qm initial
+git -C /srv/source branch handoff/e2e
 git clone -q --bare /srv/source /srv/repo.git
 git --git-dir=/srv/repo.git update-server-info
 if [ "$PREPARE_PROJECT" = 1 ]; then
@@ -2623,7 +2628,7 @@ func seedCoreCatalogE2E(t *testing.T, ctx context.Context, s *mongodb.Store, con
 // would stay stopping.
 func e2eConversationEngine(t *testing.T, store *mongodb.Store, sessions *session.Service, executions *execution.Service) *conversation.Service {
 	t.Helper()
-	engine := conversation.NewService(store, store, sessions, executions, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	engine := conversation.NewService(store, sessions, executions, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(engine.Close)
 	return engine
 }

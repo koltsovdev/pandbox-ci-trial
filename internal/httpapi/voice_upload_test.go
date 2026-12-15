@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/auth"
@@ -34,7 +35,7 @@ func TestVoiceTranscriptionValidatesTheBody(t *testing.T) {
 		{"wrong field", []audioPart{{name: "file", fileName: "a.webm", contentType: "audio/webm", data: "x"}}, http.StatusBadRequest, "invalid_request"},
 		{"unknown type", []audioPart{{name: "audio", fileName: "a.ogg", contentType: "audio/ogg", data: "x"}}, http.StatusUnsupportedMediaType, "audio_unsupported"},
 		{"text type", []audioPart{{name: "audio", fileName: "a.txt", contentType: "text/plain", data: "x"}}, http.StatusUnsupportedMediaType, "audio_unsupported"},
-		{"empty audio", []audioPart{webmPart("")}, http.StatusUnprocessableEntity, "transcription_empty"},
+		{"empty audio", []audioPart{webmPart("")}, http.StatusUnprocessableEntity, "recording_empty"},
 		{"no parts", nil, http.StatusBadRequest, "invalid_request"},
 	} {
 		response := f.send(test.parts...)
@@ -66,27 +67,39 @@ func TestVoiceTranscriptionValidatesTheBody(t *testing.T) {
 	}
 }
 
-// A slow upload is bounded by its own deadline, not the Manager's ReadTimeout.
+// Scale the voice deadline so the test exceeds the old two-minute budget
+// without waiting minutes on the test runner.
+type scaledVoiceDeadline struct{ http.ResponseWriter }
+
+func (w scaledVoiceDeadline) SetReadDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(time.Now().Add(time.Until(deadline) / 120))
+}
+
 func TestVoiceUploadOutlivesTheServerReadTimeout(t *testing.T) {
 	f := newVoiceFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"text":"slow upload"}`)
 	})
 	f.connectKey()
-	server := httptest.NewUnstartedServer(f.handler)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.handler.ServeHTTP(scaledVoiceDeadline{w}, r)
+	}))
 	server.Config.ReadTimeout = 200 * time.Millisecond
 	server.Start()
 	defer server.Close()
+
 	body, contentType := multipartBody(webmPart(voiceAudio))
 	reader, writer := io.Pipe()
 	go func() {
-		payload := body.Bytes()
-		half := len(payload) / 2
-		_, _ = writer.Write(payload[:half])
-		time.Sleep(500 * time.Millisecond)
-		_, _ = writer.Write(payload[half:])
-		_ = writer.Close()
+		defer writer.Close()
+		half := strings.Index(body.String(), "\r\n\r\n") + 5
+		_, _ = writer.Write(body.Bytes()[:half])
+		time.Sleep(1400 * time.Millisecond)
+		_, _ = writer.Write(body.Bytes()[half:])
 	}()
-	request, _ := http.NewRequest(http.MethodPost, server.URL+voiceTranscriptPath, reader)
+	request, err := http.NewRequest(http.MethodPost, server.URL+voiceTranscriptPath, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	request.Header.Set("Content-Type", contentType)
 	request.Header.Set("Origin", voiceOrigin)
 	request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: voiceCookie})
@@ -98,5 +111,16 @@ func TestVoiceUploadOutlivesTheServerReadTimeout(t *testing.T) {
 	payload, _ := io.ReadAll(response.Body)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), "slow upload") {
 		t.Fatalf("response = %d %s", response.StatusCode, payload)
+	}
+}
+
+func TestVoiceUploadTimeoutHasItsOwnCode(t *testing.T) {
+	f := newVoiceFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("timed out upload reached OpenAI") })
+	f.connectKey()
+	body, contentType := multipartBody(webmPart(strings.Repeat("audio", 2000)))
+	prefix := strings.NewReader(body.String()[:8192])
+	response := f.upload(voiceOrigin, "cookie", io.MultiReader(prefix, iotest.ErrReader(os.ErrDeadlineExceeded)), contentType)
+	if response.Code != http.StatusRequestTimeout || errorCode(t, response) != "audio_upload_timeout" {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body)
 	}
 }

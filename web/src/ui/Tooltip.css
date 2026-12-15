@@ -9,3 +9,33 @@
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-size: .76rem;
 }
+.ui-tooltip-action {
+  max-width: min(220px, calc(100vw - 1rem));
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--neutral-black);
+  color: var(--neutral-paper);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+}
+.ui-tooltip-description {
+  display: block;
+  margin-block-start: 2px;
+  color: var(--color-secondary);
+  font-weight: 400;
+}
+.ui-tooltip-action .ui-tooltip-description {
+  color: color-mix(in srgb, var(--neutral-paper) 75%, var(--neutral-black));
+}
+.ui-tooltip-shortcut { display: flex; justify-content: center; gap: 2px; padding-block: 4px; }
+.ui-tooltip-shortcut kbd {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--neutral-paper) 8%, var(--neutral-black));
+  color: color-mix(in srgb, var(--neutral-paper) 75%, var(--neutral-black));
+  font: inherit;
+  line-height: 16px;
+}
