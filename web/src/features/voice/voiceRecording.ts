@@ -1,4 +1,5 @@
 import type { VoiceDependencies, VoiceTarget } from "./voiceTypes";
+import type { VoiceLevel } from "./voiceLevel";
 
 export const MAX_RECORDING_MS = 5 * 60_000;
 // Below OpenAI's 25 MB limit with room for the multipart framing.
@@ -13,13 +14,13 @@ export function stopTracks(stream?: MediaStream) {
 
 /**
  * Owns every resource of one recording: the focus hold, microphone tracks,
- * recorder, chunks, limit timer and upload cancellation. release() frees
+ * recorder, chunks and limit timer. release() frees
  * all of them and is safe at any point, including after a failed start.
  */
 export class VoiceRecording {
   stream?: MediaStream;
   recorder?: MediaRecorder;
-  abort?: AbortController;
+  sendTranscript?: ReturnType<NonNullable<VoiceTarget["pinSend"]>>;
   private chunks: Blob[] = [];
   private bytes = 0;
   private timer = 0;
@@ -28,6 +29,7 @@ export class VoiceRecording {
   constructor(
     readonly target: VoiceTarget,
     readonly mimeType: string,
+    private level?: VoiceLevel,
   ) {
     this.releaseFocus = target.holdFocus();
   }
@@ -44,11 +46,18 @@ export class VoiceRecording {
     this.recorder.ondataavailable = (event) => this.collect(event.data, events.onLimit);
     this.recorder.onstop = events.onStopped;
     this.recorder.start(CHUNK_MS);
+    this.level?.attach(stream);
     this.timer = window.setTimeout(events.onLimit, MAX_RECORDING_MS);
   }
 
-  stopClock() {
+  readLevel() {
+    return this.level?.read() ?? 0;
+  }
+
+  stopCapture() {
     window.clearTimeout(this.timer);
+    this.level?.close();
+    this.level = undefined;
   }
 
   /** The recorded audio with the recorder's actual type; chunks are dropped. */
@@ -59,9 +68,8 @@ export class VoiceRecording {
   }
 
   release() {
-    this.stopClock();
+    this.stopCapture();
     this.focusReturned();
-    this.abort?.abort();
     this.detachRecorder();
     stopTracks(this.stream);
     this.chunks = [];

@@ -82,6 +82,15 @@ func testChatPresentationRollback(t *testing.T) {
 		installation.ChatPresentationPatch{AuthorDisplay: installation.ChatAuthorLine}); err != nil || got != mmSaved {
 		t.Fatalf("Mattermost update: %+v, %v", got, err)
 	}
+	disabled := installation.ChatMessagePeer | installation.ChatMessageTools
+	tgSaved.DisabledMessageSources = disabled
+	if got, err := store.SaveChatPresentation(ctx, owner, installation.ChatTelegram,
+		installation.ChatPresentationPatch{DisabledMessageSources: &disabled}); err != nil || got != tgSaved {
+		t.Fatalf("filter update lost presentation: %+v, %v", got, err)
+	}
+	if got, err := store.LoadChatPresentation(ctx, owner, installation.ChatMattermost); err != nil || got != mmSaved {
+		t.Fatalf("filter crossed provider scope: %+v, %v", got, err)
+	}
 	// The previous installation validator and owner setting writers use
 	// this same schema and dotted updates. The previous credential decoder
 	// sees exactly the old JSON and never reads the presentation document.
@@ -134,5 +143,11 @@ func testChatPresentationRollback(t *testing.T) {
 	}
 	if got, err := reopened.LoadChatPresentation(ctx, "another-owner", installation.ChatTelegram); err != nil || got != telegramDefault {
 		t.Fatalf("preference crossed owner scope: %+v, %v", got, err)
+	}
+	allVisible := installation.ChatMessageFilter(0)
+	tgSaved.DisabledMessageSources = 0
+	if got, err := reopened.SaveChatPresentation(ctx, owner, installation.ChatTelegram,
+		installation.ChatPresentationPatch{DisabledMessageSources: &allVisible}); err != nil || got != tgSaved {
+		t.Fatalf("re-enabling all messages did not restore defaults: %+v, %v", got, err)
 	}
 }

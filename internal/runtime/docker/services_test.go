@@ -240,6 +240,27 @@ func TestServiceProbeCancellationClosesHijackedStream(t *testing.T) {
 	}
 }
 
+// Between readiness checks the health observer confirms a running service
+// without a docker exec, and starts a stopped one and reports it pending,
+// as ObserveServiceReady does.
+func TestObserveServiceRunningStartsAStoppedServiceWithoutItsCheck(t *testing.T) {
+	runtime := &Runtime{installationID: "test-installation"}
+	spec := appRuntime.ServiceResourceSpec{SessionID: "sandbox-a", OperationID: "op-a", SpecFingerprint: "spec-a", Manifest: environment.Service{ID: "mongo", Version: "7.0.30", Image: "mongo@sha256:abc", PlatformDigest: "sha256:abc"}}
+	options := serviceContainerOptions(runtime, spec)
+	running := true
+	engine := &failureEngine{containerLabels: options.Config.Labels, containerImage: "sha256:" + spec.Manifest.Image, containerRunning: &running, startSetsRunning: true}
+	runtime.engine = engine
+	observed, err := runtime.ObserveServiceRunning(context.Background(), spec)
+	if err != nil || observed.Outcome != appRuntime.OutcomeConfirmed || observed.ObservedAt.IsZero() || engine.execCreate.Cmd != nil || len(engine.containerEvents) != 0 {
+		t.Fatalf("running service: %+v %v, exec %q, events %q", observed, err, engine.execCreate.Cmd, engine.containerEvents)
+	}
+	running = false
+	observed, err = runtime.ObserveServiceRunning(context.Background(), spec)
+	if err != nil || observed.Outcome != appRuntime.OutcomePending || !running || strings.Join(engine.containerEvents, ",") != "start" || engine.execCreate.Cmd != nil {
+		t.Fatalf("stopped service: %+v %v, running %v, exec %q, events %q", observed, err, running, engine.execCreate.Cmd, engine.containerEvents)
+	}
+}
+
 func TestServiceContainersHavePrivateResourcesAndExactFence(t *testing.T) {
 	runtime := &Runtime{installationID: "installation-a"}
 	for _, service := range []string{"mongo", "postgres", "redis"} {

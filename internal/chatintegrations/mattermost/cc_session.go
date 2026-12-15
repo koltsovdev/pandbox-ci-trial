@@ -98,7 +98,7 @@ func (p *roomPresence) sendCcSessions(ctx context.Context, updates <-chan observ
 			return
 		case observation := <-updates:
 			now := time.Now()
-			if now.Before(next) || !now.Before(observation.at.Add(roomPresenceTTL)) {
+			if p.recovery.deliveryBlocked() || now.Before(next) || !now.Before(observation.at.Add(roomPresenceTTL)) {
 				continue
 			}
 			p.discoverCcSession(ctx)
@@ -114,6 +114,9 @@ func (p *roomPresence) sendCcSessions(ctx context.Context, updates <-chan observ
 				continue
 			}
 			err := p.patchCcSession(ctx, ccSession{ccSessionStatus: state, ActiveAt: now.UnixMilli()})
+			if errors.Is(err, errDecorationPaused) {
+				continue
+			}
 			if err == nil {
 				written, seen = state, true
 				p.resetCcWarning()
@@ -195,12 +198,16 @@ func ccSessionRejected(err error) bool {
 func (p *roomPresence) patchCcSession(ctx context.Context, state ccSession) error {
 	ctx, cancel := context.WithTimeout(ctx, roomPresenceTimeout)
 	defer cancel()
-	return p.pacer.Attempt(ctx, p.checkLink, func(ctx context.Context) error {
+	send := func(ctx context.Context) error {
 		// Check again after waiting for a write turn. A replaced observer
 		// cannot put its indicator back or clear the new room's identity.
 		if err := p.checkLink(ctx); err != nil {
 			return err
 		}
 		return p.client.patchChannelCcSession(ctx, p.channelID, state)
-	})
+	}
+	if state.Active {
+		return p.writeDecoration(ctx, send)
+	}
+	return p.pacer.Attempt(ctx, p.checkLink, send)
 }
