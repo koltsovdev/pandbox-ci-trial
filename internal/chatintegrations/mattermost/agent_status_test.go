@@ -1,9 +1,11 @@
 package mattermost
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
@@ -81,6 +83,62 @@ func TestMattermostMessageRefusalsUseTheSenderThread(t *testing.T) {
 	checkEventNotice(t, writes, result, anchor.ID, "Message to Claude refused: The inbox is full.")
 	event.Type = conversation.EventSandboxMessageRefused
 	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, event), "", "")
+}
+
+func TestMattermostPostsOneNoticeForSandboxDeletion(t *testing.T) {
+	sender, writes := newEventNoticeSender(t)
+	current := noticePair()
+	current.Status, current.StatusReason = conversation.StatusStopped, conversation.ReasonSandboxClosed
+	sender.worker.service.deps.Conversations = deletionNoticeConversations{&restartConversations{current: current}}
+	for _, role := range current.Roles() {
+		event := conversation.Event{Type: conversation.EventAgentStatus, Role: role,
+			Data: map[string]any{"state": "stopped", "reason": "sandbox_closed"}}
+		checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, event), "", "")
+	}
+	turn := conversation.Event{Type: conversation.EventAgentTurn, Role: conversation.Primary,
+		Data: map[string]any{"phase": "completed", "status": "interrupted", "reason": "sandbox_closed"}}
+	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, turn), "", "")
+	unknown := conversation.Event{Type: conversation.EventMessageUnknown, Role: conversation.Primary,
+		Data: map[string]any{"message_id": "input", "reason": conversation.ReasonSandboxClosed}}
+	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, unknown), "", "")
+	event := conversation.Event{Type: conversation.EventConversationStatus,
+		Data: map[string]any{"status": "stopped", "reason": "sandbox_closed"}}
+	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, event), "", "The sandbox was closed. The connection has ended.")
+}
+
+type deletionNoticeConversations struct{ *restartConversations }
+
+func (deletionNoticeConversations) Message(context.Context, string, string, string) (conversation.Message, error) {
+	return conversation.Message{ID: "input", To: conversation.Primary}, nil
+}
+
+func TestMattermostReportsIncompleteSandboxDeletionAndInterruptedWork(t *testing.T) {
+	sender, writes := newEventNoticeSender(t)
+	current := noticePair()
+	current.Status = conversation.StatusActive
+	source := &restartConversations{current: current}
+	sender.worker.service.deps.Conversations = deletionNoticeConversations{source}
+	turn := conversation.Event{Type: conversation.EventAgentTurn, Role: conversation.Primary,
+		Data: map[string]any{"phase": "completed", "status": "interrupted", "reason": conversation.ReasonSandboxClosed}}
+	unknown := conversation.Event{Type: conversation.EventMessageUnknown, Role: conversation.Primary,
+		Data: map[string]any{"message_id": "input", "reason": conversation.ReasonSandboxClosed}}
+	for _, event := range []conversation.Event{turn, unknown} {
+		if got := sender.SendEvent(t.Context(), current, event); got.Outcome != delivery.PendingOutcome || len(writes) != 0 {
+			t.Fatalf("published %s while deletion was pending: %+v", event.Type, got)
+		}
+	}
+	source.current.Status, source.current.StatusReason = conversation.StatusStopped, conversation.ReasonSandboxDeleteIncomplete
+	if result := sender.SendEvent(t.Context(), current, turn); result.Outcome != delivery.Delivered {
+		t.Fatalf("interrupted turn was not delivered: %+v", result)
+	}
+	card := inboundReceive(t, writes)
+	if props, _ := json.Marshal(card.Props); !strings.Contains(string(props), "Interrupted") {
+		t.Fatalf("interrupted turn post = %+v", card)
+	}
+	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, unknown), "", "A message to the primary agent has an unknown outcome (process stopped): it may have reached the agent and is not sent again. Check before you repeat it.")
+	status := conversation.Event{Type: conversation.EventConversationStatus,
+		Data: map[string]any{"status": "stopped", "reason": conversation.ReasonSandboxDeleteIncomplete}}
+	checkEventNotice(t, writes, sender.SendEvent(t.Context(), current, status), "", "The sandbox deletion did not finish. The conversation has stopped.")
 }
 
 func TestMattermostCancelNoticesUseFinalStandaloneOutcomes(t *testing.T) {

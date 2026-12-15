@@ -380,8 +380,7 @@ type Conversation struct {
 	// a running conversation is read. Zero: every event up to EventSeq is
 	// served.
 	Unpublished uint64 `bson:"-" json:"-"`
-	// IdleSeconds is the idle stop in force (the owner's idle_seconds), set
-	// when a running conversation is read.
+	// IdleSeconds describes the idle timeout in an open runner's snapshot.
 	IdleSeconds *int `bson:"-" json:"-"`
 
 	// The messenger projection follows the sandbox's position and runtime
@@ -484,7 +483,7 @@ const (
 	EventMessageUnknown       = "message.unknown"        // data: message_id, to, reason: it may have reached the process that ended
 	EventMessageRequeued      = "message.requeued"       // data: message_id, to, reason: definitely not written; accepted again
 	EventMessageEdited        = "message.edited"         // data: message_id, revision, text
-	EventUserInput            = "user.input"             // data: message_id, to, text, delivery
+	EventUserInput            = "user.input"             // data: message_id, to, text, delivery, client_ref (when the send had one)
 	EventAgentNotice          = "agent.notice"           // data: message_id, to, reason, text: a V1 system notice owed to the agent
 	EventAgentNoticeDelivered = "agent.notice.delivered" // data: message_id, to: the provider confirmed the notice
 	EventOperationState       = "operation.state"        // data: operation_id, kind, state, state_reason, target_turn_id (step 3)

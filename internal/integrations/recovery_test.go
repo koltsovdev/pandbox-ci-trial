@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -492,6 +493,29 @@ func TestRecoveryReplaysEveryProvisioningCheckpointAfterLostWriteAndManagerResta
 	for _, step := range []codexConnectionStep{stepResolveSpec, stepEnsureContainer, stepEnsureTools, stepObserveTools, stepRecordTools, stepCleanupTools, stepEnsureStart, stepVerifyRuntime, stepVerifyAndAccept} {
 		t.Run(string(step), func(t *testing.T) {
 			s, _, old := newRecoveryFixture(t, "")
+			legacyInstaller := slices.Contains([]codexConnectionStep{stepEnsureTools, stepObserveTools, stepRecordTools, stepCleanupTools}, step)
+			if legacyInstaller {
+				// An earlier Manager can have frozen an image-bound candidate.
+				// New candidates use mounted units and skip these steps.
+				for range 2 {
+					if err := s.reconcileCodexConnection(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				previous, err := s.connections.load(t.Context(), "owner")
+				if err != nil || previous.Metadata.Step != stepResolveSpec {
+					t.Fatalf("prepare the legacy recovery candidate: %+v, %v", previous.Metadata, err)
+				}
+				next := previous.Metadata
+				base, ref := fixtureLegacyCodexBinding()
+				next.Image, next.LocalImage = base.ImageID, base
+				next.ToolImage, next.ToolLocalImage, next.ToolArtifact = ref.LocalImage.ImageID, ref.LocalImage, &ref
+				next.SpecFingerprint, next.Step = strings.Repeat("e", 64), stepEnsureContainer
+				next.AgentEnvironment = []string{"PANDBOX_RUNTIME_CODEX_AUTH_GENERATION=" + next.Generation}
+				if _, outcome, err := s.connections.replace(t.Context(), "owner", previous, next); outcome != credentials.WriteApplied || err != nil {
+					t.Fatalf("freeze the legacy recovery binding: %v, %v", outcome, err)
+				}
+			}
 			stored, err := s.connections.load(t.Context(), "owner")
 			if err != nil {
 				t.Fatal(err)

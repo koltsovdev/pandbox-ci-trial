@@ -1,7 +1,6 @@
 package mongodb
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -18,6 +17,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/execution"
 	"github.com/koltsovdev/pandbox/internal/installation"
 	"github.com/koltsovdev/pandbox/internal/observability"
@@ -47,6 +47,7 @@ const (
 	ToolReleasesCollection        = "tool_releases"
 	ToolCatalogsCollection        = "tool_catalogs"
 	ToolArtifactsCollection       = "tool_artifacts"
+	ToolUnitsCollection           = "tool_units"
 	ToolWorkerStateCollection     = "tool_worker_state"
 	EnvironmentProfilesCollection = "environment_profiles"
 	StorageCollection             = "storage_measurements"
@@ -72,6 +73,7 @@ var collectionNames = [...]string{
 	ToolReleasesCollection,
 	ToolCatalogsCollection,
 	ToolArtifactsCollection,
+	ToolUnitsCollection,
 	ToolWorkerStateCollection,
 	EnvironmentProfilesCollection,
 	APIConnectionsCollection,
@@ -80,6 +82,7 @@ var collectionNames = [...]string{
 	ConversationRetentionCollection,
 	ConversationMessagesCollection,
 	RecentConfigurationsCollection,
+	RecentAgentModelsCollection,
 	MattermostLinksCollection,
 	TelegramLinksCollection,
 	StorageCollection,
@@ -96,6 +99,8 @@ type Store struct {
 	// floors are the conversations' event floors (history_events.go).
 	floors eventFloors
 	recaps recapGenerationGates
+	// defaultPins replaces this build's pins in tests; nil uses them.
+	defaultPins func() (tools.DefaultPins, error)
 }
 
 func Open(ctx context.Context, uri string) (*Store, error) {
@@ -154,9 +159,6 @@ func (s *Store) Initialize(ctx context.Context) error {
 	}
 	if err := s.bootstrapDefaultEnvironmentProfile(ctx); err != nil {
 		return fmt.Errorf("bootstrap default environment profile: %w", err)
-	}
-	if err := s.migratePairIdleSeconds(ctx); err != nil {
-		return fmt.Errorf("migrate pair idle settings to seconds: %w", err)
 	}
 	return nil
 }
@@ -380,6 +382,7 @@ func collectionValidators() map[string]bson.M {
 		ConversationRetentionCollection: conversationRetentionValidator(),
 		ConversationMessagesCollection:  conversationMessageValidator(),
 		RecentConfigurationsCollection:  recentConfigurationValidator(),
+		RecentAgentModelsCollection:     recentAgentModelValidator(),
 		MattermostLinksCollection:       mattermostLinksValidator(),
 		TelegramLinksCollection:         telegramLinksValidator(),
 		EnvironmentProfilesCollection: jsonSchema([]string{"owner_id", "active", "name", "revision", "definition", "status", "created_at", "updated_at"}, bson.M{
@@ -593,7 +596,9 @@ func collectionValidators() map[string]bson.M {
 					"display_state": bson.M{"enum": bson.A{string(terminal.DisplayLive), string(terminal.DisplayRestoring), string(terminal.DisplayPaused)}}, "display_reason": bson.M{"bsonType": "string"}, "display_cursor": bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 0},
 					"exit_code": bson.M{"bsonType": bson.A{"int", "long"}}, "end_reason": bson.M{"enum": bson.A{string(terminal.EndShellExited), string(terminal.EndStartFailed), string(terminal.EndOutputLimitExceeded), string(terminal.EndUserTerminated), string(terminal.EndRuntimeLost), string(terminal.EndContainerStopped), string(terminal.EndContainerRestarted), string(terminal.EndTerminationUnconfirmed), string(terminal.EndUnknown), string(terminal.EndRuntimeIncompatible)}},
 					"created_at": bson.M{"bsonType": "date"}, "started_at": bson.M{"bsonType": "date"}, "stop_requested_at": bson.M{"bsonType": "date"}, "ended_at": bson.M{"bsonType": "date"}, "closed_at": bson.M{"bsonType": "date"}, "detected_at": bson.M{"bsonType": "date"},
-					"state": bson.M{"enum": bson.A{string(terminal.StateStarting), string(terminal.StateRunning), string(terminal.StateStopping), string(terminal.StateEnded)}},
+					"first_agent_bound_at":   bson.M{"bsonType": "date"},
+					"initial_model_recorded": bson.M{"bsonType": "bool"},
+					"state":                  bson.M{"enum": bson.A{string(terminal.StateStarting), string(terminal.StateRunning), string(terminal.StateStopping), string(terminal.StateEnded)}},
 				},
 			},
 		},
@@ -725,6 +730,8 @@ func collectionValidators() map[string]bson.M {
 			"retention_pass":      bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 0},
 			"retention_cursor":    bson.M{"bsonType": "string"},
 			"retention_consumers": bson.M{"bsonType": "object", "required": bson.A{"manager_generation", "protocol", "recorded_at"}},
+			// Display only, written by the live Worker and never read by a decision.
+			"service_images": serviceImageReportSchema(),
 		}),
 		StorageCollection: jsonSchema([]string{"requested", "completed"}, bson.M{
 			"requested": bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 0}, "completed": bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 0},
@@ -752,6 +759,7 @@ func collectionValidators() map[string]bson.M {
 		bson.M{"required": bson.A{"kind", "environment", "build_input", "build_input_digest"}},
 	}
 	validators[CoarseResourceSamplesCollection] = validators[ResourceSamplesCollection]
+	validators[ToolUnitsCollection] = toolUnitValidator()
 	return validators
 }
 
@@ -874,6 +882,23 @@ func (s *Store) ListSessionExecutions(ctx context.Context, ownerID, sessionID st
 	return records, nil
 }
 
+func serviceImageReportSchema() bson.M {
+	return bson.M{"bsonType": "object", "required": bson.A{"instance_id", "updated_at", "images"}, "properties": bson.M{
+		"instance_id": bson.M{"bsonType": "string", "minLength": 1}, "updated_at": bson.M{"bsonType": "date"},
+		"images": bson.M{"bsonType": "array", "maxItems": tools.ServiceImageReportLimit, "items": bson.M{
+			"bsonType": "object", "required": bson.A{"service", "version", "image", "platform", "state", "observed_at"},
+			"properties": bson.M{
+				"service": bson.M{"bsonType": "string", "minLength": 1}, "version": bson.M{"bsonType": "string"},
+				"image": bson.M{"bsonType": "string", "minLength": 1}, "platform": bson.M{"bsonType": "string", "minLength": 1},
+				"state": bson.M{"enum": bson.A{tools.ServiceImageAvailable, tools.ServiceImagePulling, tools.ServiceImageWaitingForDownload,
+					tools.ServiceImageWaiting, tools.ServiceImageBlocked, tools.ServiceImageUnknown}},
+				"reason_code": bson.M{"bsonType": "string"}, "reason": bson.M{"bsonType": "string"},
+				"next_attempt_at": bson.M{"bsonType": "date"}, "observed_at": bson.M{"bsonType": "date"},
+			},
+		}},
+	}}
+}
+
 func jsonSchema(required []string, properties bson.M) bson.M {
 	return bson.M{"$jsonSchema": bson.M{"bsonType": "object", "required": required, "properties": properties}}
 }
@@ -938,6 +963,9 @@ func indexDefinitions() map[string][]mongo.IndexModel {
 			{Keys: bson.D{{Key: "lifecycle.next_attempt_at", Value: 1}, {Key: "_id", Value: 1}}, Options: options.Index().SetName("lifecycle_due")},
 			{Keys: bson.D{{Key: "owner_id", Value: 1}, {Key: "first_ready_at", Value: -1}, {Key: "tools.name", Value: 1}, {Key: "tools.version", Value: 1}}, Options: options.Index().SetName("owner_tool_history")},
 			{Keys: bson.D{{Key: "owner_id", Value: 1}, {Key: "repository_id", Value: 1}, {Key: "first_work_ready_at", Value: -1}}, Options: options.Index().SetName("owner_repository_work_history")},
+			// The viewer's own sandboxes of one profile release, newest first,
+			// for the profile's last-start marks.
+			{Keys: bson.D{{Key: "owner_id", Value: 1}, {Key: "profile_id", Value: 1}, {Key: "release_id", Value: 1}, {Key: "created_at", Value: -1}}, Options: options.Index().SetName("owner_profile_release_history")},
 		},
 		TerminalsCollection: {
 			{Keys: bson.D{{Key: "session_id", Value: 1}, {Key: "operation_id", Value: 1}}, Options: options.Index().SetName("session_operation_unique").SetUnique(true)},
@@ -1027,6 +1055,10 @@ func indexDefinitions() map[string][]mongo.IndexModel {
 			{Keys: bson.D{{Key: "status", Value: 1}, {Key: "cleanup_pending", Value: 1}, {Key: "cleanup_next_attempt_at", Value: 1}, {Key: "created_at", Value: 1}, {Key: "_id", Value: 1}}, Options: options.Index().SetName("artifact_cleanup")},
 			{Keys: bson.D{{Key: "lease_expires_at", Value: 1}}, Options: options.Index().SetName("artifact_lease")},
 			{Keys: bson.D{{Key: "admission_slot", Value: 1}}, Options: options.Index().SetName("active_artifact_slot_unique").SetUnique(true).SetPartialFilterExpression(bson.M{"status": bson.M{"$in": bson.A{tools.ArtifactReserved, tools.ArtifactQueued, tools.ArtifactBuilding}}, "admission_slot": bson.M{"$exists": true}})},
+		},
+		ToolUnitsCollection: {
+			{Keys: bson.D{{Key: "status", Value: 1}, {Key: "next_attempt_at", Value: 1}, {Key: "created_at", Value: 1}}, Options: options.Index().SetName("tool_unit_due")},
+			{Keys: bson.D{{Key: "source", Value: 1}, {Key: "next_attempt_at", Value: -1}}, Options: options.Index().SetName("tool_unit_source_wait")},
 		},
 		EnvironmentProfilesCollection: {
 			{Keys: bson.D{{Key: "owner_id", Value: 1}, {Key: "name", Value: 1}}, Options: options.Index().SetName("active_owner_name_unique").SetUnique(true).SetPartialFilterExpression(bson.M{"active": true})},
@@ -1703,7 +1735,7 @@ func (s *Store) EnsureArtifact(ctx context.Context, artifact tools.Artifact, max
 	now := time.Now().UTC()
 	artifact.CreatedAt, artifact.UpdatedAt, artifact.Generation = now, now, 0
 	// Provisional dates keep untouched rows readable by the previous worker.
-	// ClaimArtifact replaces them atomically when this cycle's work starts.
+	// The predecessor may use them when it claims the row.
 	artifact.CycleStartedAt, artifact.CycleDeadline = now, now.Add(tools.ArtifactCycleBudget)
 	artifact.ExecutionAttempts, artifact.DependencyChecks = 0, 0
 	artifact.Progress = &tools.ArtifactProgress{Stage: "queued", StageStartedAt: now, LastProgressAt: now, Revision: 0}
@@ -1737,40 +1769,6 @@ func (s *Store) Artifact(ctx context.Context, key string) (tools.Artifact, error
 	return artifact, err
 }
 
-func (s *Store) ActivateArtifact(ctx context.Context, key string) (tools.Artifact, error) {
-	if err := s.checkMutation(); err != nil {
-		return tools.Artifact{}, err
-	}
-	var reserved tools.Artifact
-	if err := s.database.Collection(ToolArtifactsCollection).FindOne(ctx, bson.M{"_id": key, "status": tools.ArtifactReserved}).Decode(&reserved); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return s.Artifact(ctx, key)
-		}
-		return tools.Artifact{}, err
-	}
-	if reserved.ReservationOwner == "" {
-		return tools.Artifact{}, errors.New("tool artifact reservation has no owner")
-	}
-	if err := s.database.Collection(SessionsCollection).FindOne(ctx, bson.M{"_id": reserved.ReservationOwner, "status": bson.M{"$ne": session.StateDeleted}, "tools": bson.M{"$elemMatch": bson.M{"artifact_key": key}}}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err(); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return tools.Artifact{}, errors.New("tool artifact reservation has no accepted Sandbox intent")
-		}
-		return tools.Artifact{}, err
-	}
-	if err := s.checkMutation(); err != nil {
-		return tools.Artifact{}, err
-	}
-	var artifact tools.Artifact
-	err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx,
-		bson.M{"_id": key, "status": tools.ArtifactReserved, "reservation_owner": reserved.ReservationOwner},
-		bson.M{"$set": bson.M{"status": tools.ArtifactQueued, "updated_at": time.Now().UTC()}, "$unset": bson.M{"reservation_owner": "", "reservation_expires_at": ""}},
-		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&artifact)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return s.Artifact(ctx, key)
-	}
-	return artifact, err
-}
-
 func (s *Store) PublishCoreMetadata(ctx context.Context, tool string, releases []tools.Release) error {
 	if err := s.checkMutation(); err != nil {
 		return err
@@ -1796,8 +1794,6 @@ func (s *Store) PublishCoreMetadata(ctx context.Context, tool string, releases [
 	return nil
 }
 
-var artifactClaimOrder = bson.D{{Key: "priority", Value: -1}, {Key: "created_at", Value: 1}}
-
 func artifactClaimCandidates(now time.Time) bson.M {
 	return bson.M{"$or": bson.A{
 		bson.M{"status": tools.ArtifactQueued, "$or": bson.A{bson.M{"next_attempt_at": bson.M{"$exists": false}}, bson.M{"next_attempt_at": bson.M{"$lte": now}}}},
@@ -1805,53 +1801,51 @@ func artifactClaimCandidates(now time.Time) bson.M {
 	}}
 }
 
+// ClaimArtifact takes over only the legacy operation selected by the reservation
+// planner. The new Worker never claims fresh image preparation.
 func (s *Store) ClaimArtifact(ctx context.Context, claimant string, lease time.Duration) (tools.Artifact, bool, error) {
 	if err := s.checkMutation(); err != nil {
 		return tools.Artifact{}, false, err
 	}
-	now := time.Now().UTC()
-	expires := now.Add(lease)
-	filter := artifactClaimCandidates(now)
-	if key, attemptID := tools.PreparationRecoveryTarget(ctx); key != "" {
-		filter["_id"] = key
-		if attemptID != nil {
-			// Match ResumesWithoutNewSolve atomically with the claim. Retry or
-			// a completed failure can invalidate the planner's observation.
-			filter["attempt.id"] = *attemptID
-			filter["attempt.dispatched"] = true
-			filter["$and"] = bson.A{bson.M{"$or": bson.A{
-				bson.M{"attempt.finished": bson.M{"$ne": true}},
-				bson.M{"attempt.candidate": bson.M{"$type": "object"}},
-				bson.M{"attempt.output": bson.M{"$type": "object"}},
-			}}}
-		}
+	slot := tools.PreparationRecoveryTarget(ctx)
+	if !slot.Recovery || slot.BuildKey == "" || slot.WorkerID != claimant {
+		return tools.Artifact{}, false, nil
 	}
-	// A first enqueue has generation zero. Explicit Retry and eviction
-	// reactivation reset the stage and counters without rewinding generation.
-	// A reclaim or a dependency/materialization retry keeps the original cycle.
-	firstClaim := bson.M{"$and": bson.A{
-		bson.M{"$eq": bson.A{"$status", tools.ArtifactQueued}},
-		bson.M{"$or": bson.A{
-			bson.M{"$eq": bson.A{"$generation", int64(0)}},
-			bson.M{"$eq": bson.A{"$stage", "waiting_for_builder"}},
-		}},
-		bson.M{"$eq": bson.A{"$execution_attempts", int64(0)}},
-		bson.M{"$eq": bson.A{"$dependency_checks", int64(0)}},
-		bson.M{"$eq": bson.A{bson.M{"$type": "$attempt"}, "missing"}},
-		bson.M{"$eq": bson.A{bson.M{"$type": "$next_attempt_at"}, "missing"}},
-	}}
-	update := mongo.Pipeline{
-		bson.D{{Key: "$set", Value: bson.M{
-			"status": tools.ArtifactBuilding, "stage": "claimed", "claimant": bson.M{"$literal": claimant},
-			"lease_expires_at": expires, "updated_at": now,
-			"generation":       bson.M{"$add": bson.A{"$generation", int64(1)}},
-			"cycle_started_at": bson.M{"$cond": bson.A{firstClaim, now, "$cycle_started_at"}},
-			"cycle_deadline":   bson.M{"$cond": bson.A{firstClaim, now.Add(tools.ArtifactCycleBudget), "$cycle_deadline"}},
-		}}},
-		bson.D{{Key: "$unset", Value: "next_attempt_at"}},
+	now := time.Now().UTC()
+	filter := bson.M{"_id": slot.BuildKey, "status": tools.ArtifactBuilding, "lease_expires_at": bson.M{"$lte": now}}
+	if slot.RecoveryClaimant != "" {
+		if slot.RecoveryAttempt == nil {
+			return tools.Artifact{}, false, nil
+		}
+		if err := s.confirmPreparationRecoverySlot(ctx, slot); err != nil {
+			if errors.Is(err, tools.ErrWorkerOwnership) {
+				return tools.Artifact{}, false, nil
+			}
+			return tools.Artifact{}, false, err
+		}
+		filter = bson.M{"_id": slot.BuildKey, "status": tools.ArtifactBuilding, "claimant": slot.RecoveryClaimant,
+			"generation": slot.Generation, "lease_expires_at": slot.RecoveryLease, "attempt.id": slot.RecoveryAttempt.ID,
+			"attempt.builder_container_id": slot.RecoveryAttempt.BuilderContainerID, "attempt.engine_id": slot.RecoveryAttempt.EngineID,
+			"attempt.dispatched": true, "attempt.finished": bson.M{"$ne": true},
+			"attempt.candidate": bson.M{"$exists": false}, "attempt.output": bson.M{"$exists": false}}
+	} else if slot.RecoveryAttempt != nil {
+		// Retry or a completed failure can invalidate a resumable attempt.
+		filter = artifactClaimCandidates(now)
+		filter["_id"] = slot.BuildKey
+		filter["attempt.id"] = slot.RecoveryAttempt.ID
+		filter["attempt.dispatched"] = true
+		filter["$and"] = bson.A{bson.M{"$or": bson.A{
+			bson.M{"attempt.finished": bson.M{"$ne": true}},
+			bson.M{"attempt.candidate": bson.M{"$type": "object"}},
+			bson.M{"attempt.output": bson.M{"$type": "object"}},
+		}}}
 	}
 	var artifact tools.Artifact
-	err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetSort(artifactClaimOrder).SetReturnDocument(options.After)).Decode(&artifact)
+	err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx, filter, bson.M{
+		"$set": bson.M{"status": tools.ArtifactBuilding, "stage": "claimed", "claimant": claimant,
+			"lease_expires_at": now.Add(lease), "updated_at": now},
+		"$inc": bson.M{"generation": 1}, "$unset": bson.M{"next_attempt_at": ""},
+	}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&artifact)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return tools.Artifact{}, false, nil
 	}
@@ -1986,28 +1980,6 @@ func (s *Store) AdvanceArtifact(ctx context.Context, key, claimant string, gener
 	return false, err
 }
 
-func (s *Store) FreezeArtifactBuildInput(ctx context.Context, key, claimant string, generation int64, input []byte, digest string) (tools.Artifact, bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return tools.Artifact{}, false, err
-	}
-	var artifact tools.Artifact
-	err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx,
-		bson.M{"_id": key, "claimant": claimant, "generation": generation, "status": tools.ArtifactBuilding, "lease_expires_at": bson.M{"$gt": time.Now().UTC()}, "build_input": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"build_input": input, "build_input_digest": digest, "updated_at": time.Now().UTC()}},
-		options.FindOneAndUpdate().SetReturnDocument(options.After),
-	).Decode(&artifact)
-	if err != nil {
-		stored, readErr := s.Artifact(ctx, key)
-		if readErr == nil && stored.Status == tools.ArtifactBuilding && stored.Claimant == claimant && stored.Generation == generation && stored.LeaseExpiresAt != nil && time.Now().Before(*stored.LeaseExpiresAt) && stored.BuildInputDigest == digest && bytes.Equal(stored.BuildInput, input) {
-			return stored, true, nil
-		}
-	}
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return tools.Artifact{}, false, nil
-	}
-	return artifact, err == nil, err
-}
-
 func (s *Store) CompleteArtifact(ctx context.Context, key, claimant string, generation int64, image, evidence string) (bool, error) {
 	if err := s.checkMutation(); err != nil {
 		return false, err
@@ -2098,101 +2070,6 @@ func (s *Store) confirmArtifactCompletion(ctx context.Context, key string, gener
 	return false, err
 }
 
-func (s *Store) ClaimArtifactCapabilityRetry(ctx context.Context, claimant string, lease time.Duration) (tools.Artifact, bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return tools.Artifact{}, false, err
-	}
-	now := time.Now().UTC()
-	filter := bson.M{
-		"status":                 tools.ArtifactReady,
-		"verification_requested": bson.M{"$ne": true},
-		"$and": bson.A{
-			bson.M{"$or": bson.A{
-				bson.M{"tool": agents.Codex, "recipe_revision": tools.CurrentRecipeRevision, "$or": bson.A{
-					bson.M{"probe_profile": bson.M{"$ne": tools.CodexProbeProfileV3}},
-					bson.M{"capability_retry_pending": true},
-				}},
-				bson.M{"kind": tools.ArtifactWorkspaceEnvironment, "capability_retry_pending": true},
-			}},
-			bson.M{"$or": bson.A{bson.M{"capability_retry_next_attempt_at": bson.M{"$exists": false}}, bson.M{"capability_retry_next_attempt_at": bson.M{"$lte": now}}}},
-			bson.M{"$or": bson.A{bson.M{"capability_retry_lease_expires_at": bson.M{"$exists": false}}, bson.M{"capability_retry_lease_expires_at": bson.M{"$lte": now}}}},
-		},
-	}
-	update := bson.M{"$set": bson.M{
-		"capability_retry_pending":          true,
-		"capability_retry_claimant":         claimant,
-		"capability_retry_lease_expires_at": now.Add(lease),
-		"updated_at":                        now,
-	}, "$inc": bson.M{"capability_retry_generation": 1}}
-	var artifact tools.Artifact
-	err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx, filter, update,
-		options.FindOneAndUpdate().SetSort(bson.D{{Key: "capability_retry_next_attempt_at", Value: 1}, {Key: "updated_at", Value: 1}}).SetReturnDocument(options.After)).Decode(&artifact)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return tools.Artifact{}, false, nil
-	}
-	return artifact, err == nil, err
-}
-
-func (s *Store) CompleteArtifactCapabilityRetry(ctx context.Context, key, claimant string, generation int64, evidence string, nextDelay time.Duration) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	proof, err := tools.ParseArtifactEvidence(evidence)
-	if err != nil || proof.BuildKey != key || proof.ProbeProfile != tools.CodexProbeProfileV3 || proof.Codex == nil || proof.LocalImage.Validate() != nil || proof.LocalImage.ImageID != proof.Image {
-		return false, errors.New("invalid capability retry evidence")
-	}
-	now := time.Now().UTC()
-	set := bson.M{"evidence": evidence, "probe_profile": proof.ProbeProfile, "codex_capabilities": proof.Codex, "updated_at": now}
-	unset := bson.M{"capability_retry_claimant": "", "capability_retry_lease_expires_at": "", "capability_retry_failure": ""}
-	update := bson.M{"$set": set, "$unset": unset}
-	if tools.CapabilityReportNeedsRetry(proof.Codex) {
-		set["capability_retry_pending"] = true
-		set["capability_retry_next_attempt_at"] = now.Add(nextDelay)
-		update["$inc"] = bson.M{"capability_retry_attempts": 1}
-	} else {
-		unset["capability_retry_pending"] = ""
-		unset["capability_retry_next_attempt_at"] = ""
-		unset["capability_retry_attempts"] = ""
-	}
-	filter := bson.M{
-		"_id": key, "status": tools.ArtifactReady, "image": proof.Image, "local_image": proof.LocalImage,
-		"capability_retry_claimant": claimant, "capability_retry_generation": generation,
-		"capability_retry_lease_expires_at": bson.M{"$gt": now},
-		"platform":                          proof.Platform, "base_image": proof.BaseImage,
-	}
-	if proof.Kind == tools.ArtifactWorkspaceEnvironment {
-		filter["kind"] = tools.ArtifactWorkspaceEnvironment
-		filter["environment.build_contract"] = proof.BuildContract
-		filter["environment.environment_fingerprint"] = proof.EnvironmentFingerprint
-		filter["build_input_digest"] = proof.BuildInputDigest
-	} else {
-		filter["tool"], filter["version"] = proof.Tool, proof.Version
-		filter["recipe_revision"], filter["source_identity"], filter["integrity"] = proof.RecipeRevision, proof.SourceIdentity, proof.SourceIntegrity
-	}
-	if proof.BuildInputDigest != "" {
-		filter["build_input_digest"] = proof.BuildInputDigest
-	}
-	result, err := s.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, filter, update)
-	return err == nil && result.MatchedCount == 1, err
-}
-
-func (s *Store) DeferArtifactCapabilityRetry(ctx context.Context, key, claimant string, generation int64, delay time.Duration, failure string) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	now := time.Now().UTC()
-	result, err := s.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{
-		"_id": key, "status": tools.ArtifactReady,
-		"capability_retry_claimant": claimant, "capability_retry_generation": generation,
-		"capability_retry_lease_expires_at": bson.M{"$gt": now},
-	}, bson.M{
-		"$set":   bson.M{"capability_retry_pending": true, "capability_retry_next_attempt_at": now.Add(delay), "capability_retry_failure": failure, "updated_at": now},
-		"$unset": bson.M{"capability_retry_claimant": "", "capability_retry_lease_expires_at": ""},
-		"$inc":   bson.M{"capability_retry_attempts": 1},
-	})
-	return err == nil && result.MatchedCount == 1, err
-}
-
 func (s *Store) FailArtifact(ctx context.Context, key, claimant string, generation int64, failure string) (bool, error) {
 	return s.RecordArtifactFailure(ctx, key, claimant, generation, tools.Failure{Class: tools.FailureBuild, Code: "build_failed", Stage: "build", Message: failure})
 }
@@ -2219,6 +2096,8 @@ func (s *Store) RecordArtifactFailure(ctx context.Context, key, claimant string,
 	}
 	set := bson.M{"last_failure": failure, "failure_history": history, "failure": failure.Message, "updated_at": now}
 	unset := bson.M{"claimant": "", "lease_expires_at": ""}
+	filter := artifactClaimFilter(artifact, now)
+	update := bson.M{"$set": set, "$unset": unset, "$inc": bson.M{"progress.revision": 1}}
 	if artifact.CleanupBlocked {
 		// A new failed cycle owns a fresh cleanup budget.
 		unset["cleanup_blocked"], unset["cleanup_blocked_at"] = "", ""
@@ -2253,7 +2132,7 @@ func (s *Store) RecordArtifactFailure(ctx context.Context, key, claimant string,
 		}
 	}
 	set["progress.stage"], set["progress.stage_started_at"], set["progress.last_progress_at"] = set["stage"], now, now
-	result, err := s.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, bson.M{"_id": key, "claimant": claimant, "generation": generation, "status": tools.ArtifactBuilding, "lease_expires_at": bson.M{"$gt": time.Now().UTC()}}, bson.M{"$set": set, "$unset": unset, "$inc": bson.M{"progress.revision": 1}})
+	result, err := s.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, filter, update)
 	return err == nil && result.MatchedCount == 1, err
 }
 
@@ -2266,7 +2145,7 @@ func (s *Store) WorkerState(ctx context.Context) (tools.WorkerState, error) {
 	if err != nil {
 		return state, err
 	}
-	if time.Since(state.HeartbeatAt) > 30*time.Second {
+	if time.Since(state.HeartbeatAt) > workerHeartbeatLease {
 		state.Status = "unavailable"
 	}
 	state.QueuedCount, err = s.database.Collection(ToolArtifactsCollection).CountDocuments(ctx, bson.M{"status": bson.M{"$in": bson.A{tools.ArtifactReserved, tools.ArtifactQueued, tools.ArtifactBuilding}}})
@@ -2281,9 +2160,26 @@ func (s *Store) WorkerState(ctx context.Context) (tools.WorkerState, error) {
 	state.Metadata = state.Metadata.PublicAt(time.Now())
 	state.Builder = state.Builder.PublicAt(time.Now())
 	state.Materializer = state.Materializer.PublicAt(time.Now())
-	for _, key := range state.TargetBuildKeys {
-		if artifact, artifactErr := s.Artifact(ctx, key); artifactErr == nil {
-			state.Targets = append(state.Targets, artifact)
+	if state.RequestedRevision > state.CompletedRevision {
+		// The profile is the authority for unit targets. The worker document's
+		// legacy image keys keep their two-entry limit for the rollback Worker.
+		var profile environment.Profile
+		err := s.profileCollection().FindOne(ctx, bson.M{"_id": environment.DefaultProfileID, "active": true}).Decode(&profile)
+		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			return state, err
+		}
+		if target := profile.DesiredComposition(); target != nil && (!profile.TargetDefinition().HasLatest() ||
+			time.Now().Before(target.ValidUntil) || tools.ShippedDefaultTarget(profile, target, tools.ServiceConfig{DefaultPins: s.defaultPins})) {
+			units, err := s.ListToolUnits(ctx, target.Composition.Keys)
+			if err != nil {
+				return state, err
+			}
+			for _, key := range target.Composition.Keys {
+				if unit, exists := units[key]; exists {
+					state.Targets = append(state.Targets, tools.Artifact{BuildKey: key, Generation: unit.Generation, Tool: unit.Input.Tool,
+						Version: unit.Input.Version, Status: unit.Status, Stage: unit.Stage, LastFailure: unit.LastFailure, NextAttemptAt: unit.NextAttempt})
+				}
+			}
 		}
 	}
 	return state, nil
@@ -2313,12 +2209,50 @@ func (s *Store) RecordWorkerState(ctx context.Context, state tools.WorkerState) 
 		set["materializer"] = state.Materializer
 	}
 	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "$or": bson.A{
-		bson.M{"instance_id": state.InstanceID}, bson.M{"instance_id": "pending"}, bson.M{"$expr": bson.M{"$lte": bson.A{"$heartbeat_at", bson.M{"$dateSubtract": bson.M{"startDate": "$$NOW", "unit": "second", "amount": 30}}}}},
+		bson.M{"instance_id": state.InstanceID}, bson.M{"instance_id": "pending"}, bson.M{"$expr": bson.M{"$lte": bson.A{"$heartbeat_at", bson.M{"$dateSubtract": bson.M{"startDate": "$$NOW", "unit": "second", "amount": workerHeartbeatSeconds}}}}},
 	}}, update)
 	if err == nil && result.MatchedCount == 0 {
 		return tools.ErrWorkerOwnership
 	}
 	return err
+}
+
+// RecordServiceImageReport stores the Worker's display-only service image
+// observation. Only the live Worker instance can replace it.
+func (s *Store) RecordServiceImageReport(ctx context.Context, report tools.ServiceImageReport) error {
+	if err := s.checkMutation(); err != nil {
+		return err
+	}
+	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx,
+		bson.M{"_id": tools.WorkerStateID, "instance_id": report.InstanceID}, bson.M{"$set": bson.M{"service_images": report}})
+	if err == nil && result.MatchedCount == 0 {
+		return tools.ErrWorkerOwnership
+	}
+	return err
+}
+
+// readWorkerObservation reads the Worker state and its optional service image
+// report in one read. The predecessor decodes the same document as WorkerState.
+func (s *Store) readWorkerObservation(ctx context.Context) (tools.WorkerState, *tools.ServiceImageReport, error) {
+	var state tools.WorkerState
+	var extra struct {
+		ServiceImages *tools.ServiceImageReport `bson:"service_images"`
+	}
+	raw, err := s.database.Collection(ToolWorkerStateCollection).FindOne(ctx, bson.M{"_id": tools.WorkerStateID}).Raw()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return state, nil, nil
+	}
+	if err != nil {
+		return state, nil, err
+	}
+	if err := bson.Unmarshal(raw, &state); err != nil {
+		return state, nil, err
+	}
+	// A malformed display field must not hide the Worker state.
+	if bson.Unmarshal(raw, &extra) != nil {
+		extra.ServiceImages = nil
+	}
+	return state, extra.ServiceImages, nil
 }
 
 func (s *Store) TouchWorkerHeartbeat(ctx context.Context, instanceID, fingerprint string, heartbeat time.Time) error {
@@ -2329,7 +2263,7 @@ func (s *Store) TouchWorkerHeartbeat(ctx context.Context, instanceID, fingerprin
 		return err
 	}
 	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "$or": bson.A{
-		bson.M{"instance_id": instanceID}, bson.M{"instance_id": "pending"}, bson.M{"$expr": bson.M{"$lte": bson.A{"$heartbeat_at", bson.M{"$dateSubtract": bson.M{"startDate": "$$NOW", "unit": "second", "amount": 30}}}}},
+		bson.M{"instance_id": instanceID}, bson.M{"instance_id": "pending"}, bson.M{"$expr": bson.M{"$lte": bson.A{"$heartbeat_at", bson.M{"$dateSubtract": bson.M{"startDate": "$$NOW", "unit": "second", "amount": workerHeartbeatSeconds}}}}},
 	}}, bson.M{"$set": bson.M{"instance_id": instanceID, "configuration_fingerprint": fingerprint, "heartbeat_at": heartbeat, "updated_at": heartbeat}})
 	if err == nil && result.MatchedCount == 0 {
 		return tools.ErrWorkerOwnership
@@ -2348,29 +2282,18 @@ func (s *Store) RequestToolsReconcile(ctx context.Context) (int64, error) {
 	return state.RequestedRevision, err
 }
 
-func (s *Store) SetReconcileTargets(ctx context.Context, instanceID string, revision int64, targets []string, completed time.Time) error {
+func (s *Store) CompleteReconcile(ctx context.Context, instanceID string, revision int64, completed time.Time) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
-	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "instance_id": instanceID, "requested_revision": revision}, bson.M{"$set": bson.M{"target_build_keys": targets, "last_successful_refresh": completed, "updated_at": completed}})
+	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "instance_id": instanceID, "requested_revision": revision}, bson.M{"$max": bson.M{"completed_revision": revision}, "$set": bson.M{"last_successful_refresh": completed, "updated_at": completed}})
 	if err == nil && result.MatchedCount == 0 {
 		return tools.ErrWorkerOwnership
 	}
 	return err
 }
 
-func (s *Store) CompleteReconcile(ctx context.Context, instanceID string, revision int64, targets []string, completed time.Time) error {
-	if err := s.checkMutation(); err != nil {
-		return err
-	}
-	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "instance_id": instanceID, "requested_revision": revision, "target_build_keys": targets}, bson.M{"$max": bson.M{"completed_revision": revision}, "$set": bson.M{"updated_at": completed}})
-	if err == nil && result.MatchedCount == 0 {
-		return tools.ErrWorkerOwnership
-	}
-	return err
-}
-
-func (s *Store) RetryArtifact(ctx context.Context, key string, expectedGeneration int64, operationID string, maxQueued int) (tools.Artifact, error) {
+func (s *Store) RetryArtifact(ctx context.Context, key string, expectedGeneration int64, operationID string, _ int) (tools.Artifact, error) {
 	if err := s.checkMutation(); err != nil {
 		return tools.Artifact{}, err
 	}
@@ -2378,45 +2301,22 @@ func (s *Store) RetryArtifact(ctx context.Context, key string, expectedGeneratio
 	if err := s.database.Collection(ToolArtifactsCollection).FindOne(ctx, bson.M{"_id": key}).Decode(&artifact); err != nil {
 		return tools.Artifact{}, err
 	}
-	if artifact.RetryReceipt != nil && artifact.RetryReceipt.OperationID == operationID {
-		if artifact.RetryReceipt.ExpectedGeneration != expectedGeneration {
+	if receipt := artifact.RetryReceipt; receipt != nil && receipt.OperationID == operationID {
+		if receipt.ExpectedGeneration != expectedGeneration {
 			return tools.Artifact{}, tools.ErrRetryConflict
 		}
 		return artifact, nil
 	}
-	if artifact.Status != tools.ArtifactFailed || artifact.Generation != expectedGeneration || artifact.CleanupPending || time.Since(artifact.UpdatedAt) < tools.ArtifactRetryCooldown {
+	if artifact.Status != tools.ArtifactFailed || artifact.Generation != expectedGeneration {
 		return tools.Artifact{}, tools.ErrRetryConflict
 	}
-	if artifact.EvictionRemoving() {
-		return s.reopenEvictionCleanup(ctx, artifact, operationID)
+	if !artifact.EvictionRemoving() {
+		return tools.Artifact{}, tools.ErrLegacyImageRetry
 	}
-	for slot := 0; slot < maxQueued; slot++ {
-		now := time.Now().UTC()
-		receipt := tools.RetryReceipt{OperationID: operationID, ExpectedGeneration: expectedGeneration, AppliedGeneration: expectedGeneration, CreatedAt: now}
-		var updated tools.Artifact
-		err := s.database.Collection(ToolArtifactsCollection).FindOneAndUpdate(ctx, bson.M{"_id": key, "status": tools.ArtifactFailed, "generation": expectedGeneration, "cleanup_pending": bson.M{"$ne": true}, "updated_at": bson.M{"$lte": now.Add(-tools.ArtifactRetryCooldown)}}, bson.M{"$set": bson.M{"cycle_started_at": now, "cycle_deadline": now.Add(tools.ArtifactCycleBudget), "execution_attempts": int64(0), "dependency_checks": int64(0), "build_failure_count": int64(0), "infrastructure_retries": int64(0), "progress": tools.ArtifactProgress{Stage: "queued", StageStartedAt: now, LastProgressAt: now}, "status": tools.ArtifactQueued, "stage": "waiting_for_builder", "admission_slot": slot, "retry_receipt": receipt, "updated_at": now}, "$unset": bson.M{"next_attempt_at": "", "claimant": "", "lease_expires_at": "", "attempt": "", "image": "", "local_image": "", "evidence": "", "verification_requested": "", "verification_attempts": "", "verification_revision": "", "verification_next_attempt_at": "", "cleanup_attempts": "", "cleanup_next_attempt_at": "", "cleanup_failure": "", "cleanup_blocked": "", "cleanup_blocked_at": "", "eviction": ""}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&updated)
-		if err == nil {
-			return updated, nil
-		}
-		if !mongo.IsDuplicateKeyError(err) && !errors.Is(err, mongo.ErrNoDocuments) {
-			stored, readErr := s.Artifact(ctx, key)
-			if readErr == nil && stored.RetryReceipt != nil && stored.RetryReceipt.OperationID == operationID && stored.RetryReceipt.ExpectedGeneration == expectedGeneration {
-				return stored, nil
-			}
-			return tools.Artifact{}, err
-		}
-	}
-	var current tools.Artifact
-	if err := s.database.Collection(ToolArtifactsCollection).FindOne(ctx, bson.M{"_id": key}).Decode(&current); err != nil {
-		return tools.Artifact{}, err
-	}
-	if current.RetryReceipt != nil && current.RetryReceipt.OperationID == operationID && current.RetryReceipt.ExpectedGeneration == expectedGeneration {
-		return current, nil
-	}
-	if current.Status != tools.ArtifactFailed || current.Generation != expectedGeneration || current.CleanupPending {
+	if artifact.CleanupPending || time.Since(artifact.UpdatedAt) < tools.ArtifactRetryCooldown {
 		return tools.Artifact{}, tools.ErrRetryConflict
 	}
-	return tools.Artifact{}, tools.ErrPreparationCapacity
+	return s.reopenEvictionCleanup(ctx, artifact, operationID)
 }
 
 // reopenEvictionCleanup answers a Retry of a release whose cleanup is blocked
@@ -2664,11 +2564,15 @@ func (s *Store) UpdateTerminalAgent(ctx context.Context, id string, state termin
 		})
 	}
 	filter := bson.M{"_id": id, "state": state, "generation": generation, "runtime_incarnation": runtimeIncarnation, "$or": newer}
-	result, err := s.database.Collection(TerminalsCollection).UpdateOne(ctx, filter, mongo.Pipeline{{{Key: "$set", Value: bson.M{
+	fields := bson.M{
 		"agent":          bson.M{"$literal": metadata},
 		"recap_revision": bson.M{"$add": bson.A{bson.M{"$ifNull": bson.A{"$recap_revision", 0}}, bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$agent.binding", bson.M{"$literal": metadata.Binding}}}, 0, 1}}}},
 		"recap":          bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$agent.binding", bson.M{"$literal": metadata.Binding}}}, "$recap", "$$REMOVE"}},
-	}}}})
+	}
+	if state == terminal.StateRunning && metadata.ConfirmedBinding() {
+		fields["first_agent_bound_at"] = bson.M{"$ifNull": bson.A{"$first_agent_bound_at", *metadata.ObservedAt}}
+	}
+	result, err := s.database.Collection(TerminalsCollection).UpdateOne(ctx, filter, mongo.Pipeline{{{Key: "$set", Value: fields}}})
 	return err == nil && result.ModifiedCount == 1, err
 }
 

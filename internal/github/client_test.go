@@ -146,3 +146,22 @@ func TestTokenNeverAppearsInErrors(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestTokenLoginNamesTheAccountOfTheGivenToken(t *testing.T) {
+	var authorization string
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+		userHandler(nil)(w, r)
+	})
+	if login, err := client.TokenLogin(context.Background(), "ghp_materialized"); err != nil || login != "octo" || authorization != "Bearer ghp_materialized" {
+		t.Fatalf("login = %q, %v (authorization %q)", login, err, authorization)
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_materialized"); err == nil {
+		t.Fatal("a response without a login was accepted")
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_revoked"); !errors.Is(err, ErrAuthorizationRejected) {
+		t.Fatalf("revoked token err = %v", err)
+	}
+}
