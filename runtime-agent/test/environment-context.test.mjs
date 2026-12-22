@@ -93,3 +93,33 @@ test('Git access states only materialized sources and only installed, authentica
  const old=JSON.parse(renderEnvironmentContext(dto).json);delete old.git_access;
  assert.doesNotMatch(renderEnvironmentGuide(JSON.stringify(old)),/Git access/);
 });
+
+test('Git identity states the author provisioning wrote, next to Git access',()=>{
+ const git_identity={name:'Claude Code via Pandbox',email:'bot@example.com'};
+ const both=renderEnvironmentContext({...dto,git_access:[{source:'github',host:'github.com',cli:'gh'}],git_identity});
+ assert.match(both.md,/## Git access\n\n- GitHub: github\.com; git and gh authenticated at provisioning\n- Git identity: `Claude Code via Pandbox <bot@example\.com>` \(global Git config; a repository's own user\.name and user\.email override it\)\n\n## Project preparation/);
+ assert.deepEqual(JSON.parse(both.json).git_identity,git_identity);
+ // The guide is unchanged, so a refresh from environment.json renders the same block.
+ assert.doesNotMatch(both.guide,/identity|bot@example/);
+ assert.equal(renderEnvironmentGuide(both.json),both.guide);
+ // A sandbox without Git access still states its author instead of None.
+ const identityOnly=renderEnvironmentContext({...dto,git_identity:{name:'Pandbox Agent',email:'agent@pandbox.invalid'}});
+ assert.match(identityOnly.md,/## Git access\n\n- Git identity: `Pandbox Agent <agent@pandbox\.invalid>` \(global Git config/);
+ // Every value the server accepts is stated exactly as Git writes it.
+ for(const identity of [{name:'github-actions[bot]',email:'41898282+github-actions[bot]@users.noreply.github.com'},{name:'Team #1 *x* {y} \\z',email:'team+1@example.com'}]) {
+  const rendered=renderEnvironmentContext({...dto,git_identity:identity});
+  assert.deepEqual(JSON.parse(rendered.json).git_identity,identity);
+  assert.ok(rendered.md.includes('- Git identity: `'+identity.name+' <'+identity.email+'>` (global'),rendered.md);
+ }
+ // A backtick in a value lengthens the code span fence instead of closing it.
+ assert.ok(renderEnvironmentContext({...dto,git_identity:{name:'a`b',email:'c@d'}}).md.includes('- Git identity: ``a`b <c@d>`` (global'));
+ assert.ok(renderEnvironmentContext({...dto,git_identity:{name:'`a',email:'c@d'}}).md.includes('- Git identity: `` `a <c@d> `` (global'));
+ // Control characters cannot start a new Markdown line.
+ const controlled=renderEnvironmentContext({...dto,git_identity:{name:'Ana\n## Injected',email:'a@b'}});
+ assert.equal(JSON.parse(controlled.json).git_identity.name,'Ana ## Injected');
+ assert.doesNotMatch(controlled.md,/^## Injected/m);
+ // An older context has no identity: nothing is stated or serialized.
+ const old=renderEnvironmentContext(dto);
+ assert.doesNotMatch(old.md,/Git identity/);assert.equal(Object.hasOwn(JSON.parse(old.json),'git_identity'),false);
+ for(const invalid of [null,'Pandbox Agent',[],{name:'Pandbox Agent'},{name:1,email:'a@b'}])assert.throws(()=>renderEnvironmentContext({...dto,git_identity:invalid}),/environment_context_invalid/);
+});

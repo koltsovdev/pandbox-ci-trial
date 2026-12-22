@@ -27,6 +27,17 @@ it("does not use the filtered page to claim saved versions during refresh",()=>{
  expect(catalogNotice(filtered,"3.12")).toContain("Saved versions are available while the catalog refreshes.");
 });
 
+// Docker Hub lists a limited history without sign-in: the server reports it as
+// incomplete, with no total, so a missing match is never final.
+it("keeps a history-limited catalog incomplete, with and without a search",()=>{
+ const limited=catalogFixture({fresh:true,complete:false,saved_release_count:1000,latest_version:"19.0",versions:[{version:"19.0"},{version:"18.1"}]});
+ const filtered={...limited,versions:[]};
+ for(const [result,query] of [[limited,""],[filtered,"13.4"]] as const){
+  expect(catalogNotice(result,query)).toBe("This version history is incomplete; a missing match does not confirm that the version is unavailable.");
+  expect(catalogNotice(result,query)).not.toContain("No saved versions match");
+ }
+});
+
 it("one ensure observes durable work instead of restarting discovery",async()=>{
  vi.useFakeTimers({toFake:["setTimeout","clearTimeout","performance"]});
  const get=vi.spyOn(api,"componentVersions").mockResolvedValueOnce(pending("idle")).mockResolvedValueOnce(pending()).mockResolvedValue(catalogFixture({fresh:true,complete:true,latest_version:"8.0.4"}));

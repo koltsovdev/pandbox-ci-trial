@@ -6,18 +6,134 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	gelf "gopkg.in/Graylog2/go-gelf.v2/gelf"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	gelf "gopkg.in/Graylog2/go-gelf.v2/gelf"
 )
+
+func TestGELFSchema(t *testing.T) {
+	events := make(chan map[string]any, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		events <- event
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer receiver.Close()
+	dir := filepath.Join(t.TempDir(), "outbox")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	replay := `{"version":"1.1","host":"fixture","short_message":"replay","_event_id":"old","_event":"diagnostic_delivery_gap","_dropped_count":2,"_unregistered_fixture":"discard","_cause_1_code":"discard","_attempt":"wrong-json-type"}`
+	if err := os.WriteFile(filepath.Join(dir, "manager-replay.gelf"), []byte(replay), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := gelfFields.Dropped()
+	logger, exporter, err := NewLogging(LoggingConfig{Transport: "http", Endpoint: receiver.URL, OutboxDir: dir, Component: "manager"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	old := readSchemaRecord(t, events)
+	if old["_event_id"] != "old" || old["_exported_at"] == nil || old["_dropped_count"] != float64(2) ||
+		old["_unregistered_fixture"] != nil || old["_cause_1_code"] != nil || old["_attempt"] != nil ||
+		gelfFields.Dropped() != before+3 {
+		t.Fatalf("unexpected replay field guard result: %v", old)
+	}
+	logger.Error("current", "event", "fixture", "attempt", 7,
+		"error", diagnostics.At("inspect", "inspect_failed", time.Now(), io.EOF))
+	current := readSchemaRecord(t, events)
+	if current["_event"] != "fixture" || current["_attempt"] != float64(7) ||
+		current["_cause_chain"] == nil || gelfFields.Dropped() != before+3 {
+		t.Fatalf("current GELF did not match the registry: %v", current)
+	}
+}
+
+func readSchemaRecord(t *testing.T, events <-chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case event := <-events:
+		var registry map[string]string
+		if err := json.Unmarshal(gelfRegistry, &registry); err != nil {
+			t.Fatal(err)
+		}
+		// Raising this index field cap requires the owner's approval.
+		if len(registry) > 900 {
+			t.Fatalf("GELF registry has %d fields, cap is 900", len(registry))
+		}
+		kinds := map[reflect.Kind]string{reflect.String: "string", reflect.Float64: "number", reflect.Bool: "boolean", reflect.Slice: "array"}
+		for key, value := range event {
+			if strings.HasPrefix(key, "_") && (registry[key] == "" || registry[key] != kinds[reflect.ValueOf(value).Kind()]) {
+				t.Errorf("unregistered GELF field or JSON type: %s (%T)", key, value)
+			}
+		}
+		return event
+	case <-time.After(3 * time.Second):
+		t.Fatal("no GELF record received")
+		return nil
+	}
+}
+
+func TestGELFTransportDiagnosticsIncludeHTTPSyncCounters(t *testing.T) {
+	events := make(chan map[string]any, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		events <- event
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer receiver.Close()
+	logger, exporter, err := NewLogging(LoggingConfig{
+		Transport: "http", Endpoint: receiver.URL, OutboxDir: filepath.Join(t.TempDir(), "outbox"),
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	receive := func() map[string]any {
+		t.Helper()
+		select {
+		case event := <-events:
+			return event
+		case <-time.After(3 * time.Second):
+			t.Fatal("HTTP receiver never saw event")
+			return nil
+		}
+	}
+
+	logger.Info("Unmarked record", "top_cpu_count", 1)
+	unmarked := receive()
+	ctx := WithGELFTransportDiagnostics(t.Context())
+	logger.InfoContext(ctx, "Marked record")
+	marked := receive()
+	for _, field := range []string{"_gelf_http_sync_calls_total", "_gelf_http_sync_duration_ns_total", "_gelf_http_sync_max_ns"} {
+		if _, ok := unmarked[field]; ok {
+			t.Errorf("unmarked HTTP event contains %s", field)
+		}
+		if value, ok := marked[field].(float64); !ok || value <= 0 {
+			t.Errorf("marked HTTP event %s = %v, want positive counter", field, marked[field])
+		}
+	}
+}
 
 func TestDiagnosticHTTPOutboxLostACKRestartAndDurableCursor(t *testing.T) {
 	var unavailable atomic.Bool

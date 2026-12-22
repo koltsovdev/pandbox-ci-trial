@@ -28,6 +28,28 @@ or `sessions:write`, as required by the endpoint. Handle errors by
   resource and rejects a different request with the same key. Create keys
   are scoped to the owner. Message and cancel keys share a space within the
   conversation.
+- A send can carry `client_ref`, a client's reference for one logical send:
+  16 to 64 characters from `A-Z a-z 0-9 _ -`. Absent, `null` and `""` all mean
+  none. Generate it and the `Idempotency-Key` as two independent random values
+  (for example two UUIDs), and freeze both with the request: a retry repeats
+  the same body. A reference equal to the key is `400 invalid_request`; a
+  missing key is `400 idempotency_key_required` first. The reference is part of
+  the request, so the same key with another reference, or none after one, is
+  `409 idempotency_conflict`, and that error carries no message and no
+  reference.
+- The reference comes back unchanged as `client_ref` on the message (the 202,
+  GET, PATCH, DELETE and the error envelopes that carry the message) and on its
+  `user.input` event, in `/history` pages and on the event stream. It is
+  immutable: an edit, a delivery, a cancel and the archived outcome keep it. A
+  client matches it only against its own unconfirmed rows in one conversation,
+  in either order of the 202 and the event. It is a correlation hint, not an
+  identity: the server neither enforces nor promises uniqueness, never merges
+  two messages by it, and `message_id` stays the row's key. Two messages with
+  one reference are a client error. A replay of the request makes no second
+  event, so no second Telegram or Mattermost quote; neither messenger ever
+  shows the reference, and logs never carry it. Messages sent without one
+  (older ones, messenger input, partner and sandbox messages) have no
+  `client_ref`; clients must cope with its absence.
 
 ## Snapshot and cursor
 
@@ -98,7 +120,7 @@ Fields may be absent when they do not apply or are unknown.
 | `agent.notice`, `agent.notice.delivered` | `message_id`, `to`, and, on the initial notice, `reason` and `text`. |
 | `agent.process` | `reason` for a confirmed participant process start. |
 | `agent.subagent` | Identifiers and status of subagent work, including `kind`, `phase`, `tool_id`, `name`, `status`, `tool`, `parent_tool_use_id`, `agent_id`, `task_id`, `thread_id`, and `reason`. |
-| `user.input` | `message_id`, `to`, `text`, `delivery`, and optional `attachments` with `file` and `path`. |
+| `user.input` | `message_id`, `to`, `text`, `delivery`, optional `attachments` with `file` and `path`, `from_web: true` for an input admitted from a browser principal, and `client_ref` when the send had one. |
 | `message`, `message.refused` | Participant-to-participant messages. Accepted messages include `message_id`, `from`, `to`, `from_agent`, `to_agent`, and `text`. A refusal includes `from`, `to`, `code`, and `reason`. |
 | `message.sending`, `message.delivered` | `message_id`, `to`, and the `generation` being written or the confirmed `turn_id`, respectively. |
 | `message.dropped`, `message.unknown`, `message.requeued` | `message_id`, `to`, and `reason`. Requeued input was not delivered and returns to accepted. |

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/koltsovdev/pandbox/internal/session"
 )
 
 func TestConversationListNotifiesOnCreateAndConfirmedStatus(t *testing.T) {
@@ -89,4 +91,32 @@ func TestCreateRetryAdoptsAnAcceptedPair(t *testing.T) {
 		t.Fatalf("retry = %v", err)
 	}
 	h.requireManaged(p)
+}
+
+func TestSoloHeadlessCreateReplaysWithoutCreatingAnotherSandbox(t *testing.T) {
+	h := newBareHarness(t)
+	h.sandboxes.distinct = true
+	request := h.createRequest("claude", "codex")
+	request.Peer = nil
+	request.CreationOrigin = session.CreationOriginWeb
+	h.fault(func(m *memoryRepository, _ *fakeExecutions) {
+		m.lostInsertAcks, m.keyLookupErrs = 1, []error{nil, errors.New("read timeout")}
+	})
+	if _, err := h.service.Create(t.Context(), request); err == nil {
+		t.Fatal("expected an unconfirmed first response")
+	}
+	accepted, err := h.service.Create(t.Context(), request)
+	if err != nil || accepted.SessionID != "sandbox-1" || len(accepted.Participants) != 1 {
+		t.Fatalf("accepted create = %+v, %v", accepted, err)
+	}
+	h.sandboxes.mu.Lock()
+	defer h.sandboxes.mu.Unlock()
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	if len(h.sandboxes.created) != 1 || len(h.repo.pairs) != 1 {
+		t.Fatalf("create produced %d sandbox requests and %d conversations", len(h.sandboxes.created), len(h.repo.pairs))
+	}
+	if h.sandboxes.created[0].CreationOrigin != session.CreationOriginWeb {
+		t.Fatalf("sandbox creation origin = %q", h.sandboxes.created[0].CreationOrigin)
+	}
 }
