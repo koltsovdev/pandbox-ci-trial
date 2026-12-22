@@ -31,4 +31,6 @@ jobs:
       - name: Check the signed bundle and observe the upgrade on a disposable runner
         run: |
           test "$(git -C candidate rev-parse HEAD)" = bb603f748b6ab21817713223035743d443b19be1
+          git -C candidate apply --whitespace=error ../.github/baseline-idle.patch
+          test "$(git -C candidate diff --name-only)" = .github/release/release_acceptance.py
           sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -IB .github/observe.py "$RUNNER_TEMP/signed"
