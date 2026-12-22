@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/mattermost"
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/telegram"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
@@ -109,6 +111,45 @@ func TestMattermostLinkUniquenessAndRollback(t *testing.T) {
 	t.Run("checkpoint", func(t *testing.T) { checkMattermostCheckpoint(t, store, link) })
 	t.Run("accepted room and input position", func(t *testing.T) { checkMattermostCreatedRoom(t, store) })
 	t.Run("reserved export reference", func(t *testing.T) { checkFileExportOutbox(t, store) })
+	t.Run("connect generations", func(t *testing.T) { checkChatConnectionGenerations(t, store) })
+}
+
+func checkChatConnectionGenerations(t *testing.T, store *Store) {
+	t.Helper()
+	ctx := t.Context()
+	const room = "running-conversation"
+	mm := mattermost.Link{Instance: "server", ChannelID: "destination", ConversationID: room}
+	input := mattermost.InputPosition{CreateAt: 10, PostID: "recent-post", After: "recent-post"}
+	mmGen, err := store.InsertMattermostConnectedLink(ctx, mm, 11, input)
+	if err != nil || mmGen == "" {
+		t.Fatalf("insert Mattermost generation = %q, %v", mmGen, err)
+	}
+	if got, err := store.MattermostCheckpoint(ctx, mm); err != nil || got.Generation != mmGen || !got.Seeded || got.Seq != 11 {
+		t.Fatalf("output seed = %+v, %v", got, err)
+	}
+	if got, err := store.MattermostInputPosition(ctx, mm, mmGen); err != nil || got == nil || *got != input {
+		t.Fatalf("input seed = %+v, %v", got, err)
+	}
+	check := func(want chatintegrations.ChatLink) {
+		t.Helper()
+		got, err := store.ChatLinksForConversations(ctx, []string{room, "no-connect-generation"})
+		if err != nil || !slices.Equal(got, []chatintegrations.ChatLink{want}) {
+			t.Fatalf("stored link projection = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationMattermost, Instance: mm.Instance, ChatID: mm.ChannelID, ConversationID: room, Generation: mmGen})
+	if err := store.DeleteMattermostLink(ctx, mm, mmGen); err != nil {
+		t.Fatal(err)
+	}
+	tg := telegram.Link{OwnerID: "owner", BotID: 123, ChatID: -222, ConversationID: room}
+	tgGen, err := store.InsertTelegramConnectedLink(ctx, tg, 14)
+	if err != nil || tgGen == "" || tgGen == mmGen {
+		t.Fatalf("insert Telegram generation = %q, %v", tgGen, err)
+	}
+	if got, err := store.TelegramCheckpoint(ctx, tg); err != nil || got.Generation != tgGen || !got.Seeded || got.Seq != 14 || got.LinkedAt.IsZero() {
+		t.Fatalf("Telegram seed = %+v, %v", got, err)
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationTelegram, Instance: "123", ChatID: "-222", ConversationID: room, Generation: tgGen})
 }
 
 func checkMattermostCreatedRoom(t *testing.T, store *Store) {

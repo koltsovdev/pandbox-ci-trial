@@ -11,7 +11,8 @@ import sys
 
 
 PUBLIC_ROOT = "0980f33c557973006fd58573bbb4ef5f0bac5312"
-REPOSITORIES = {"koltsovdev/pandbox": 1478543302, "koltsovdev/pandbox-ci-trial": 1479775932}
+REPOSITORY = "koltsovdev/pandbox"
+REPOSITORY_ID = 1478543302
 WORKFLOW = ".github/workflows/release.yml"
 OID = re.compile(r"[0-9a-f]{40}")
 NUMBER = re.compile(r"[1-9][0-9]{0,19}")
@@ -60,10 +61,6 @@ class ReleaseTag:
     def ref(self):
         return "refs/tags/" + self.version
 
-    @property
-    def rehearsal(self):
-        return self.repository == "koltsovdev/pandbox-ci-trial"
-
     def verify_live(self, repo):
         remote = f"https://github.com/{self.repository}.git"
         expected = f"{self.tag_object}\t{self.ref}\n".encode("ascii")
@@ -77,7 +74,7 @@ class ReleaseTag:
 def read_tag(repo, env, root=PUBLIC_ROOT):
     repository = env.get("GITHUB_REPOSITORY", "")
     repository_id = number(env, "GITHUB_REPOSITORY_ID")
-    if (REPOSITORIES.get(repository) != repository_id
+    if (repository != REPOSITORY or repository_id != REPOSITORY_ID
             or env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF_TYPE") != "tag"
             or env.get("GITHUB_REF_PROTECTED") != "true"):
         raise ValueError("release requires a protected tag push in the allowed repository")

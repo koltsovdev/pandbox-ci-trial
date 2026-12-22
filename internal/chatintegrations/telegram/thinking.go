@@ -28,7 +28,7 @@ func (s *outputSink) sendThinking(ctx context.Context, current conversation.Conv
 	format := agentTextRich
 	if head == nil && !prefs.ThinkingDetails {
 		return s.sendFeedParts(ctx, event.Seq, feedPublication{role: event.Role, author: author,
-			parts: []agentTextBody{plainAgentText(title)}}, onPost)
+			parts: []agentTextBody{titleAgentText(title)}}, onPost)
 	}
 	if head != nil && !head.gone {
 		author, format = head.author, head.format
@@ -52,7 +52,7 @@ func (s *outputSink) sendThinking(ctx context.Context, current conversation.Conv
 
 	// Keep the previous card intact when the next block needs a new root.
 	for i, part := range parts {
-		parts[i] = plainAgentText(title).append(part)
+		parts[i] = titleAgentText(title).append(part)
 	}
 	return s.sendFeedParts(ctx, event.Seq, feedPublication{role: event.Role, parts: parts, author: author,
 		format: format, thinkingDetails: true, replacement: head != nil && head.gone}, onPost)

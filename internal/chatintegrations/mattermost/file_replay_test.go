@@ -3,12 +3,14 @@ package mattermost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
@@ -44,6 +46,76 @@ func newFileReplayWorker(t *testing.T, address string, readErr error) (*worker, 
 	source.events = []conversation.Event{event}
 	source.publish(2, "The next agent reply")
 	return w, source, store
+}
+
+func TestMattermostMalformedFileReceiptDoesNotParkDelivery(t *testing.T) {
+	for _, fileIDs := range [][]string{nil, {"first", "second"}} {
+		t.Run(fmt.Sprintf("%d file IDs", len(fileIDs)), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const server = "https://mattermost.invalid"
+				w, source, store := newFileReplayWorker(t, server, nil)
+				w.outputPacer = delivery.NewPacer(0, nil)
+				key := deliveryWriteKey{link: store.link, generation: store.cursor.Generation, botID: w.config.BotID,
+					seq: 1, kind: "event", part: "create/"}
+				malformed := markDeliveryPost(post{ID: "bad-post", ChannelID: "room", UserID: w.config.BotID,
+					FileIDs: fileIDs}, key.marker())
+				reads, uploads := 0, 0
+				var sent []post
+				w.client.http.Transport = fileTestTransport(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.Path {
+					case "/api/v4/config/client":
+						return receiptResponse(t, map[string]string{"MaxPostSize": "16383"}), nil
+					case "/api/v4/channels/room":
+						return receiptResponse(t, channel{ID: "room", Type: "P"}), nil
+					case "/api/v4/channels/room/members/new-bot", "/api/v4/channels/room/members/new-owner":
+						return receiptResponse(t, nil), nil
+					case "/api/v4/channels/room/posts":
+						reads++
+						return receiptResponse(t, receiptPage(malformed)), nil
+					case "/api/v4/files":
+						uploads++
+						return receiptResponse(t, map[string][]fileInfo{"file_infos": {{ID: "new-file", ChannelID: "room"}}}), nil
+					case "/api/v4/files/new-file/info":
+						return receiptResponse(t, fileInfo{ID: "new-file", PostID: "new-post", ChannelID: "room"}), nil
+					case "/api/v4/posts":
+						var p post
+						if err := json.NewDecoder(req.Body).Decode(&p); err != nil {
+							return nil, err
+						}
+						p.ID = "new-post"
+						sent = append(sent, p)
+						if len(p.FileIDs) == 0 {
+							source.mu.Lock()
+							source.current.Status = conversation.StatusStopped
+							source.mu.Unlock()
+						}
+						return receiptResponse(t, p), nil
+					default:
+						t.Errorf("unexpected receipt request: %s %s", req.Method, req.URL.Path)
+						return nil, errors.New("unexpected request")
+					}
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				r := w.room(store.link.ChannelID)
+				if err := w.resumeReader(ctx, r, store.link); err != nil {
+					t.Fatal(err)
+				}
+				defer r.output.Stop()
+				select {
+				case <-r.output.Reader.Done:
+				case <-ctx.Done():
+					t.Fatal("malformed file receipt parked the cursor")
+				}
+				checkpoint, err := store.MattermostCheckpoint(t.Context(), store.link)
+				if err != nil || checkpoint.Seq != 2 || reads != 2 || uploads != 1 || len(sent) != 2 ||
+					sent[0].Props[possibleDuplicateProp] != true || len(sent[0].FileIDs) != 1 || sent[0].FileIDs[0] != "new-file" ||
+					sent[1].Message != "The next agent reply" || sent[1].Props[possibleDuplicateProp] != nil {
+					t.Fatalf("checkpoint=%+v reads=%d uploads=%d posts=%+v err=%v", checkpoint, reads, uploads, sent, err)
+				}
+			})
+		})
+	}
 }
 
 func TestMattermostFileWaitKeepsInboundAvailable(t *testing.T) {

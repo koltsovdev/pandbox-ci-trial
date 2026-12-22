@@ -1,4 +1,4 @@
-ARG GO_ENV_IMAGE=golang:1.26.11@sha256:7af425da11f4fc1a9308eb704369e3f6d1c44e35bac0f874a59ade3f20fdc07e
+ARG GO_ENV_IMAGE=golang:1.26.12@sha256:805f66418d40714e1e2d270cf9f67d6e5e058bb059f0a39d3e51e924b27e33a8
 ARG GO_COMPILER_ARCHIVE_IMAGE=${GO_ENV_IMAGE}
 ARG GO_PRODUCT_STAGE=build
 FROM ${GO_COMPILER_ARCHIVE_IMAGE} AS compiler-archives
@@ -6,7 +6,7 @@ RUN mkdir -p /root/.cache/go-build
 FROM ${GO_ENV_IMAGE} AS helpers
 WORKDIR /src
 ENV GOMAXPROCS=2 GOFLAGS=-p=2
-RUN test "$(go env GOVERSION)" = go1.26.11
+RUN test "$(go env GOVERSION)" = go1.26.12
 COPY go.mod go.sum ./
 COPY gelftransport/ gelftransport/
 RUN go mod download
@@ -35,12 +35,14 @@ FROM helpers AS product-source
 COPY cmd/ cmd/
 COPY internal/ internal/
 COPY runtime-agent/diagnostics.go runtime-agent/diagnostics.go
+COPY runtime-agent/src/periodic-snapshot-limit.json runtime-agent/src/periodic-snapshot-limit.json
 COPY runtime-agent/src/failure-diagnostics.mjs runtime-agent/src/failure-diagnostics.mjs
 COPY runtime-agent/src/probe-failure-loader.mjs runtime-agent/src/probe-failure-loader.mjs
 COPY runtime-agent/src/project-preparation.mjs runtime-agent/src/project-preparation.mjs
 COPY runtime-agent/src/environment-context.mjs runtime-agent/src/environment-context.mjs
 COPY runtime-agent/src/claude-capability-probe.mjs runtime-agent/src/claude-capability-probe.mjs
 COPY runtime-agent/src/claude-probe-process.mjs runtime-agent/src/claude-probe-process.mjs
+COPY runtime-agent/src/claude-probe-cleanup.mjs runtime-agent/src/claude-probe-cleanup.mjs
 COPY runtime-agent/src/claude-provider-fixture.mjs runtime-agent/src/claude-provider-fixture.mjs
 COPY runtime-agent/src/claude-tui-probe.mjs runtime-agent/src/claude-tui-probe.mjs
 COPY runtime-agent/src/claude-probe-timeout.mjs runtime-agent/src/claude-probe-timeout.mjs
@@ -94,6 +96,17 @@ LABEL io.pandbox.artifact.kind="go-binaries-v1" \
       org.opencontainers.image.revision=$PANDBOX_REVISION \
       org.opencontainers.image.source=$PANDBOX_SOURCE \
       org.opencontainers.image.version=$PANDBOX_VERSION
+
+# Export once the downloads are ready. The runner can verify this pair
+# independently of the remaining release targets, even after a timeout.
+FROM helpers AS module-archive
+ARG PANDBOX_MODULE_KEY
+RUN tar -C /go/pkg/mod/cache/download -cf /modules.tar . \
+    && digest=$(sha256sum /modules.tar) \
+    && printf '%s %s\n' "$PANDBOX_MODULE_KEY" "${digest%% *}" > /modules.sum
+
+FROM scratch AS module-downloads
+COPY --from=module-archive /modules.tar /modules.sum /
 
 # Only reusable compiler data crosses source revisions. Never retain the full
 # previous compiler filesystem (SDK, source tree and acceptance executables).
