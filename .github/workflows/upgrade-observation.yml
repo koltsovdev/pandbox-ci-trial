@@ -1,0 +1,34 @@
+name: Observe signed ARM64 upgrade
+on:
+  push:
+    branches: [preview/observe-016-arm64]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    if: github.repository == 'koltsovdev/pandbox-ci-trial'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koltsovdev/pandbox
+          ref: bb603f748b6ab21817713223035743d443b19be1
+          persist-credentials: false
+          path: candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: koltsovdev/pandbox
+          github-token: ${{ github.token }}
+          run-id: 51182085103
+          name: release-signed-1
+          digest-mismatch: error
+          path: ${{ runner.temp }}/signed
+      - name: Check the signed bundle and observe the upgrade on a disposable runner
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = bb603f748b6ab21817713223035743d443b19be1
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -IB .github/observe.py "$RUNNER_TEMP/signed"
