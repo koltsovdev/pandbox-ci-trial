@@ -15,7 +15,7 @@
 +    idle_since = None
 +    observed_work = False
 +    while time.monotonic() < deadline:
-+        status = browser.request("/api/v1/preparation")
++        status = browser.request("/v1/preparation")
 +        now = time.monotonic()
 +        if now >= deadline:
 +            break
