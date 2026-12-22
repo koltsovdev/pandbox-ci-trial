@@ -15,8 +15,10 @@ type sandboxMessengerWriter interface {
 	ChangeMessenger(context.Context, string, string, session.MessengerMode, session.MessengerMode, int64) (bool, error)
 }
 
+const messengerChanged = "messenger_changed"
+
 func (s *Service) ChangeMessenger(ctx context.Context, ownerID, id string, wanted, expected session.MessengerMode) (MessengerChangeResult, error) {
-	if ownerID == "" || id == "" || !wanted.Enabled() || !expected.Enabled() {
+	if ownerID == "" || id == "" || !wanted.Known() || !expected.Known() {
 		return MessengerChangeResult{}, ErrInvalidInput
 	}
 	var result MessengerChangeResult
@@ -48,8 +50,6 @@ func (r *runner) changeMessenger(wanted, expected session.MessengerMode) (Messen
 		return result, &SelectionChangeRefusal{Code: code, Message: message}
 	}
 	switch {
-	case !present.Enabled():
-		return refuse("messenger_unavailable", "The sandbox was created without the messenger")
 	case r.conv.Messenger == MessengerUnsupported:
 		return refuse("messenger_unsupported", "The sandbox runtime does not support the messenger")
 	case present == wanted:
@@ -58,6 +58,8 @@ func (r *runner) changeMessenger(wanted, expected session.MessengerMode) (Messen
 		return refuse("messenger_stale", "The messenger position has changed")
 	case wanted == session.MessengerProject && !session.ValidMessengerCreate(false, string(wanted), sandbox.RepositoryID):
 		return refuse("messenger_repository_required", "Project mode requires a repository")
+	case present.Enabled() != wanted.Enabled():
+		return r.switchMessenger(sandbox, wanted)
 	}
 	// Narrowing first withdraws All admission from the previous V1.
 	// Widening keeps Project until the authoritative write is confirmed.
@@ -76,6 +78,57 @@ func (r *runner) changeMessenger(wanted, expected session.MessengerMode) (Messen
 	}
 	r.messengerNeedsSync = false
 	r.messengerAttempt = ""
+	return MessengerChangeResult{Mode: wanted, Changed: true}, nil
+}
+
+// switchMessenger turns the messenger on or off. The tools and
+// instructions are frozen per process, so the change works like a model
+// change (selection_change.go): it waits until the primary is idle or
+// ready and quiet, ends a ready process the endIdle way, and the next
+// start of the same agent conversation carries the new position. The
+// sandbox write stays the commit point; reconcileMessenger restores the
+// stored position after a write that was not confirmed.
+func (r *runner) switchMessenger(sandbox session.Record, wanted session.MessengerMode) (MessengerChangeResult, error) {
+	primary := r.conv.Participant(Primary)
+	if err := r.selectionChangeAdmissible(primary); err != nil {
+		return MessengerChangeResult{}, err
+	}
+	refuse := func(code, message string) (MessengerChangeResult, error) {
+		return MessengerChangeResult{}, &SelectionChangeRefusal{Code: code, Message: message}
+	}
+	if wanted.Enabled() {
+		switch has, err := r.runtimeHasMessenger(); {
+		case err != nil:
+			return MessengerChangeResult{}, ErrUnconfirmed
+		case !has:
+			return refuse("messenger_unsupported", "The sandbox runtime does not support the messenger")
+		}
+	} else if len(r.conv.OutsideSends) > 0 {
+		return refuse("messenger_sends_pending", "Messages to other sandboxes still wait for their answer")
+	}
+	// Off first withdraws the listing and the admission, as a narrowing
+	// does. Either way a ready process ends before the write, so no
+	// process outlives the position it was started with.
+	r.messengerNeedsSync = true
+	r.batch(func() {
+		if !wanted.Enabled() {
+			r.conv.Messenger, r.conv.MessengerScope = "", ""
+			r.dirty = true
+		}
+		if primary.State == AgentReady {
+			r.endAgent(Primary, AgentIdle, messengerChanged)
+		}
+	})
+	if r.fenced || r.unconfirmedMemory() {
+		return MessengerChangeResult{}, ErrUnconfirmed
+	}
+	if err := r.writeSandboxMessenger(sandbox, wanted); err != nil {
+		return MessengerChangeResult{}, err
+	}
+	if err := r.saveMessenger(projectMessenger(wanted, true), true); err != nil {
+		return MessengerChangeResult{}, err
+	}
+	r.messengerNeedsSync = false
 	return MessengerChangeResult{Mode: wanted, Changed: true}, nil
 }
 
@@ -233,7 +286,7 @@ func (r *runner) writeSandboxMessenger(sandbox session.Record, wanted session.Me
 func (r *runner) saveMessenger(projection messengerProjection, publish bool) error {
 	r.conv.Messenger, r.conv.MessengerScope = projection.legacy, projection.scope
 	if publish {
-		data := map[string]any{"status": string(StatusActive), "reason": "messenger_changed"}
+		data := map[string]any{"status": string(StatusActive), "reason": messengerChanged}
 		projection.put(data)
 		r.record(EventConversationStatus, "", data)
 	}

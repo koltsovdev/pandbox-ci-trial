@@ -21,7 +21,7 @@ test('completed nested tool with pending outer callback warns without changing p
 });
 test('large safe snapshots cross old field/event limits with complete checksummed multipart delivery',async()=>{
  const snapshot={processes:Array.from({length:500},(_,pid)=>({pid,state:'S',threads:10}))};const parts=[];
- const receipt=await emitSnapshot(snapshot,async(action,fields)=>parts.push({action,...fields}),{diagnosticID:'incident',executionID:'execution'});
+ const receipt=await emitSnapshot(snapshot,async(action,fields)=>parts.push({action,...fields}),{diagnosticID:'incident',executionID:'execution',reason:'stop_requested'});
  assert.ok(receipt.bytes>16384);assert.ok(parts.length>1);
  const raw=Buffer.concat(parts.sort((a,b)=>a.liveness.part_index-b.liveness.part_index).map(e=>Buffer.from(e.liveness.snapshot_data,'base64')));
  assert.deepEqual(JSON.parse(raw),snapshot);assert.equal(createHash('sha256').update(raw).digest('hex'),receipt.checksum);

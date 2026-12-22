@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1094,12 +1095,73 @@ func (s *Service) apply(ctx context.Context, current Record, remote runtimeTermi
 	}
 	projected, err := s.repository.TerminalByID(ctx, current.ID)
 	if err == nil {
+		s.recordInitialAgentModel(ctx, projected, session.Record{})
 		recovered := s.observeAgent(projected)
 		if recovered || !sameVisibleTerminal(current, projected) {
 			s.notifySession(projected)
 		}
 	}
 	return projected, err
+}
+
+func (s *Service) recordInitialAgentModel(ctx context.Context, terminal Record, sandbox session.Record) {
+	if terminal.EffectivePurpose() != PurposeWorkspace || terminal.FirstAgentBoundAt == nil || terminal.InitialModelRecorded || len(terminal.Argv) != 8 {
+		return
+	}
+	store, ok := s.repository.(interface {
+		RecordRecentAgentModel(context.Context, string, session.RecentAgentModel) error
+	})
+	if !ok {
+		return
+	}
+	if sandbox.ID == "" {
+		var err error
+		sandbox, err = s.sessions.Get(ctx, terminal.OwnerID, terminal.SessionID)
+		if err != nil {
+			s.logger.WarnContext(ctx, "initial terminal model could not be read", "terminal_id", terminal.ID, "error", err)
+			return
+		}
+	}
+	initial := sandbox.InitialTerminal
+	if sandbox.ID != terminal.SessionID || sandbox.OwnerID != terminal.OwnerID || initial == nil ||
+		initial.OperationID != terminal.OperationID || !slices.Equal(initial.Argv, terminal.Argv) {
+		return
+	}
+	selection, ok := initialAgentSelection(terminal.LaunchKind, terminal.Argv)
+	if !ok {
+		return
+	}
+	if err := store.RecordRecentAgentModel(ctx, terminal.OwnerID, session.RecentAgentModel{
+		AgentSelection: selection, SucceededAt: *terminal.FirstAgentBoundAt, SourceID: terminal.ID,
+	}); err != nil {
+		s.logger.WarnContext(ctx, "initial terminal model could not be recorded", "terminal_id", terminal.ID, "error", err)
+		return
+	}
+	// The history write is idempotent and the first binding survives closure.
+	if _, err := s.update(ctx, terminal.ID, terminal.State, map[string]any{"initial_model_recorded": true}); err != nil {
+		s.logger.WarnContext(ctx, "initial terminal model receipt could not be recorded", "terminal_id", terminal.ID, "error", err)
+	}
+}
+
+// Recover the create settings from the frozen positional launcher. Later
+// edits to session agent settings do not change what the initial tab ran.
+func initialAgentSelection(kind string, argv []string) (session.AgentSelection, bool) {
+	tool, ok := agents.Lookup(kind)
+	if !ok || len(argv) != 8 || !slices.Equal(argv[:5], []string{"/bin/bash", "-ic",
+		tool.Launcher + ` "$@" || exit "$?"; exec /bin/bash -i`, tool.Launcher, "--model"}) {
+		return session.AgentSelection{}, false
+	}
+	flag, effort := "--effort", argv[7]
+	if kind == agents.Codex {
+		quoted, prefixed := strings.CutPrefix(effort, "model_reasoning_effort=")
+		value, err := strconv.Unquote(quoted)
+		if !prefixed || err != nil || quoted != strconv.Quote(value) {
+			return session.AgentSelection{}, false
+		}
+		flag, effort = "-c", value
+	}
+	selection := session.AgentSelection{Kind: kind, Model: argv[5], Effort: effort}
+	return selection, argv[6] == flag && selection.Valid()
 }
 
 func normalizeAgentMetadata(metadata *AgentMetadata) {
@@ -1521,6 +1583,7 @@ func (s *Service) RecoverSession(ctx context.Context, sandbox session.Record) er
 		if record.EffectivePurpose() != PurposeWorkspace {
 			continue
 		}
+		s.recordInitialAgentModel(ctx, record, sandbox)
 		if sandbox.Status == session.StateIncompatible || (sandbox.Status == session.StateDeleted && sandbox.Lifecycle.Incompatibility != nil) {
 			if sandbox.RetainedWorkspaceStopped() || sandbox.Status == session.StateDeleted {
 				if e := s.finishStoppedRecord(ctx, record, EndRuntimeIncompatible); e != nil {

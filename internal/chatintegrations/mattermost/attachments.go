@@ -40,7 +40,7 @@ type fileInfo struct {
 func (c client) fileInfo(ctx context.Context, id string) (fileInfo, error) {
 	var info fileInfo
 	err := c.request(ctx, http.MethodGet, "/files/"+url.PathEscape(id)+"/info", nil, &info)
-	return info, err
+	return info, withOperation(err, "read_file_info")
 }
 
 func (c client) downloadFile(ctx context.Context, id string, size int64) ([]byte, error) {
@@ -48,7 +48,7 @@ func (c client) downloadFile(ctx context.Context, id string, size int64) ([]byte
 	defer cancel()
 	resp, err := c.do(ctx, http.MethodGet, "/files/"+url.PathEscape(id), nil, "")
 	if err != nil {
-		return nil, err
+		return nil, withOperation(err, "download_file")
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, session.MaxUploadBytes+1))
@@ -56,7 +56,10 @@ func (c client) downloadFile(ctx context.Context, id string, size int64) ([]byte
 		return nil, errFileTooLarge
 	}
 	if err != nil || int64(len(data)) != size {
-		return nil, errResponse
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, withOperation(errRequestTimeout, "download_file")
+		}
+		return nil, withOperation(errResponse, "download_file")
 	}
 	return data, nil
 }
@@ -120,7 +123,12 @@ func (w *worker) uploadPostFile(ctx context.Context, sessionID string, p post, i
 	if id == "" || ctx.Err() != nil || !w.authorized(p.UserID) {
 		return "", fileInfo{}, errFileSource
 	}
-	info, err := w.client.fileInfo(ctx, id)
+	var info fileInfo
+	err := retryInbound(ctx, func() error {
+		var err error
+		info, err = w.client.fileInfo(ctx, id)
+		return err
+	})
 	if err != nil {
 		return "", fileInfo{}, err
 	}
@@ -130,7 +138,12 @@ func (w *worker) uploadPostFile(ctx context.Context, sessionID string, p post, i
 	if *info.Size > session.MaxUploadBytes {
 		return "", info, errFileTooLarge
 	}
-	data, err := w.client.downloadFile(ctx, id, *info.Size)
+	var data []byte
+	err = retryInbound(ctx, func() error {
+		var err error
+		data, err = w.client.downloadFile(ctx, id, *info.Size)
+		return err
+	})
 	if err != nil {
 		return "", info, err
 	}
@@ -187,10 +200,10 @@ func attachmentName(id, original string) string {
 func attachmentNotice(err error) string {
 	switch {
 	case errors.Is(err, errTooManyFiles):
-		return fmt.Sprintf("Pandbox could not send this post. A message can include at most %d files.", conversation.MaxMessageAttachments)
+		return fmt.Sprintf("Pandbox could not send this post. Resend it with at most %d files, or upload the files in Pandbox.", conversation.MaxMessageAttachments)
 	case errors.Is(err, errFileTooLarge):
-		return fmt.Sprintf("Pandbox could not send this post. Each file must be at most %d MiB.", session.MaxUploadBytes/(1<<20))
+		return fmt.Sprintf("Pandbox could not send this post. Resend it with files no larger than %d MiB each.", session.MaxUploadBytes/(1<<20))
 	default:
-		return "Pandbox could not prepare the attachments. Your post was not sent to the agent."
+		return "Pandbox could not prepare the attachments. Your post was not sent to the agent. Resend it, or upload the files in Pandbox and send your message there."
 	}
 }

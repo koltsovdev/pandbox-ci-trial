@@ -46,7 +46,7 @@ func newCloseAdmissionAPI(t *testing.T) closeAdmissionAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := conversation.NewService(store, store, sessions, executions, logger)
+	engine := conversation.NewService(store, sessions, executions, logger)
 	t.Cleanup(engine.Close)
 	engine.SetSessionFence(tabs)
 	if err := engine.Recover(t.Context()); err != nil {

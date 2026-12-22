@@ -23,17 +23,17 @@ func TestTelegramLinkCheckpointAndRollback(t *testing.T) {
 	ctx := t.Context()
 	store, uri := providerMongoStore(t)
 	link := telegram.Link{OwnerID: "owner", BotID: 1 << 40, ChatID: -(1 << 40) - 1, ConversationID: "room"}
-	if err := store.InsertTelegramLink(ctx, link, 17); err != nil {
+	if _, err := store.InsertTelegramConnectedLink(ctx, link, 17); err != nil {
 		t.Fatal(err)
 	}
 	duplicate := link
 	duplicate.ConversationID = "other-room"
-	if err := store.InsertTelegramLink(ctx, duplicate, 33); !mongo.IsDuplicateKeyError(err) {
+	if _, err := store.InsertTelegramConnectedLink(ctx, duplicate, 33); !mongo.IsDuplicateKeyError(err) {
 		t.Fatalf("second room accepted: %v", err)
 	}
 	other := link
 	other.BotID++
-	if err := store.InsertTelegramLink(ctx, other, 58); err != nil {
+	if _, err := store.InsertTelegramConnectedLink(ctx, other, 58); err != nil {
 		t.Fatal(err)
 	}
 	before, err := store.TelegramCheckpoint(ctx, link)
@@ -91,7 +91,7 @@ func TestTelegramLinkCheckpointAndRollback(t *testing.T) {
 	if err := reopened.DeleteTelegramLink(ctx, link, before.Generation); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.InsertTelegramLink(ctx, link, 18); err != nil {
+	if _, err := reopened.InsertTelegramConnectedLink(ctx, link, 18); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopened.SaveTelegramStatusMessage(ctx, link, before.Generation, statusID); !errors.Is(err, delivery.ErrLinkChanged) {
@@ -166,7 +166,7 @@ func testTelegramGroupMigration(t *testing.T) {
 	from := telegram.Link{OwnerID: "owner", BotID: 1 << 40, ChatID: -(1 << 40) - 1, ConversationID: "room"}
 	to := from
 	to.ChatID -= 100
-	if err := store.InsertTelegramLink(ctx, from, 18); err != nil {
+	if _, err := store.InsertTelegramConnectedLink(ctx, from, 18); err != nil {
 		t.Fatal(err)
 	}
 	cp, err := store.TelegramCheckpoint(ctx, from)
@@ -178,7 +178,7 @@ func testTelegramGroupMigration(t *testing.T) {
 	}
 	occupant := to
 	occupant.ConversationID = "other-room"
-	if err := store.InsertTelegramLink(ctx, occupant, 33); err != nil {
+	if _, err := store.InsertTelegramConnectedLink(ctx, occupant, 33); err != nil {
 		t.Fatal(err)
 	}
 	other, err := store.TelegramCheckpoint(ctx, occupant)

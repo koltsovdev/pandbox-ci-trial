@@ -23,6 +23,7 @@ let closeObserver;
 let provider;
 let terminal;
 let harnessReady = false;
+const output = [];
 try {
   let providerRequests = 0;
   provider = http.createServer(async (request, response) => {
@@ -60,7 +61,6 @@ try {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   harnessReady = true;
-  const output = [];
   let visibleTerminalText = '';
   terminal = new headless.Terminal({ cols: 120, rows: 32, allowProposedApi: true, scrollback: 100 });
   child.stderr.on('data', data => output.push(data));
@@ -99,8 +99,15 @@ try {
   console.log(JSON.stringify({ status: 'verified', adapter_contract: 'codex-app-server-v1', metadata_provider: 'proxy-v1' }));
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
-  const unsupported = harnessReady && reason.startsWith('unsupported:');
   const diagnostic=await failureDiagnostic(error,{stage:'observer_probe'});
+  if (child?.exitCode != null) diagnostic.exit_code = child.exitCode;
+  if (child?.signalCode != null) diagnostic.signal = child.signalCode;
+  const captured = Buffer.concat(output).toString();
+  const filesystemFault = /\b(EROFS|EACCES|ENOSPC|ENAMETOOLONG)\b/.exec(captured)?.[1] ??
+    [ ['Read-only file system', 'EROFS'], ['No space left on device', 'ENOSPC'], ['File name too long', 'ENAMETOOLONG'] ]
+      .find(([message]) => captured.includes(message))?.[1];
+  if (filesystemFault) diagnostic.error_code = filesystemFault;
+  const unsupported = harnessReady && !filesystemFault && reason.startsWith('unsupported:');
   console.log(JSON.stringify({ status: unsupported ? 'unsupported' : 'probe_error', reason_code: unsupported ? 'observer_contract_mismatch' : 'observer_probe_unavailable', diagnostic }));
   process.exitCode = unsupported ? 0 : 2;
 } finally {

@@ -6,19 +6,16 @@ from urllib.request import ProxyHandler, Request, build_opener
 import json
 
 from release_ci import NoRedirect
+from release_tag import REPOSITORY
 
-API = 'https://api.github.com/repos/koltsovdev/pandbox'
-UPLOADS = 'https://uploads.github.com/repos/koltsovdev/pandbox'
+API = "https://api.github.com/repos/" + REPOSITORY
+UPLOADS = "https://uploads.github.com/repos/" + REPOSITORY
 ASSET_HOSTS = {'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
 MAX_JSON = 2 * 1024 * 1024
 
 
 class GitHubDrafts:
-    def __init__(self, token, repository="koltsovdev/pandbox"):
-        if repository not in ("koltsovdev/pandbox", "koltsovdev/pandbox-ci-trial"):
-            raise ValueError("foreign GitHub release repository")
-        self.api = "https://api.github.com/repos/" + repository
-        self.uploads = "https://uploads.github.com/repos/" + repository
+    def __init__(self, token):
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
         self.token = token
 
@@ -47,7 +44,7 @@ class GitHubDrafts:
 
     def _json(self, path, value=None, *, method=None):
         data = json.dumps(value).encode() if value is not None else None
-        return json.loads(self._request(self.api + path, MAX_JSON, data=data,
+        return json.loads(self._request(API + path, MAX_JSON, data=data,
                                         content_type='application/json' if data is not None else None, method=method))
 
     def _list(self, path):
@@ -83,6 +80,14 @@ class GitHubDrafts:
     def releases_for_tag(self, version):
         return [release for release in self._list('/releases') if release.get('tag_name') == version]
 
+    def read_release(self, release_id):
+        return self._json(f"/releases/{release_id}")
+
+    def delete_draft(self, release_id):
+        response = self._request(f"{API}/releases/{release_id}", 0, method="DELETE")
+        if response:
+            raise ValueError("GitHub did not confirm deletion of the exact stale draft")
+
     def create_draft(self, version, commit, body):
         result = self._json('/releases', dict(tag_name=version, target_commitish=commit, name=version, body=body, draft=True))
         if result.get('draft') is not True or type(result.get('id')) is not int or result['id'] <= 0:
@@ -93,13 +98,13 @@ class GitHubDrafts:
         return self._list(f'/releases/{draft_id}/assets')
 
     def read_asset(self, asset_id, limit):
-        return self._request(f'{self.api}/releases/assets/{asset_id}', limit, asset=True)
+        return self._request(f'{API}/releases/assets/{asset_id}', limit, asset=True)
 
     def delete_asset(self, asset_id):
-        self._request(f'{self.api}/releases/assets/{asset_id}', 0, method='DELETE')
+        self._request(f'{API}/releases/assets/{asset_id}', 0, method='DELETE')
 
     def upload_asset(self, draft_id, name, data):
-        url = f'{self.uploads}/releases/{draft_id}/assets?' + urlencode({'name': name})
+        url = f'{UPLOADS}/releases/{draft_id}/assets?' + urlencode({'name': name})
         result = json.loads(self._request(url, MAX_JSON, data=data, content_type='application/octet-stream'))
         if result.get('state') != 'uploaded' or result.get('name') != name or result.get('size') != len(data):
             raise ValueError('GitHub did not confirm the exact uploaded draft asset')

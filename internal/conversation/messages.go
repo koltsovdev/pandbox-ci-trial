@@ -49,9 +49,8 @@ func (r *runner) peerRequest(from Role, sequence uint64, data []byte) {
 		r.replyPeer(from, a.ExecutionID, request.PeerRequestID, decision)
 		return
 	}
-	settings := r.currentSettings()
 	r.touch()
-	code, reason := r.peerRefusal(from, request.Text, settings)
+	code, reason := r.peerRefusal(from, request.Text)
 	if code == "" {
 		r.acceptPeer(from, sequence, request)
 		return
@@ -66,7 +65,7 @@ func (r *runner) peerRequest(from Role, sequence uint64, data []byte) {
 // peerRefusal applies the message policy in its documented order and returns
 // why a request is refused (no code: accepted). Only technical guards refuse:
 // nothing here pauses the pair or waits for the user.
-func (r *runner) peerRefusal(from Role, text string, settings Settings) (code, reason string) {
+func (r *runner) peerRefusal(from Role, text string) (code, reason string) {
 	to := from.Other()
 	recipient := r.conv.Participant(to)
 	switch {
@@ -74,8 +73,8 @@ func (r *runner) peerRefusal(from Role, text string, settings Settings) (code, r
 		return "pair_stopped", "The pair is not active."
 	case strings.TrimSpace(text) == "":
 		return "empty_message", "The message is empty."
-	case utf8.RuneCountInString(text) > settings.MaxMessageChars:
-		return "message_too_long", fmt.Sprintf("The message has %d characters; the limit is %d. Shorten it.", utf8.RuneCountInString(text), settings.MaxMessageChars)
+	case utf8.RuneCountInString(text) > maxMessageChars:
+		return "message_too_long", fmt.Sprintf("The message has %d characters; the limit is %d. Shorten it.", utf8.RuneCountInString(text), maxMessageChars)
 	case recipient.State == AgentUnavailable || recipient.State == AgentStopped:
 		// A restarting recipient comes back on its own: the message waits in
 		// its inbox, bounded by queue_limit below. One that is
@@ -83,8 +82,8 @@ func (r *runner) peerRefusal(from Role, text string, settings Settings) (code, r
 		// restart budget).
 		return "peer_unavailable", fmt.Sprintf("%s is unavailable right now; continue on your own.", agentLabel(recipient.Spec.Kind))
 	}
-	if held := r.heldPartnerMessages(from, settings.MessagesPerMinute); held >= settings.QueueLimit {
-		return "rate_queue_full", fmt.Sprintf("%d of your messages already wait for the limit of %d messages per minute; they will be delivered in order. Send more once they are delivered.", held, settings.MessagesPerMinute)
+	if held := r.heldPartnerMessages(from); held >= messageQueueLimit {
+		return "rate_queue_full", fmt.Sprintf("%d of your messages already wait for the limit of %d messages per minute; they will be delivered in order. Send more once they are delivered.", held, messagesPerMinute)
 	}
 	count, bytes := r.unconfirmedSize(to)
 	// queue_limit bounds what waits for a recipient that takes no input now
@@ -93,7 +92,7 @@ func (r *runner) peerRefusal(from Role, text string, settings Settings) (code, r
 	// It counts every unconfirmed message to it, a user's and the one in
 	// flight too; the inbox bound below holds always.
 	waits := !recipient.accepting() || recipient.ProcessEnded
-	if (waits && count >= settings.QueueLimit) || count >= inboxMessages || bytes+len(text) > inboxBytes || r.finishedCount() >= finishedAdmission {
+	if (waits && count >= messageQueueLimit) || count >= inboxMessages || bytes+len(text) > inboxBytes || r.finishedCount() >= finishedAdmission {
 		return "queue_full", fmt.Sprintf("%d messages already wait for %s; try again later.", count, agentLabel(recipient.Spec.Kind))
 	}
 	return "", ""
@@ -103,14 +102,14 @@ func (r *runner) peerRefusal(from Role, text string, settings Settings) (code, r
 // for messages_per_minute: those past what the sender may still hand over
 // in the current window. A message waiting only for the one in flight is
 // not held.
-func (r *runner) heldPartnerMessages(sender Role, limit int) int {
+func (r *runner) heldPartnerMessages(sender Role) int {
 	accepted := 0
 	for _, entry := range r.conv.Inbox {
 		if entry.From == sender && entry.State == MessageAccepted && !entry.RateCounted {
 			accepted++
 		}
 	}
-	return max(0, accepted-max(0, limit-len(r.recentPeerSends(sender, r.service.now()))))
+	return max(0, accepted-max(0, messagesPerMinute-len(r.recentPeerSends(sender, r.service.now()))))
 }
 
 // acceptPeer admits an accepted request as a message to the partner: its

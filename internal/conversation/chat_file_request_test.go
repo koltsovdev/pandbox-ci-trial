@@ -202,7 +202,7 @@ func TestChatFileRequestRechecksClosingAfterReading(t *testing.T) {
 }
 
 func TestChatFileReplayRejectsSameSizeChangedBytes(t *testing.T) {
-	s := NewService(nil, nil, nil, nil, nil)
+	s := NewService(nil, nil, nil, nil)
 	defer s.cancel()
 	content := []byte("abcd")
 	s.SetChatFileExports(chatFileReaderFunc(func(context.Context, string, string, string, string, int64) ([]byte, error) {

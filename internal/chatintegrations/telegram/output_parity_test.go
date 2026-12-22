@@ -3,12 +3,15 @@ package telegram
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf16"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
@@ -29,15 +32,16 @@ func TestTelegramParityTurnDetailsOnRootAndFooter(t *testing.T) {
 		missing := thinkingEvent(3, "")
 		missing.Type, missing.TurnID = conversation.EventAgentTurn, "another-turn"
 		missing.Data = map[string]any{"phase": "completed", "status": "failed", "service_tier": "internal-code"}
-		f := setupChatFixture(t, thinkingEvent(1, "Checked the inventory."), turn, missing)
-		edits := trackCardEdits(t, f, nil)
+		reply := thinkingEvent(1, "🚀 Checked the inventory.")
+		reply.Type = conversation.EventAgentText
+		f := setupChatFixture(t, reply, turn, missing)
 		f.worker.checkLinkedChat(testGroup)
 		<-f.worker.room(testGroup).output.Reader.Done
 
-		if len(*edits) != 1 || len(f.posted) != 2 || f.links.seq.Load() != 3 {
-			t.Fatalf("turn visibility: edits=%+v posts=%+v seq=%d", *edits, f.posted, f.links.seq.Load())
+		if len(f.edits) != 1 || len(f.posted) != 2 || f.links.seq.Load() != 3 {
+			t.Fatalf("turn visibility: edits=%+v posts=%+v seq=%d", f.edits, f.posted, f.links.seq.Load())
 		}
-		text := (*edits)[0].Text
+		text := f.edits[0].Text
 		for _, piece := range []string{"Done · Execution time: 2.3s", "Model: GPT-6.1 Sol", "Effort: High",
 			"Service Tier: ⚡ Fast", "Input Total: ≈1.2k", "Output Total: 0", "Cached Total: unknown"} {
 			if !strings.Contains(text, piece) {
@@ -53,8 +57,63 @@ func TestTelegramParityTurnDetailsOnRootAndFooter(t *testing.T) {
 		if strings.Contains(card, "internal-code") || textWidth(text) > textLimit {
 			t.Fatalf("private tier or oversized footer: %q / %q", card, text)
 		}
+		if !strings.Contains(text, "🚀 Checked the inventory.\n\nDone") {
+			t.Errorf("ordinary edit needs one empty line before the footer: %q", text)
+		}
+		assertTurnFooterEntities(t, f.edits[0])
 		t.Logf("Telegram O09 footer: %q", text)
 		t.Logf("Telegram O09 standalone: %q", card)
+	})
+}
+
+func assertTurnFooterEntities(t *testing.T, edit editMessage) {
+	t.Helper()
+	labels := []string{"Done", "Execution time", "Model", "Effort", "Service Tier", "Input Total", "Output Total", "Cached Total"}
+	offset := strings.Index(edit.Text, "Done ·")
+	if offset < 0 {
+		t.Fatalf("missing footer: %q", edit.Text)
+	}
+	var expected []agentTextEntity
+	for _, label := range labels {
+		start := strings.Index(edit.Text[offset:], label) + offset
+		expected = append(expected, agentTextEntity{Type: "bold", Offset: len(utf16.Encode([]rune(edit.Text[:start]))),
+			Length: len(label)})
+	}
+	var actual []agentTextEntity
+	for _, entity := range edit.Entities {
+		if entity.Offset >= expected[0].Offset {
+			actual = append(actual, entity)
+		}
+	}
+	if !slices.Equal(actual, expected) {
+		t.Errorf("footer entities = %+v, want %+v", actual, expected)
+	}
+	t.Logf("ordinary footer entities: %+v", actual)
+}
+
+func TestTelegramFoldedTurnFooterRichLayout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reply := thinkingEvent(1, "🚀 Reply body.")
+		reply.Type = conversation.EventAgentText
+		turn := thinkingEvent(2, "")
+		turn.Type = conversation.EventAgentTurn
+		turn.Data = map[string]any{"phase": "completed", "status": "interrupted", "duration_ms": 5700,
+			"model": "Fable <5.2> @test"}
+		f := setupChatFixture(t, reply, turn)
+		writes := useRichActivityFixture(t, f)
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		want := "<p>🚀 Reply body.</p><p>&nbsp;<br><b>Interrupted</b> · <b>Execution time</b>: 5.7s<br>" +
+			"<b>Model</b>: Fable &lt;5.2&gt; @\u200btest · <b>Effort</b>: unknown · <b>Service Tier</b>: unknown<br>" +
+			"<b>Input Total</b>: unknown · <b>Output Total</b>: unknown · <b>Cached Total</b>: unknown</p>"
+		if len(*writes) != 2 || (*writes)[1].MessageID != 1 {
+			t.Fatalf("expected an in-place rich edit: %+v", *writes)
+		}
+		got := (*writes)[1].Rich.HTML
+		if !strings.HasSuffix(got, want) {
+			t.Errorf("expected explicit gap and bold labels in the rich edit, got %s", got)
+		}
+		t.Logf("rich footer edit: %s", got)
 	})
 }
 
@@ -128,8 +187,8 @@ func TestTelegramParityRichPlanUsesVerifiedReplyRouting(t *testing.T) {
 			t.Fatal(result)
 		}
 		assertFeedWrites(t, *writes, []int64{0, 1}, [][]string{
-			{"<p>Plan</p>", "☐ inspect &lt;values&gt;", "◐ validate", "☑ write"},
-			{"<p>Plan</p>", "☑ inspect &lt;values&gt;"},
+			{"<p><b>Plan</b></p>", "☐ inspect &lt;values&gt;", "◐ validate", "☑ write"},
+			{"<p><b>Plan</b></p>", "☑ inspect &lt;values&gt;"},
 		})
 		if strings.Contains((*writes)[1].Rich.HTML, "Peer ·") {
 			t.Fatal("Bot only added an author line")
@@ -222,6 +281,9 @@ func TestTelegramParityOwnerAndMessengerDeliveryNotices(t *testing.T) {
 			switch id {
 			case "owner-input":
 				ownerLookups++
+				if ownerLookups > 2 {
+					return conversation.Message{}, conversation.ErrNotFound
+				}
 				return conversation.Message{ID: id, To: conversation.Primary, State: conversation.MessageFailed}, nil
 			case "messenger-input":
 				messengerLookups++
@@ -237,31 +299,41 @@ func TestTelegramParityOwnerAndMessengerDeliveryNotices(t *testing.T) {
 		w.checkLinkedChat(testGroup)
 		room := w.room(testGroup)
 		w.processMessage(message{ID: 42, From: &user{ID: testOwner}, Chat: chat{ID: testGroup, Type: chatSupergroup}, Text: "input"})
+		<-room.output.Reader.Done
 		sink := testOutputSink(f)
 		sink.marks = &room.output.Reader.Data
 		if ownerLookups != 1 || len(sink.marks.pending) != 0 || sink.marks.messageID("owner-input") != 42 {
 			t.Fatal("an input already finished at read-back must keep its reply target outside the pending marks")
 		}
+		lost := false
+		f.reply = func(input sendMessage) (*http.Response, error) {
+			if input.Reply != nil && !lost {
+				lost = true
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, nil
+		}
 		for _, test := range []struct {
 			event conversation.Event
 			want  delivery.Outcome
-		}{{owner, delivery.Delivered}, {messenger, delivery.Deferred}, {messenger, delivery.Delivered},
+		}{{owner, delivery.Unconfirmed}, {owner, delivery.Delivered}, {messenger, delivery.Deferred}, {messenger, delivery.Delivered},
 			{partnerOutcome(3, conversation.EventMessageUnknown, conversation.Primary, "partner-input", ""), delivery.Ignored}} {
 			if got := sink.SendEvent(t.Context(), f.source.current, test.event); got.Outcome != test.want {
 				t.Fatalf("delivery outcome for %d = %+v, want %v", test.event.Seq, got, test.want)
 			}
 		}
 		posts := f.posted
-		if len(posts) != 2 || posts[0].Reply == nil || posts[0].Reply.MessageID != 42 ||
-			!posts[0].Reply.AllowWithoutReply || posts[1].Reply != nil {
+		if len(posts) != 3 || posts[0].Reply == nil || posts[0].Reply.MessageID != 42 ||
+			!posts[0].Reply.AllowWithoutReply || posts[1].Reply == nil || *posts[1].Reply != *posts[0].Reply ||
+			posts[1].Text != possibleDuplicatePrefix+posts[0].Text || posts[2].Reply != nil {
 			t.Fatalf("wrong outcome targets: %+v", posts)
 		}
 		if !strings.Contains(posts[0].Text, "A message to the primary agent was not delivered: its sandbox could not be recovered automatically.") ||
-			posts[1].Text != "A message to the peer has an unknown outcome (process ended): it may have reached the agent and is not sent again. Check before you repeat it." {
+			posts[2].Text != "A message to the peer has an unknown outcome (process ended): it may have reached the agent and is not sent again. Check before you repeat it." {
 			t.Fatalf("cause-specific notices changed: %+v", posts)
 		}
 		t.Logf("Telegram E05 owner: %s", posts[0].Text)
-		t.Logf("Telegram E05 Messenger: %s", posts[1].Text)
+		t.Logf("Telegram E05 Messenger: %s", posts[2].Text)
 	})
 }
 
