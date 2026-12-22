@@ -75,7 +75,7 @@ func firstSeq(t *testing.T, store *Store, conversationID string) uint64 {
 // before the keeper finishes the deletion and after it. Needs the fail
 // point failCommand: CI's MongoDB runs with enableTestCommands=1.
 func lostRaiseAnswer(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	const app = "history-lost-raise"
 	lost := storeWith(t, store, app, nil)
@@ -134,7 +134,7 @@ func lostRaiseAnswer(t *testing.T) {
 // keeper finishes that floor's deletion. The deleted sequences are refused,
 // not stored again.
 func finishedFloorIsRemembered(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	own := &Store{client: store.client, database: store.database}
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -165,7 +165,7 @@ func finishedFloorIsRemembered(t *testing.T) {
 // conversation that has nothing more to remove is deleted by the next
 // removal round, as the oldest event, before newer history.
 func lateWriteGoesWithTheNextRound(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	text := strings.Repeat("h", 100<<10)
@@ -245,7 +245,7 @@ func (m *eventReadMeter) take() (trips, fetched int) {
 // pagePrefetchIsBounded: a page of large events fetches about the page,
 // not the server's 16 MiB first batch; the live tail is one round trip.
 func pagePrefetchIsBounded(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	const large = 512 << 10
@@ -303,7 +303,7 @@ func pagePrefetchIsBounded(t *testing.T) {
 // next estimate waits until the quick use grew by the room the estimate
 // left.
 func withinLimitWaitsForGrowth(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	historyBase(t, store, time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond))
 	used := directUse(t, store)
@@ -349,7 +349,7 @@ func withinLimitWaitsForGrowth(t *testing.T) {
 // sets that still have documents: completed sets add no query, however
 // many there are.
 func finishedSetsCostNothing(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	const completed = 50
@@ -399,7 +399,7 @@ func finishedSetsCostNothing(t *testing.T) {
 // collections, categories and oldest records equal those read document by
 // document with the rules of the breakdown.
 func breakdownMatchesTheDocuments(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	historyBase(t, store, base)
@@ -515,7 +515,7 @@ func breakdownMatchesTheDocuments(t *testing.T) {
 // interleave in time, so their _id order differs from their time order. An
 // estimate in small steps still reads every document exactly once.
 func interleavedConversationsCountOnce(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	conversations := []string{"c", "a", "b"} // time order unlike _id order

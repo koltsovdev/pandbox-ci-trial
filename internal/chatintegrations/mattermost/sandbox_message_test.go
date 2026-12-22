@@ -5,13 +5,89 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
+	"github.com/koltsovdev/pandbox/internal/installation"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+func TestMattermostWebInputQuotesAllPartsAndResumesWithoutRepeatingRoot(t *testing.T) {
+	writes := make(chan post, 20)
+	var refused atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p post
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&p) != nil {
+			t.Errorf("unexpected write: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writes <- p
+		if p.RootID != "" && refused.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		p.ID = p.PendingPostID
+		_ = json.NewEncoder(w).Encode(p)
+	}))
+	defer server.Close()
+	worker := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{})}
+	worker.presentation.Store(&installation.ChatPresentation{DisabledMessageSources: installation.ChatMessagePeer | installation.ChatMessageTools | installation.ChatMessageBetweenAgents |
+		installation.ChatMessageSystem})
+	sender := testEventSender(worker, "channel")
+	sender.postLimit = 64
+	sink := replaySink{eventSender: &sender, key: deliveryWriteKey{link: Link{ChannelID: "channel", ConversationID: "room"},
+		generation: "link", botID: "bot"}, writes: &replayWrites{receipts: map[deliveryWriteKey]*postReceipt{}}}
+	current := conversation.Conversation{ID: "room"}
+	event := conversation.Event{Seq: 1, Type: conversation.EventUserInput, Data: map[string]any{"text": "unmarked"}}
+	if got := sink.SendEvent(t.Context(), current, event); got.Outcome != delivery.Ignored || len(writes) != 0 {
+		t.Fatalf("unmarked input was not silent: %+v", got)
+	}
+	text := "/command @channel\n```\n" + strings.Repeat("Long 🧪\n", 15)
+	event = conversation.Event{Seq: 2, Type: conversation.EventUserInput, Role: conversation.Peer, Data: map[string]any{"text": text, "from_web": true}}
+	if got := sink.SendEvent(t.Context(), current, event); got.Outcome != delivery.Refused || !got.PartiallyDelivered {
+		t.Fatalf("continuation should be retried: %+v", got)
+	}
+	root, declined := inboundReceive(t, writes), inboundReceive(t, writes)
+	if got := sink.SendEvent(t.Context(), current, event); got.Outcome != delivery.Delivered {
+		t.Fatalf("retry = %+v", got)
+	}
+	retry := inboundReceive(t, writes)
+	if declined.PendingPostID != retry.PendingPostID || declined.Message != retry.Message {
+		t.Fatalf("the continuation changed on retry: %+v / %+v", declined, retry)
+	}
+	posts := []post{root, retry}
+	for len(writes) != 0 {
+		posts = append(posts, <-writes)
+	}
+	if got := sink.SendEvent(t.Context(), current, event); got.Outcome != delivery.Delivered || len(writes) != 0 {
+		t.Fatalf("a replay repeated already confirmed text: %+v", got)
+	}
+	var quoted strings.Builder
+	for index, p := range posts {
+		message := p.Message
+		if index == 0 {
+			heading := "Message from the web:\n"
+			if !strings.HasPrefix(message, heading) || p.RootID != "" {
+				t.Fatalf("neutral root = %+v", p)
+			}
+			message = strings.TrimPrefix(message, heading)
+		} else if p.RootID != root.PendingPostID {
+			t.Fatalf("continuation escaped its thread: %+v", p)
+		}
+		if !strings.HasPrefix(message, codeQuoteStart) || !strings.HasSuffix(message, codeQuoteEnd) ||
+			strings.Contains(message, "@channel") || utf8.RuneCountInString(p.Message) > sender.postLimit {
+			t.Fatalf("invalid quote: %+v", p)
+		}
+		quoted.WriteString(strings.TrimSuffix(strings.TrimPrefix(message, codeQuoteStart), codeQuoteEnd))
+	}
+	if strings.ReplaceAll(quoted.String(), "\u200b", "") != text {
+		t.Fatalf("quote lost input: %q", quoted.String())
+	}
+}
 
 func TestMattermostSandboxMessagesUseNeutralRootsAndReplayOnce(t *testing.T) {
 	writes := make(chan post, 32)

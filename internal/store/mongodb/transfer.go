@@ -334,8 +334,7 @@ func (s *Store) writeStorageMarker(ctx context.Context, collectionExists bool) e
 			return err
 		}
 	} else {
-		err := s.database.CreateCollection(ctx, ConversationMessagesCollection, options.CreateCollection().
-			SetValidator(conversationMessageValidator()).SetValidationLevel("strict").SetValidationAction("error"))
+		err := s.database.CreateCollection(ctx, ConversationMessagesCollection, validatedCollectionOptions(conversationMessageValidator()))
 		if err != nil && !isNamespaceExists(err) {
 			return fmt.Errorf("create %s: %w", ConversationMessagesCollection, err)
 		}
@@ -355,7 +354,7 @@ func (s *Store) setValidator(ctx context.Context, name string, validator bson.M)
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
-	command := bson.D{{Key: "collMod", Value: name}, {Key: "validator", Value: validator}, {Key: "validationLevel", Value: "strict"}, {Key: "validationAction", Value: "error"}}
+	command := bson.D{{Key: "collMod", Value: name}, {Key: "validator", Value: validator}, {Key: "validationLevel", Value: validationLevel}, {Key: "validationAction", Value: validationAction}}
 	if err := s.database.RunCommand(ctx, command).Err(); err != nil {
 		return fmt.Errorf("set the validator of %s: %w", name, err)
 	}

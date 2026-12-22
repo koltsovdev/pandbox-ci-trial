@@ -6,7 +6,7 @@ import (
 )
 
 // Worker observation and browser receipt freshness have independent budgets.
-const preparationWorkerObservationAge = 30 * time.Second
+const preparationWorkerObservationAge = tools.WorkerLiveWindow
 
 func applyPreparationWorkerHealth(result *tools.PreparationStatus, pool preparationPool, state tools.WorkerState, now time.Time) {
 	if now.Sub(state.HeartbeatAt) > preparationWorkerObservationAge ||
@@ -30,7 +30,7 @@ func activePreparationReservations(pool preparationPool, now time.Time) ([]tools
 	jobs := []tools.PreparationSlot{}
 	keys, profiles := map[string]bool{}, map[string]bool{}
 	for _, slot := range pool.Slots {
-		if !now.Before(slot.LeaseUntil) && (slot.Kind != "build" || slot.BuildKey == "") {
+		if !now.Before(slot.LeaseUntil) && ((slot.Kind != "build" && slot.Kind != "unit") || slot.BuildKey == "") {
 			continue
 		}
 		if !now.Before(slot.LeaseUntil) {

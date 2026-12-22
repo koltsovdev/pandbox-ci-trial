@@ -76,18 +76,19 @@ func TestVoiceTranscriptionReturnsOnlyText(t *testing.T) {
 
 func TestVoiceTranscriptionMapsOpenAIFailuresToOwnCodes(t *testing.T) {
 	for _, test := range []struct {
-		status       int
-		body, code   string
-		responseCode int
+		status              int
+		body, code, message string
+		responseCode        int
 	}{
-		{401, `{"error":{"message":"Incorrect API key sk-owner-canary","code":"invalid_api_key"}}`, "openai_key_rejected", http.StatusBadGateway},
-		{403, `{"error":{"message":"denied"}}`, "openai_permission_denied", http.StatusBadGateway},
-		{429, `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`, "openai_rate_limited", http.StatusBadGateway},
-		{429, `{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"upstream detail"}}`, "openai_quota_exceeded", http.StatusBadGateway},
-		{500, `{"error":{"message":"internal upstream detail"}}`, "transcription_timeout", http.StatusBadGateway},
-		{400, `{"error":{"message":"upstream detail"}}`, "transcription_failed", http.StatusBadGateway},
-		{200, `{"text":""}`, "transcription_empty", http.StatusUnprocessableEntity},
-		{200, `{"text":" \n\t "}`, "transcription_empty", http.StatusUnprocessableEntity},
+		{401, `{"error":{"message":"Incorrect API key sk-owner-canary","code":"invalid_api_key"}}`, "openai_key_rejected", "OpenAI rejected your API key. Reconnect OpenAI in Settings", http.StatusBadGateway},
+		{403, `{"error":{"message":"denied"}}`, "openai_permission_denied", "Your OpenAI key is not allowed to transcribe audio", http.StatusBadGateway},
+		{429, `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`, "openai_rate_limited", "OpenAI rate limit reached; wait and try again", http.StatusBadGateway},
+		{429, `{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"upstream detail"}}`, "openai_quota_exceeded", "Your OpenAI quota or billing limit is exhausted", http.StatusBadGateway},
+		{413, `{"error":{"message":"upstream detail"}}`, "audio_too_large", "The recording is too large for OpenAI", http.StatusRequestEntityTooLarge},
+		{500, `{"error":{"message":"internal upstream detail"}}`, "transcription_timeout", "OpenAI did not answer in time; try again", http.StatusBadGateway},
+		{400, `{"error":{"message":"upstream detail"}}`, "transcription_failed", "Transcription failed; try again", http.StatusBadGateway},
+		{200, `{"text":""}`, "transcription_empty", "No speech was recognized", http.StatusUnprocessableEntity},
+		{200, `{"text":" \n\t "}`, "transcription_empty", "No speech was recognized", http.StatusUnprocessableEntity},
 	} {
 		f := newVoiceFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(test.status)
@@ -95,7 +96,7 @@ func TestVoiceTranscriptionMapsOpenAIFailuresToOwnCodes(t *testing.T) {
 		})
 		f.connectKey()
 		response := f.send(webmPart(voiceAudio))
-		if response.Code != test.responseCode || errorCode(t, response) != test.code {
+		if code, message := apiError(response); response.Code != test.responseCode || code != test.code || message != test.message {
 			t.Errorf("OpenAI %d %s: got %d %s", test.status, test.body, response.Code, response.Body)
 		}
 		if response.Code == http.StatusUnauthorized || strings.Contains(response.Body.String(), `"unauthorized"`) || strings.Contains(response.Body.String(), "mfa_required") {

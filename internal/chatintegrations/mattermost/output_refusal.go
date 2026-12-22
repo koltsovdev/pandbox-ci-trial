@@ -64,12 +64,31 @@ func (w *replayWrites) countRefusal(refusal postContentRefusal) int {
 }
 
 func (s replaySink) SendEvent(ctx context.Context, current conversation.Conversation, event conversation.Event) delivery.Result {
+	event, pending := s.resolveSandboxDeletionEvent(ctx, current, event)
+	if pending {
+		return delivery.Result{Outcome: delivery.PendingOutcome}
+	}
+	ctx = context.WithValue(ctx, proofPageKey{}, &proofPage{})
 	eventCtx := s.scoped(ctx, event.Seq, "event")
 	noticeCtx := s.scoped(ctx, event.Seq, "content-refusal")
-	if s.writes.recovering && !s.writes.replacement && !s.writes.replacementChecked && event.Type != conversation.EventUserInput {
+	s.writes.eventAt = event.At
+	if event.Type == conversation.EventMessageDelivered {
+		if _, posted := s.partnerPostForOutcome(event); !posted {
+			return delivery.Result{Outcome: delivery.Skipped}
+		}
+	}
+	visible, disabled, err := s.chatOutputVisibility(eventCtx, current, event)
+	if err != nil {
+		return delivery.Result{Outcome: delivery.Deferred, Err: err}
+	}
+	if !visible {
+		return s.sendChatOutput(eventCtx, current, event, visible, disabled)
+	}
+	silentInput := event.Type == conversation.EventUserInput && event.WebInputText() == ""
+	if s.writes.recovering && !s.writes.replacement && !s.writes.replacementChecked && !silentInput {
 		scope := noticeCtx.Value(replayWriteContextKey{}).(replayWriteScope)
 		receipt, key := scope.receipt("create/")
-		found, err := receipt.readback(noticeCtx, s.worker.client, key, true, s.checkLink)
+		found, err := receipt.readback(noticeCtx, s.worker.client, key, true, s.checkLink, nil)
 		if err != nil {
 			return delivery.Result{Outcome: delivery.Unconfirmed, Err: err}
 		}
@@ -80,7 +99,7 @@ func (s replaySink) SendEvent(ctx context.Context, current conversation.Conversa
 		}
 	}
 	if !s.writes.replacement {
-		result := s.eventSender.SendEvent(eventCtx, current, event)
+		result := s.sendChatOutput(eventCtx, current, event, visible, disabled)
 		rejected, replace, err := s.contentReplacement(eventCtx, result)
 		if err != nil {
 			return delivery.Result{Outcome: delivery.Unconfirmed, Err: err, PartiallyDelivered: result.PartiallyDelivered}
@@ -99,7 +118,7 @@ func (s replaySink) SendEvent(ctx context.Context, current conversation.Conversa
 	part := s.createPost(noticeCtx, notice, s.write, true)
 	part.permanent = false
 	result := outputResult(part)
-	if result.Outcome == delivery.Delivered {
+	if result.Outcome == delivery.Delivered || result.Outcome == delivery.Skipped {
 		s.settleSkippedThreadEvent(current, event)
 		s.finishContentReplacement(event, s.writes.rejection)
 	}
