@@ -4,42 +4,49 @@
  import re
 +import time
  from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
-@@ -246,2 +247,34 @@
+@@ -19,2 +20,7 @@
 
-+# A fresh baseline can start preparing newer tools after publishing its
-+# bundled Default. Starting the first shared-pool upgrade during that work
-+# correctly fails the installer's room check. Observe the owner's queue
-+# before invoking the unmodified installer once, with both checks enabled.
++# On a fresh ARM64 installation, background work started after 8 seconds
++# and finished by second 41. Require a full quiet window between jobs.
++BASELINE_IDLE_SECONDS = 45
++BASELINE_POLL_SECONDS = 2
++BASELINE_WAIT_SECONDS = 300
+ BASELINE_VERSION = "v0.1.5"
+@@ -246,2 +252,33 @@
+
++def baseline_idle(status):
++    # v0.1.5 counts delayed retries separately from the runnable queue.
++    counts = [status[key] for key in ("active_count", "queued_count", "retry_count")]
++    available = status["available_count"]
++    if (any(type(n) is not int or n < 0 for n in counts)
++            or available is not None and (type(available) is not int or available < 0)):
++        raise ValueError("invalid baseline preparation counters")
++    return status["worker_state"] == "ready" and available is not None and available > 0 and not any(counts)
++
++
 +def await_baseline_idle(browser):
-+    deadline = time.monotonic() + browser.engine.remaining(300)
++    """Allow newer tools to finish after the first Default before the installer's room checks."""
++    deadline = time.monotonic() + browser.engine.remaining(BASELINE_WAIT_SECONDS)
 +    idle_since = None
-+    observed_work = False
++    print("Waiting for baseline preparation to settle", flush=True)
 +    while time.monotonic() < deadline:
-+        status = browser.request("/v1/preparation")
++        idle = baseline_idle(browser.request("/v1/preparation"))
 +        now = time.monotonic()
 +        if now >= deadline:
 +            break
-+        counts = [status[name] for name in ("active_count", "queued_count")]
-+        available = status["available_count"]
-+        if (any(type(n) is not int or n < 0 for n in counts)
-+                or available is not None and (type(available) is not int or available < 0)):
-+            raise ValueError("invalid baseline preparation counters")
-+        if any(counts) and not observed_work:
-+            print("Baseline preparation in progress", flush=True)
-+            observed_work = True
-+        if status["worker_state"] != "ready" or available != 1 or any(counts):
++        if not idle:
 +            idle_since = None
 +        elif idle_since is None:
 +            idle_since = now
-+        elif now - idle_since >= 45:
++        elif now - idle_since >= BASELINE_IDLE_SECONDS:
 +            print("Baseline preparation idle", flush=True)
 +            return
-+        time.sleep(min(2, deadline - now))
++        time.sleep(min(BASELINE_POLL_SECONDS, deadline - now))
 +    raise AcceptanceError("baseline_preparation_timeout")
 +
 +
  def update_restore(engine, work, state, signed, assets_a, selected_a, assets_b, selected_b):
-@@ -251,2 +284,4 @@
+@@ -251,2 +288,4 @@
      container_a, volume_a = mongo(engine)
 +    with acceptance_phase("baseline_preparation"):
 +        await_baseline_idle(browser)
