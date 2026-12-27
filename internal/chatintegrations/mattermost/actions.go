@@ -187,6 +187,11 @@ func (w *worker) publishControls(ctx context.Context, r *room, message string, t
 			return nil
 		}
 		current := w.controlInteraction(owner, r, groups)
+		if !propsFit(post{Props: current.props}) {
+			_ = w.client.editPost(ctx, r.postID, "These controls exceed the post size limit.", map[string]any{"attachments": []attachment{}})
+			r.interaction = nil
+			return nil
+		}
 		if temporary {
 			current.expires = time.Now().Add(temporaryControlLifetime)
 		}

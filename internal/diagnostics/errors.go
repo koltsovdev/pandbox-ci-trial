@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+const (
+	maxCauseRows  = 12
+	maxCauseDepth = 16
+)
+
 // ParameterFailure is implemented by trusted configuration validation. Codes
 // and names are metadata, never an exception string or the parameter value.
 type ParameterFailure interface {
@@ -25,8 +30,16 @@ type ParameterFailure interface {
 // ErrorAttrs never serializes Error(), which may include URL credentials or
 // user data. Wrapping preserves the original syscall/code and managed path.
 func ErrorAttrs(err error) []slog.Attr {
+	attrs, causes, truncated := errorAttrs(err)
+	if len(causes) != 0 || truncated {
+		attrs = append(attrs, slog.Any(CauseChainField, encodeCauseChain(causes, truncated)))
+	}
+	return attrs
+}
+
+func errorAttrs(err error) ([]slog.Attr, [][]slog.Attr, bool) {
 	if err == nil {
-		return nil
+		return nil, nil, false
 	}
 	var pathError *os.PathError
 	var system *os.SyscallError
@@ -75,32 +88,47 @@ func ErrorAttrs(err error) []slog.Attr {
 	if errors.Is(err, context.Canceled) {
 		code = "canceled"
 	}
-	return append(append(attrs, slog.String("error_code", code)), operationAttrs(err)...)
+	operation, causes, truncated := operationAttrs(err)
+	return append(append(attrs, slog.String("error_code", code)), operation...), causes, truncated
 }
 
 // ErrorSignature uses the same safe classification as exported records. It is
 // only a coalescing key; arbitrary exception text never participates.
 func ErrorSignature(err error) string {
 	var signature strings.Builder
-	for _, attribute := range ErrorAttrs(err) {
+	attrs, causes, _ := errorAttrs(err)
+	writeSignatureAttrs(&signature, attrs)
+	for _, cause := range causes {
+		signature.WriteByte('[')
+		writeSignatureAttrs(&signature, cause)
+		signature.WriteByte(']')
+	}
+	return signature.String()
+}
+
+func writeSignatureAttrs(signature *strings.Builder, fields []slog.Attr) {
+	for _, attribute := range fields {
 		if transientAttribute(attribute.Key) {
 			continue
 		}
-		if attribute.Value.Kind() == slog.KindGroup {
-			filtered := []slog.Attr{}
-			for _, child := range attribute.Value.Group() {
-				if !transientAttribute(child.Key) {
-					filtered = append(filtered, child)
-				}
-			}
-			attribute.Value = slog.GroupValue(filtered...)
-		}
 		signature.WriteString(attribute.Key)
 		signature.WriteByte('=')
-		signature.WriteString(attribute.Value.String())
+		signature.WriteString(signatureAttrValue(attribute.Value).String())
 		signature.WriteByte(';')
 	}
-	return signature.String()
+}
+
+func signatureAttrValue(value slog.Value) slog.Value {
+	if value.Kind() != slog.KindGroup {
+		return value
+	}
+	filtered := []slog.Attr{}
+	for _, child := range value.Group() {
+		if !transientAttribute(child.Key) {
+			filtered = append(filtered, child)
+		}
+	}
+	return slog.GroupValue(filtered...)
 }
 
 // OperationError adds metadata at an external boundary without replacing its
@@ -163,16 +191,20 @@ func causeAttrs(err error) []slog.Attr {
 	return append(attrs, slog.String("cause_code", code))
 }
 
-// Walk both wrapped and joined causes with a hard bound. Top-level operation
-// fields are convenient to query; numbered causes keep secondary inspection
-// failures independently attributable. Durations never enter coalescing keys.
-func operationAttrs(err error) []slog.Attr {
+// Preserve top-level operation fields for queries and keep wrapped and joined
+// causes in traversal order for the packed log field and the coalescing key.
+func operationAttrs(err error) ([]slog.Attr, [][]slog.Attr, bool) {
 	var attrs []slog.Attr
-	count := 0
+	var causes [][]slog.Attr
+	truncated := false
 	found := false
 	var walk func(error, int)
 	walk = func(current error, depth int) {
-		if current == nil || count >= 12 || depth >= 16 {
+		if current == nil {
+			return
+		}
+		if len(causes) >= maxCauseRows || depth >= maxCauseDepth {
+			truncated = true
 			return
 		}
 		if operation, ok := current.(*OperationError); ok {
@@ -185,20 +217,22 @@ func operationAttrs(err error) []slog.Attr {
 				found = true
 			}
 			fields = append(fields, slog.Duration("duration_ms", operation.Duration))
-			attrs = append(attrs, slog.Attr{Key: fmt.Sprintf("cause_%d", count), Value: slog.GroupValue(fields...)})
-			count++
+			causes = append(causes, fields)
 		} else {
 			// Retain concrete leaf types, even for errors with no recognized code.
 			if _, one := current.(interface{ Unwrap() error }); !one {
 				if _, many := current.(interface{ Unwrap() []error }); !many {
-					attrs = append(attrs, slog.Attr{Key: fmt.Sprintf("cause_%d", count), Value: slog.GroupValue(causeAttrs(current)...)})
-					count++
+					causes = append(causes, causeAttrs(current))
 				}
 			}
 		}
 		switch value := current.(type) {
 		case interface{ Unwrap() []error }:
 			for _, child := range value.Unwrap() {
+				if len(causes) >= maxCauseRows {
+					truncated = true
+					break
+				}
 				walk(child, depth+1)
 			}
 		case interface{ Unwrap() error }:
@@ -206,7 +240,7 @@ func operationAttrs(err error) []slog.Attr {
 		}
 	}
 	walk(err, 0)
-	return attrs
+	return attrs, causes, truncated
 }
 
 func transientAttribute(key string) bool {

@@ -10,7 +10,7 @@ const mounted = vi.hoisted(() => ({count: 0, ready: undefined as undefined | (()
 vi.mock('../../Terminal', () => ({Terminal: ({onDisplayReady}: {onDisplayReady:()=>void}) => {mounted.count++;mounted.ready=onDisplayReady;return <div data-testid="normal-terminal"/>}}));
 const creation:any={key:'key',owner:'owner',sessionId:'session',state:'accepted',draft:{launch:'terminal',repository:'',profile:{id:'default',revision:1}}};
 const session:any={id:'session',status:'provisioning',ready_for_work:false,provisioning:{operation_id:'provision-session',revision:5,state:'running',stage:'preparing_services',substage:'ensure_service_network',service_id:'mongo',request_accepted:true,attempt:2,max_attempts:3}};
-const props={creation,repositories:[],onResource:vi.fn(),onDisplayReady:vi.fn(),onCancel:vi.fn()};
+const props={creation,repositories:[],onResource:vi.fn(),onDisplayReady:vi.fn(),onCancel:vi.fn(),onOpenResources:vi.fn()};
 beforeEach(()=>{mounted.count=0;mounted.ready=undefined;vi.stubGlobal('matchMedia',vi.fn().mockReturnValue({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}))});
 afterEach(()=>{cleanup();vi.unstubAllGlobals();vi.clearAllMocks()});
 function show(value:Session, extra={}){return render(<MantineProvider><CreationWorkspace {...props} session={value} {...extra}/></MantineProvider>)}
@@ -22,6 +22,14 @@ it.each([['preparing_services','Starting MongoDB…'],['cloning_repository','Clo
 it('stops animation and shows only a sanitized failure line',()=>{
  show({...session,status:'ready',project_preparation:{state:'failed'} as any,provisioning:{...session.provisioning,state:'failed',stage:'failed',reason_code:'npm_registry_unauthorized',message:'token=private',cleanup_pending:true}});
  expect(screen.getByRole('heading',{name:'Could not install project dependencies: the npm registry rejected access.'})).toBeVisible();expect(screen.getByRole('progressbar')).not.toHaveAttribute('data-animated');expect(screen.getAllByRole('button')).toHaveLength(1);expect(screen.queryByText(/token=|cleanup|failed$/i)).toBeNull();
+});
+it('names the maximum that refused a creation and opens Resources',()=>{
+ const refused={...creation,state:'failed',sessionId:undefined,error:'Sandbox limit reached',sandboxLimit:32};
+ const view=render(<MantineProvider><CreationWorkspace {...props} creation={refused}/></MantineProvider>);
+ expect(screen.getByRole('heading',{name:'No room for a new sandbox: all 32 are in use.'})).toBeVisible();
+ fireEvent.click(screen.getByRole('button',{name:'Open Resources'}));expect(props.onOpenResources).toHaveBeenCalledOnce();
+ view.rerender(<MantineProvider><CreationWorkspace {...props} creation={{...refused,sandboxLimit:undefined}}/></MantineProvider>);
+ expect(screen.getByRole('heading',{name:'Sandbox creation failed.'})).toBeVisible();expect(screen.queryByRole('button',{name:'Open Resources'})).toBeNull();
 });
 it('keeps cancellation above a late Ready and never attaches its terminal',()=>{
  show({...session,status:'ready',ready_for_work:true,provisioning:{...session.provisioning,state:'ready',stage:'ready'}},{creation:{...creation,cancelRequested:true},terminal:{id:'initial'}});

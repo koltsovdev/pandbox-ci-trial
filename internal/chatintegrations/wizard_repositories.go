@@ -3,13 +3,19 @@ package chatintegrations
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/koltsovdev/pandbox/internal/repositories"
+	"github.com/koltsovdev/pandbox/internal/session"
 )
 
-// WizardAccessReason returns the shared reason shown when a wizard access check fails.
+// WizardAccessReason returns the shared reason shown when a wizard access check
+// or a creation that did not start fails.
 func WizardAccessReason(err error) string {
+	var full *session.SandboxLimitError
 	switch {
+	case errors.As(err, &full):
+		return fmt.Sprintf("all %d sandbox places are in use; delete a sandbox or raise the maximum in Settings → Resources", full.Limit)
 	case errors.Is(err, context.DeadlineExceeded):
 		return "request timed out"
 	case errors.Is(err, repositories.ErrNotConnected):

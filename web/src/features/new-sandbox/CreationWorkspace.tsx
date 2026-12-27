@@ -6,7 +6,7 @@ import type { TerminalVoice } from '../../Terminal'
 
 const Terminal = lazy(() => import('../../Terminal').then(module => ({ default: module.Terminal })))
 
-export function CreationWorkspace({ creation, session, terminal, repositories, onResource, onDisplayReady, onCancel, voice }: { creation: PendingCreation; session?: Session; terminal?: TerminalResource; repositories: Repository[]; onResource: (value: TerminalResource) => void; onDisplayReady: () => void; onCancel: () => void; voice?: TerminalVoice }) {
+export function CreationWorkspace({ creation, session, terminal, repositories, onResource, onDisplayReady, onCancel, onOpenResources, voice }: { creation: PendingCreation; session?: Session; terminal?: TerminalResource; repositories: Repository[]; onResource: (value: TerminalResource) => void; onDisplayReady: () => void; onCancel: () => void; onOpenResources: () => void; voice?: TerminalVoice }) {
   const [displayReady, setDisplayReady] = useState(false)
   const notified = useRef(false)
   const latest = useRef({creation, session, onDisplayReady})
@@ -15,6 +15,7 @@ export function CreationWorkspace({ creation, session, terminal, repositories, o
   const canceling = Boolean(creation.cancelRequested || session?.status === 'deleting' || session?.status === 'deleted' || session?.provisioning?.stage === 'canceling' || session?.provisioning?.state === 'canceling')
   const cleanupBlocked = Boolean(session?.provisioning?.cleanup_pending && session.provisioning.cleanup_blocked_reason)
   const failed = creation.state === 'failed' || session?.status === 'failed' || session?.provisioning?.state === 'failed'
+  const full = failed && !canceling && creation.sandboxLimit !== undefined
   const canAttach = Boolean(session && session.ready_for_work !== false && session.status === 'ready' && !canceling && !failed)
   const ready = canAttach && Boolean(terminal) && displayReady
   const onReady = useCallback(() => {
@@ -34,7 +35,8 @@ export function CreationWorkspace({ creation, session, terminal, repositories, o
       <Title order={1}>{creationName(creation, repositories)}</Title>
       <div className="creation-progress" role="progressbar" aria-label="Sandbox creation progress" aria-valuetext={stage} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{width: `${progress}%`}} /></div>
       <Title order={2} className="creation-stage" aria-live="polite">{stage}</Title>
-      {(creation.state !== 'ready' || canceling) && <Group mt="xl"><Button variant="default" disabled={canceling && !creation.error && !cleanupBlocked} onClick={onCancel}>Cancel</Button></Group>}
+      {full && <Text mt="sm" c="dimmed">Delete a sandbox you no longer need, or raise the maximum in Settings → Resources.</Text>}
+      {(creation.state !== 'ready' || canceling) && <Group mt="xl">{full && <Button onClick={onOpenResources}>Open Resources</Button>}<Button variant="default" disabled={canceling && !creation.error && !cleanupBlocked} onClick={onCancel}>Cancel</Button></Group>}
     </section>}
   </div>
 }
@@ -53,7 +55,7 @@ export function creationStage(creation: PendingCreation, session: Session | unde
       case 'EACCES': return 'Could not prepare this project: permission denied.'
       case 'ENOSPC': return 'Could not prepare this project: disk space is unavailable.'
       case 'permission_denied': return 'Could not create this sandbox: Docker permission denied.'
-      default: return 'Sandbox creation failed.'
+      default: return creation.sandboxLimit === undefined ? 'Sandbox creation failed.' : `No room for a new sandbox: all ${creation.sandboxLimit} are in use.`
     }
   }
   if (projection?.state === 'retry_wait' && projection.reason_code === 'gitlab_rate_limited') return 'Waiting for GitLab rate limit to reset…'

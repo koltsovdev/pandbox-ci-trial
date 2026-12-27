@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 )
 
 const maxJSONBody = 64 << 10
@@ -22,6 +23,8 @@ type authAPI struct {
 	cookieSecure bool
 	publicOrigin string
 	limiter      *attemptLimiter
+	// feedOpens is nil unless Manager has a sink for feed opening samples.
+	feedOpens feedopen.Sink
 }
 
 func (a authAPI) register(mux *http.ServeMux) {
@@ -198,7 +201,12 @@ func (a authAPI) me(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"owner": principal.Owner, "auth": principal})
+	reply := map[string]any{"owner": principal.Owner, "auth": principal}
+	// The browser measures feed openings only while this says so.
+	if a.feedOpens != nil {
+		reply["diagnostics"] = map[string]bool{"feed_open_timing": true}
+	}
+	writeJSON(w, http.StatusOK, reply)
 }
 
 func (a authAPI) beginMFASetup(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
