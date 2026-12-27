@@ -101,7 +101,7 @@ func logRepositorySource(r *http.Request, outcome repositories.SourceOutcome) {
 func (api repositoryAPI) get(w http.ResponseWriter, r *http.Request, ownerID string) {
 	r = observeRepositoryRequests(r, "repository_get")
 	get := api.client.Get
-	if r.Context().Value(repositoryAuthKindKey{}) == repositoryBrowser && r.Header.Get("X-Pandbox-Repository-Purpose") == "display" {
+	if requestAuthKind(r.Context()) == authBrowser && r.Header.Get("X-Pandbox-Repository-Purpose") == "display" {
 		if metadata, ok := api.client.(interface {
 			GetMetadata(context.Context, string, string) (repositories.Repository, error)
 		}); ok {

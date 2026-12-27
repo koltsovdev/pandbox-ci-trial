@@ -4,11 +4,13 @@ import { SandboxBadge } from "../../WorkspaceChrome";
 import { apiSessionTitle } from "../../sessionTitle";
 import { Button } from "../../ui/Button";
 import { DateTime } from "../../ui/DateTime";
+import { formatCount } from "../../ui/formatNumber";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import type { Metric } from "./StatisticsChart";
-import { attributedText, coverageText, gib, vcpu } from "./series";
+import { attributedText, coverageText, gib, vcpuAmount } from "./series";
 import type { MetricCoverage, SandboxReading } from "./types";
 
+const previewRows = 5;
 const metrics = { cpu: "CPU", ram: "RAM", disk: "Disk" } as const;
 type Sort = { metric: Metric; descending: boolean };
 type IdentifiedReading = SandboxReading & { session: Session; title: string };
@@ -31,29 +33,48 @@ export function sandboxSeriesLabel(row: IdentifiedReading) {
   return [row.title, row.session.display_identity?.name].filter(Boolean).join(" · ");
 }
 
-export function SandboxUsageTable({ rows, selected, select, hasReadings, hasCompute, staleDiskAt }: {
+/** Opening a sandbox from the table. App decides whether navigation is accepted. */
+export type SandboxNavigation = { open(session: Session): boolean };
+/** The selected sandbox, whose series the charts show. */
+export type SandboxSelection = { id?: string; select(id: string | undefined): void };
+/** Running is unknown without a compute inventory. */
+export type SandboxCounts = { running?: number; total: number };
+export type SandboxReadingState = { hasReadings: boolean; hasCompute: boolean; staleDiskAt?: string };
+
+export function sandboxCountText({ running, total }: SandboxCounts) {
+  const sandboxes = formatCount(total, "sandbox", "sandboxes");
+  return running === undefined ? sandboxes : `${running} of ${sandboxes} running`;
+}
+
+export function SandboxUsageTable({ rows, counts, selection, navigation, readings }: {
   rows: IdentifiedReading[];
-  selected?: string;
-  select(id: string | undefined): void;
-  hasReadings: boolean;
-  hasCompute: boolean;
-  staleDiskAt?: string;
+  counts: SandboxCounts;
+  selection: SandboxSelection;
+  navigation: SandboxNavigation;
+  readings: SandboxReadingState;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [sort, setSort] = useState<Sort>({ metric: "cpu", descending: true });
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const ordered = useMemo(() => [...rows].sort((a, b) => compareReadings(a, b, sort)), [rows, sort]);
 
+  const selected = selection.id ? rows.find(row => row.id === selection.id) : undefined;
+  const preview = expanded ? ordered : ordered.slice(0, previewRows);
+  const visible = selected && !preview.includes(selected) ? [...preview, selected] : preview;
+  const clear = () => {
+    if (!selected) return;
+    // A selected row past the preview leaves the table with its selection.
+    // Focus stays on a row that remains visible: the last one of the preview.
+    const target = preview.includes(selected) ? selected : preview.at(-1);
+    selection.select(undefined);
+    if (target) buttons.current.get(target.id)?.focus();
+  };
+
   return (
     <section className="statistics-sandboxes" aria-label="Sandbox usage">
-      <header>
-        <h3>Sandboxes</h3>
-        {staleDiskAt && <p className="statistics-stream-status">Disk last measured <DateTime value={staleDiskAt} /></p>}
-        {selected && <Button className="statistics-clear" variant="link" onClick={() => {
-          select(undefined);
-          buttons.current.get(selected)?.focus();
-        }}>Clear selection</Button>}
-      </header>
-      {hasReadings && ordered.length > 0 ? (
+      <SandboxUsageHeader counts={counts} staleDiskAt={readings.staleDiskAt}
+        selected={selected && { open: () => navigation.open(selected.session), clear }} />
+      {readings.hasReadings && ordered.length > 0 ? (
         <SettingsGroup className="statistics-table">
           <table>
             <thead><tr>
@@ -67,16 +88,40 @@ export function SandboxUsageTable({ rows, selected, select, hasReadings, hasComp
               ))}
             </tr></thead>
             <tbody>
-              {ordered.map(row => (
-                <SandboxUsageRow key={row.id} row={row} selected={selected === row.id} hasCompute={hasCompute}
-                  onSelect={() => select(selected === row.id ? undefined : row.id)}
+              {visible.map(row => (
+                <SandboxUsageRow key={row.id} row={row} selected={selection.id === row.id} hasCompute={readings.hasCompute}
+                  onSelect={() => selection.select(selection.id === row.id ? undefined : row.id)}
                   buttonRef={button => { if (button) buttons.current.set(row.id, button); else buttons.current.delete(row.id); }} />
               ))}
             </tbody>
           </table>
+          {ordered.length > previewRows && <Button variant="link" className="statistics-expand" aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}>
+            {expanded ? "Show fewer" : `Show all ${ordered.length} sandboxes`}
+          </Button>}
         </SettingsGroup>
-      ) : <p className="statistics-empty">{hasReadings ? "No sandboxes yet." : "Sandbox metrics are unavailable."}</p>}
+      ) : <p className="statistics-empty">{readings.hasReadings ? "No sandboxes yet." : "Sandbox metrics are unavailable."}</p>}
     </section>
+  );
+}
+
+function SandboxUsageHeader({ counts, staleDiskAt, selected }: {
+  counts: SandboxCounts;
+  staleDiskAt?: string;
+  selected?: { open(): void; clear(): void };
+}) {
+  return (
+    <header>
+      <div className="statistics-context">
+        <h3>Sandboxes</h3>
+        <span>{sandboxCountText(counts)}</span>
+      </div>
+      {staleDiskAt && <p className="statistics-stream-status">Disk last measured <DateTime value={staleDiskAt} /></p>}
+      {selected && <div className="statistics-selection">
+        <Button variant="link" onClick={selected.open}>Open sandbox</Button>
+        <Button className="statistics-clear" variant="link" onClick={selected.clear}>Clear selection</Button>
+      </div>}
+    </header>
   );
 }
 
@@ -101,7 +146,7 @@ function SandboxUsageRow({ row, selected, hasCompute, onSelect, buttonRef }: {
           </span>
         </Button>
       </th>
-      <ComputeCell value={row.compute?.vcpu} format={vcpu} coverage={row.compute?.cpu_coverage} />
+      <ComputeCell value={row.compute?.vcpu} format={vcpuAmount} coverage={row.compute?.cpu_coverage} />
       <ComputeCell value={row.compute?.memory_bytes} format={gib} coverage={row.compute?.memory_coverage} />
       <td className={row.disk?.bytes === undefined ? "statistics-unmeasured" : undefined}>
         {attributedText(row.disk)}

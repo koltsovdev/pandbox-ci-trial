@@ -10,7 +10,6 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
-	"github.com/koltsovdev/pandbox/internal/session"
 )
 
 // Artifact retention releases ready images that no root holds any more.
@@ -109,7 +108,6 @@ type retentionRepository interface {
 	EvictArtifact(context.Context, Artifact, string, time.Duration) (bool, error)
 	ResolveInterruptedEviction(context.Context, Artifact, bool) (bool, error)
 	RetentionOwnershipCurrent(context.Context, string) (bool, error)
-	roleArtifactRepository
 }
 
 // manualEvictionRepository is the optional store support for owner requests
@@ -402,9 +400,8 @@ func (w *Worker) resolveInterrupted(ctx context.Context, repository retentionRep
 }
 
 // readRetentionRoots reads every root after the candidates: the durable
-// roots, the consumer announcement, the containers of the Engine, the warm
-// set and the current authentication-owner artifact. Any failure leaves the
-// roots unknown and defers the pass.
+// roots, the consumer announcement and containers of the Engine. Any failure
+// leaves the roots unknown and defers the pass.
 func (w *Worker) readRetentionRoots(ctx context.Context, repository retentionRepository, engine retentionEngine) (RetentionRoots, bool) {
 	roots, err := repository.ArtifactRetentionRoots(ctx)
 	if errors.Is(err, ErrRetentionTopology) {
@@ -423,25 +420,6 @@ func (w *Worker) readRetentionRoots(ctx context.Context, repository retentionRep
 	if err != nil {
 		w.retentionDeferred(ctx, "engine_unknown", err)
 		return RetentionRoots{}, false
-	}
-	warm, err := w.warmArtifacts(ctx, true)
-	if err != nil {
-		w.retentionDeferred(ctx, "roots_unknown", err)
-		return RetentionRoots{}, false
-	}
-	for _, a := range warm {
-		roots.AddKey(a.BuildKey, "warm")
-	}
-	// The artifact ReadyForRole selects for the Codex authentication owner
-	// stays even outside the warm set: it is the current way to connect.
-	// Older role-capable releases are not kept.
-	owner, found, err := selectRoleArtifact(ctx, repository, w.config.Service, "codex", "auth-owner", true)
-	if err != nil {
-		w.retentionDeferred(ctx, "roots_unknown", err)
-		return RetentionRoots{}, false
-	}
-	if found {
-		roots.AddKey(owner.BuildKey, "auth_owner")
 	}
 	for image := range containers {
 		roots.AddImage(image, "container")
@@ -597,79 +575,4 @@ func (w *Worker) logEviction(a Artifact, outcome, reason string, extra ...any) {
 		attrs = append(attrs, "materialization_attempt_id", diagnostics.ID(a.Attempt.ID))
 	}
 	slog.Info("Artifact image released", append(attrs, extra...)...)
-}
-
-// Warm only the published Latest for each tool. Retention separately protects
-// the verified Codex auth-owner fallback and all durable consumer roots.
-func (w *Worker) warmArtifacts(ctx context.Context, strict bool) ([]Artifact, error) {
-	repo, ok := w.repository.(WorkerControlRepository)
-	if !ok {
-		if strict {
-			return nil, errors.New("worker catalog repository is unavailable")
-		}
-		return nil, nil
-	}
-	var result []Artifact
-	var errs []error
-	for _, provider := range w.providers {
-		catalog, err := repo.CatalogState(ctx, provider.Tool(), w.config.Service)
-		if err != nil {
-			if strict {
-				return nil, err
-			}
-			continue
-		}
-		if catalog.LatestVersion == "" {
-			continue
-		}
-		release, err := repo.Release(ctx, provider.Tool(), catalog.LatestVersion)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		result = append(result, Artifact{BuildKey: BuildKey(release, w.config.Service), Tool: release.Tool, Version: release.Version, SourceIdentity: release.SourceIdentity, SourceURL: release.SourceURL, Integrity: release.Integrity, Platform: w.config.Service.Platform, BaseImage: w.config.Service.BaseImage, RecipeRevision: w.config.Service.RecipeRevision, Priority: 50, Status: ArtifactQueued})
-	}
-	if strict && len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-	return result, errors.Join(errs...)
-}
-
-// confirmRoot confirms an artifact for a root the worker itself just stored or
-// observed. A not-ready artifact needs no confirmation: it becomes a
-// candidate only after the root exists.
-func (w *Worker) confirmRoot(ctx context.Context, key string) error {
-	repository, ok := w.repository.(interface {
-		Artifact(context.Context, string) (Artifact, error)
-		ConfirmArtifact(context.Context, artifact.Ref) (ConfirmOutcome, error)
-	})
-	if !ok {
-		// A store that cannot confirm cannot evict either.
-		return nil
-	}
-	a, err := repository.Artifact(ctx, key)
-	if errors.Is(err, session.ErrToolUnavailable) {
-		return nil
-	}
-	if err != nil || a.Status != ArtifactReady || a.LocalImage.Validate() != nil {
-		return err
-	}
-	_, err = w.confirmExact(ctx, a)
-	return err
-}
-
-// confirmExact confirms the stored generation and image of a.
-func (w *Worker) confirmExact(ctx context.Context, a Artifact) (ConfirmOutcome, error) {
-	repository, ok := w.repository.(interface {
-		ConfirmArtifact(context.Context, artifact.Ref) (ConfirmOutcome, error)
-	})
-	if !ok {
-		// Confirmation guards only against eviction by the same store; a
-		// store without it cannot evict either.
-		if _, evicts := w.repository.(retentionRepository); evicts {
-			return "", errors.New("artifact confirmation is unavailable")
-		}
-		return ArtifactConfirmed, nil
-	}
-	return repository.ConfirmArtifact(ctx, artifact.Ref{BuildKey: a.BuildKey, Generation: a.Generation, LocalImage: a.LocalImage})
 }

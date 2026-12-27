@@ -60,7 +60,7 @@ func (e Event) historyWire() WireEvent {
 	case EventMessageEdited:
 		fields = "message_id revision text"
 	case EventUserInput:
-		fields = "message_id to text delivery"
+		fields = "message_id to text delivery client_ref question_id"
 	case EventAgentNotice, EventAgentNoticeDelivered:
 		fields = "message_id to reason text"
 	case EventOperationState:
@@ -71,6 +71,8 @@ func (e Event) historyWire() WireEvent {
 		fields = "message_id direction text admission"
 	case EventSandboxMessageRefused:
 		fields = "message_id sandbox code reason"
+	case EventUserQuestion:
+		fields = "question_id phase question context problem recommended reason blocks_task details choice choice_label answer message_id close_reason"
 	}
 
 	data := historyFields(e.Data, fields)
@@ -87,6 +89,11 @@ func (e Event) historyWire() WireEvent {
 			if label := historyFields(historyObject(e.Data[direction]), "sandbox agent"); len(label) != 0 {
 				data[direction] = label
 			}
+		}
+	}
+	if e.Type == EventUserQuestion {
+		if options := historyObjects(e.Data["options"], "label pros cons effort_hours"); len(options) != 0 {
+			data["options"] = options
 		}
 	}
 	if e.Type == EventAgentTurn {
@@ -143,6 +150,22 @@ func historyObject(value any) map[string]any {
 		return fields
 	}
 	return nil
+}
+
+// historyObjects keeps the fields of each object of a list.
+func historyObjects(value any, fields string) []map[string]any {
+	objects := []map[string]any{}
+	switch list := value.(type) {
+	case []map[string]any:
+		for _, object := range list {
+			objects = append(objects, historyFields(object, fields))
+		}
+	case bson.A:
+		for _, object := range list {
+			objects = append(objects, historyFields(historyObject(object), fields))
+		}
+	}
+	return objects
 }
 
 func historyAttachments(value any) []map[string]any {

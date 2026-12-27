@@ -24,10 +24,11 @@ var claudeReadOnlyTools = []string{"Edit", "Write", "NotebookEdit"}
 // peerServerEnvironment is the environment of the pandbox-peer MCP server
 // of one process. A pair without the messenger only gets send_to_peer.
 // With the messenger, PANDBOX_PEER_TOOLS names the exposed tool groups:
-// `peer` with a partner, `sandboxes` always.
+// `peer` with a partner, `sandboxes` always. The question tools are not a
+// group: their variable holds the definitions themselves.
 func peerServerEnvironment(role Role, key string, paired bool, tools processTools) map[string]string {
 	environment := map[string]string{"PANDBOX_PEER_KEY": key, "PANDBOX_PEER_ROLE": string(role)}
-	if tools.Messenger || tools.ChatFiles {
+	if tools != (processTools{}) {
 		var groups []string
 		if paired {
 			groups = append(groups, "peer")
@@ -39,6 +40,9 @@ func peerServerEnvironment(role Role, key string, paired bool, tools processTool
 			groups = append(groups, "chat_files")
 		}
 		environment["PANDBOX_PEER_TOOLS"] = strings.Join(groups, ",")
+	}
+	if tools.Questions {
+		environment[questionToolsVariable] = questionToolDefinitions
 	}
 	return environment
 }
@@ -259,6 +263,9 @@ func parseClaude(line []byte) []observation {
 	var row claudeRow
 	if json.Unmarshal(line, &row) != nil {
 		return nil
+	}
+	if row.Type == claudeLimitRow {
+		return parseClaudeLimits(line)
 	}
 	if row.Type == "system" {
 		// A task row's usage is its own figures, kept as sent.

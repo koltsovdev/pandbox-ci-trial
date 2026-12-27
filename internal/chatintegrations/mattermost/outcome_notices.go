@@ -4,18 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
 const sandboxRecoveryRequired = chatintegrations.SandboxRecoveryRequired
-const deliveryNoticeReadTimeout = 10 * time.Second
 
 var errDeliveryNoticeLookup = errors.New("could not read conversation message for its delivery notice")
 
 func (s *eventSender) postConversationStatus(ctx context.Context, current conversation.Conversation, event conversation.Event) eventResult {
+	if notice := chatintegrations.SandboxDeletionNotice(event); notice != "" {
+		return eventResult{s.createPost(ctx, post{Message: notice}, s.write, true)}
+	}
 	status := conversation.Status(eventText(event, "status"))
 	reason := eventText(event, "reason")
 	switch {
@@ -40,7 +41,8 @@ func (s *eventSender) postCancelOutcome(ctx context.Context, current conversatio
 }
 
 func (s *eventSender) postDeliveryOutcome(ctx context.Context, current conversation.Conversation, event conversation.Event) eventResult {
-	if result := s.updatePartnerDelivery(ctx, event); len(result) != 0 {
+	editOnly := eventText(event, "reason") == conversation.ReasonSandboxClosed
+	if result := s.updatePartnerDelivery(ctx, event, editOnly); len(result) != 0 {
 		return result
 	}
 	if !chatintegrations.NeedsOwnerDeliveryNotice(event) {
@@ -50,7 +52,7 @@ func (s *eventSender) postDeliveryOutcome(ctx context.Context, current conversat
 	if messageID == "" {
 		return nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, deliveryNoticeReadTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, chatintegrations.DeliveryMessageReadTimeout)
 	defer cancel()
 	message, err := s.worker.service.deps.Conversations.Message(readCtx, s.worker.owner, current.ID, messageID)
 	if errors.Is(err, conversation.ErrNotFound) {

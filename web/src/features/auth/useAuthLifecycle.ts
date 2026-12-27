@@ -1,6 +1,7 @@
 import { setAccessPhase, invalidateIdentity } from './authContext'
 import { useEffect } from 'react'
 import { api, advanceAuthContext } from '../../api'
+import { enableFeedOpens } from '../../connectionDiagnostics'
 import { authContextIsCurrent, currentAuthGeneration, advanceAuthGeneration } from './authContext'
 import { retireAuthAttempt } from './authAttempt'
 import { normalizeAuth } from './authState'
@@ -48,6 +49,7 @@ function hydrate(state: AuthGateState, result: CurrentSession) {
   state.mfaChallengeActive.current = auth.mfa_required
   state.setOwner({ ...result.owner, mfa_enabled: auth.mfa_enabled })
   state.setAuthState(auth)
+  enableFeedOpens(result.diagnostics?.feed_open_timing === true)
   setAccessPhase(auth.credential_type === 'browser' && !auth.mfa_required ? 'ready' : 'recheck_required')
   if (auth.credential_type === 'password_setup') state.setScreen('set-password')
   else state.setScreen(auth.credential_type === 'login_mfa' || auth.mfa_required ? 'verify-mfa' : 'app')

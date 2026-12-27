@@ -1,0 +1,44 @@
+package chatintegrations
+
+import (
+	"testing"
+
+	"github.com/koltsovdev/pandbox/internal/conversation"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func TestQuestionTextOfALiveAndAStoredEvent(t *testing.T) {
+	data := map[string]any{"question_id": int64(17), "phase": "asked", "question": "What should clients see?", "context": "Others load our list.",
+		"problem": "They get an empty page.", "blocks_task": true, "recommended": 2, "reason": "It explains itself.", "details": "Not for the chat.",
+		"options": []map[string]any{
+			{"label": "Nothing", "pros": "No work", "cons": "Still unclear", "effort_hours": 0.0},
+			{"label": "An error", "pros": "Clear", "cons": "Two updates", "effort_hours": 1.5},
+		}}
+	const want = "**Question #17: What should clients see?**\nBlocks the task\n\nOthers load our list.\n\nThey get an empty page.\n" +
+		"\n**1. Nothing**\nPros: No work\nCons: Still unclear\nEffort: no work\n" +
+		"\n**2. An error** (recommended)\nPros: Clear\nCons: Two updates\nEffort: about 1.5 h\n" +
+		"\nRecommended: 2. It explains itself.\n\nReply here or answer on the Questions page."
+	raw, err := bson.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored bson.M
+	if err := bson.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]map[string]any{"live": data, "stored": stored} {
+		event := conversation.Event{Type: conversation.EventUserQuestion, Role: conversation.Primary, Data: data}
+		if got := QuestionText(event).Data["text"]; got != want {
+			t.Errorf("%s = %q", name, got)
+		}
+		if _, changed := data["text"]; changed {
+			t.Errorf("%s: the event of the feed was changed", name)
+		}
+	}
+	for _, phase := range []string{conversation.QuestionAnswered, conversation.QuestionWithdrawn, conversation.QuestionRoomClosed} {
+		event := conversation.Event{Type: conversation.EventUserQuestion, Data: map[string]any{"question_id": int64(17), "phase": phase, "question": "What?"}}
+		if text, found := QuestionText(event).Data["text"]; found {
+			t.Errorf("%s has the text %q", phase, text)
+		}
+	}
+}
