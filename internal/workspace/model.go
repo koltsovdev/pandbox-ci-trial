@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/environment"
@@ -55,17 +56,18 @@ type IntegrationSource interface {
 }
 
 type ClaudeConnectionStatus struct {
-	ContextSettings appRuntime.ClaudeContextSettings `json:"context_settings"`
-	CanLaunch       bool                             `json:"can_launch"`
-	State           string                           `json:"state"`
-	Reason          string                           `json:"reason"`
-	Revision        int64                            `json:"revision"`
-	CheckedAt       *time.Time                       `json:"checked_at"`
-	AuthMethod      string                           `json:"auth_method,omitempty"`
-	Published       bool                             `json:"published"`
-	CheckRunning    bool                             `json:"check_running"`
-	CheckStage      string                           `json:"check_stage,omitempty"`
-	Diagnostic      string                           `json:"diagnostic,omitempty"`
+	ContextSettings    appRuntime.ClaudeContextSettings `json:"context_settings"`
+	CanLaunch          bool                             `json:"can_launch"`
+	State              string                           `json:"state"`
+	Reason             string                           `json:"reason"`
+	Revision           int64                            `json:"revision"`
+	CheckedAt          *time.Time                       `json:"checked_at"`
+	AuthMethod         string                           `json:"auth_method,omitempty"`
+	Published          bool                             `json:"published"`
+	CheckRunning       bool                             `json:"check_running"`
+	CheckStage         string                           `json:"check_stage,omitempty"`
+	Diagnostic         string                           `json:"diagnostic,omitempty"`
+	SubscriptionLimits *agents.SubscriptionUsage        `json:"subscription_limits,omitempty"`
 }
 
 type LoginFlow struct {
@@ -90,24 +92,26 @@ type IntegrationStatus struct {
 }
 
 type CodexConnectionStatus struct {
-	CanLaunch          bool       `json:"can_launch"`
-	InstanceID         string     `json:"instance_id,omitempty"`
-	RecoveryReason     string     `json:"recovery_reason,omitempty"`
-	RuntimeRevision    int64      `json:"runtime_revision,omitempty"`
-	State              string     `json:"state"`
-	Reason             string     `json:"reason"`
-	Generation         string     `json:"generation,omitempty"`
-	Revision           int64      `json:"revision,omitempty"`
-	CredentialRevision int64      `json:"credential_revision,omitempty"`
-	CheckedAt          *time.Time `json:"checked_at"`
-	LastSuccessAt      *time.Time `json:"last_success_at,omitempty"`
-	FreshUntil         *time.Time `json:"fresh_until,omitempty"`
-	FreshForMS         int64      `json:"fresh_for_ms,omitempty"`
-	AccessExpiresAt    *time.Time `json:"access_expires_at,omitempty"`
+	CanLaunch          bool                      `json:"can_launch"`
+	InstanceID         string                    `json:"instance_id,omitempty"`
+	RecoveryReason     string                    `json:"recovery_reason,omitempty"`
+	RuntimeRevision    int64                     `json:"runtime_revision,omitempty"`
+	State              string                    `json:"state"`
+	Reason             string                    `json:"reason"`
+	Generation         string                    `json:"generation,omitempty"`
+	Revision           int64                     `json:"revision,omitempty"`
+	CredentialRevision int64                     `json:"credential_revision,omitempty"`
+	CheckedAt          *time.Time                `json:"checked_at"`
+	LastSuccessAt      *time.Time                `json:"last_success_at,omitempty"`
+	FreshUntil         *time.Time                `json:"fresh_until,omitempty"`
+	FreshForMS         int64                     `json:"fresh_for_ms,omitempty"`
+	AccessExpiresAt    *time.Time                `json:"access_expires_at,omitempty"`
+	SubscriptionLimits *agents.SubscriptionUsage `json:"subscription_limits,omitempty"`
 }
 
 type Session struct {
 	SessionIntegration chatintegrations.ConversationIntegration `json:"session_integration,omitempty"`
+	creationOrigin     session.CreationOrigin
 
 	SessionMode            string                             `json:"session_mode,omitempty"`
 	ConversationActivity   *ConversationActivity              `json:"conversation_activity"`

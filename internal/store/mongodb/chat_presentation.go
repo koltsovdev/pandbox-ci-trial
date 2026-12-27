@@ -36,6 +36,9 @@ func (s *Store) SaveChatPresentation(ctx context.Context, owner string, provider
 	if patch.AuthorDisplay != "" {
 		values[path+".author_display"] = patch.AuthorDisplay
 	}
+	if patch.DisabledMessageSources != nil {
+		values[path+".disabled_message_sources"] = *patch.DisabledMessageSources
+	}
 	projection := options.FindOneAndUpdate().SetProjection(bson.M{path: 1, "_id": 0}).SetReturnDocument(options.After)
 	var document map[string]map[string]chatPresentationDocument
 	err := s.database.Collection(InstallationsCollection).FindOneAndUpdate(ctx,

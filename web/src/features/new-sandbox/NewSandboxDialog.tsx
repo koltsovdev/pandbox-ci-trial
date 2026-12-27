@@ -1,16 +1,19 @@
 import { useAPIConnectionList } from "../api-connections/useAPIConnectionList";
-import { AGENTS, AGENT_KINDS, LAUNCH_KINDS, isAgentKind, launchLabel, canLaunchAgent } from "../../agents";
+import { AGENTS, isAgentKind, canLaunchAgent, type AgentKind } from "../../agents";
+import { Button } from "../../ui/Button";
 import { useAccess, useProtectedRead } from '../auth/useProtectedRead';
 import { isAuthInterruption } from '../auth/authOutcome';
 import {
   connectionConfirmation,
   diagnoseConnection,
 } from "../../connectionDiagnostics";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { FocusTrap, Portal } from "@mantine/core";
 import {api} from "../../api";
 import type {
+  AgentSelection,
   IntegrationStatus,
+  MessengerMode,
   Repository,
   RepositorySource,
   ToolCatalog,
@@ -18,14 +21,15 @@ import type {
 } from "../../api";
 import { RepositoryPicker } from "./RepositoryPicker";
 import { anySourceConnected, incompleteSourcesText, repositorySourceName, sourceConnected } from "./RepositorySource";
-import { ProfileCards } from "./EnvironmentProfiles";
-import {
-  startEditor,
-  type Editor,
-} from "./ProfileEditor";
+import { EnvironmentSelect, useProfileEditor } from "./EnvironmentProfiles";
+import { startEditor } from "./ProfileEditor";
 import { ProfileDialog } from "./ProfileDialog";
+import { AgentSettings } from "./AgentSettings";
+import { SettingSelect } from "./SettingSelect";
+import { useAPIAgentSelection, type ParticipantSelection } from "./useAPIAgentSelection";
 import { useEnvironmentProfiles } from "./useEnvironmentProfiles";
 import { FullAccessConfirmation } from "./FullAccessConfirmation";
+import { messengerOptions } from "../messenger/messenger";
 import {
   useCodexConnection,
   type CodexConnectionAction,
@@ -38,12 +42,26 @@ import {
   type SandboxDraft,
 } from "./preferences";
 import "./design.css";
-export type SandboxSubmission = { draft: SandboxDraft };
+export type SandboxSubmission = { draft: SandboxDraft; headless?: AgentSelection; peer?: AgentSelection; classic?: AgentSelection; messenger?: MessengerMode };
+export type SandboxLaunchSelection = { mode: "headless" | "classic"; agent?: AgentSelection; peer?: AgentSelection; messenger?: MessengerMode };
+
+type OpenAs = "chat" | "terminal" | "shell";
+const openAsOptions = [
+  {value: "chat", label: "Chat", description: "Talk to the agent here"},
+  {value: "terminal", label: "Agent in terminal", description: "The agent's own command-line interface"},
+  {value: "shell", label: "Shell only", description: "No agent"},
+] as const;
+const permissionOptions = [
+  {value: "ask", label: "Ask for approval", description: "The agent asks when needed"},
+  {value: "full", label: "Full access", description: "Run commands and edit files without approval"},
+] as const;
 
 export function NewSandboxDialog({
   ownerID,
   opened,
   integrations,
+  retryLaunch,
+  profileID: requestedProfile,
   onCancel,
   onClosed,
   onCreate,
@@ -53,18 +71,20 @@ export function NewSandboxDialog({
   ownerID: string;
   opened: boolean;
   integrations: IntegrationStatus;
+  retryLaunch?: SandboxLaunchSelection;
+  /** Open with this profile selected instead of the draft's. */
+  profileID?: string;
   catalog?: ToolCatalog[];
   onCancel: () => void;
   onClosed?: () => void;
   onCreate: (submission: SandboxSubmission) => void;
   onRepositoryResolved?: (repository: Repository) => void;
-  onCodexAction?: (action: Exclude<CodexConnectionAction, null>) => void;
+  onCodexAction?: (action: Exclude<CodexConnectionAction, null>, launch?: SandboxLaunchSelection) => void;
 }) {
   const preparationStatusID = useId();
   const suspended = useAccess().phase !== 'ready';
   const initial = useRef(loadDraft(ownerID));
   const defaults = initial.current;
-  const launchChosen = useRef(Boolean(defaults));
   const connection = useCodexConnection(integrations.codex_connection);
   const [recentRepositories,setRecentRepositories] = useState<Repository[]>([]);
   const [recentError,setRecentError] = useState(false);
@@ -84,24 +104,22 @@ export function NewSandboxDialog({
     id: defaults?.repository ?? "",
     valid: !defaults?.repository,
   });
-  const [launch, setLaunch] = useState(
-    defaults?.launch ?? (canLaunchAgent(integrations, AGENT_KINDS[0]) ? AGENT_KINDS[0] : "terminal"),
-  );
-  const [fullAccess, setFullAccess] = useState(
-    defaults?.agentFullAccess ?? false,
-  );
+  const [openAs, setOpenAs] = useState<OpenAs>("chat");
+  const [preferredKind, setPreferredKind] = useState<AgentKind>();
+  // Every new sandbox starts with one agent; only a returned attempt restores its peer.
+  const [peerAdded, setPeerAdded] = useState(false);
+  // The agent the owner gave full access in its terminal. Never restored: a
+  // chat always has it, so a saved draft says nothing about a terminal.
+  const [fullAccessKind, setFullAccessKind] = useState<AgentKind>();
+  // Unset until the owner picks one: the last create's position is the default.
+  const [messengerChoice, setMessengerChoice] = useState<MessengerMode>();
   const warningRevision = 1;
-  const permissionProvider = isAgentKind(launch) ? launch : AGENT_KINDS[0];
-  const [confirmed, setConfirmed] = useState(false),
-    [confirming, setConfirming] = useState(false),
-    [remember, setRemember] = useState(false),
-    [submitAfterConfirm, setSubmitAfterConfirm] = useState(false);
+  const [confirming, setConfirming] = useState<AgentKind | null>(null),
+    [remember, setRemember] = useState(false);
   const [selected, setSelected] = useState<EnvironmentProfile | null>(null),
     [selectedID, setSelectedID] = useState(defaults?.profile?.id ?? "default");
-  const [editor, setEditor] = useState<Editor | null>(null), [saving, setSaving] = useState(false);
-  const profileOpener = useRef<HTMLButtonElement | null>(null);
-  const title = useRef<HTMLHeadingElement>(null),
-    scroll = useRef<HTMLDivElement>(null);
+  const [saving, setSaving] = useState(false);
+  const title = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const wasOpened = useRef(false);
   if (
@@ -115,48 +133,40 @@ export function NewSandboxDialog({
   closeCallback.current = onClosed;
   const select = (profile: EnvironmentProfile | null) => {
     setSelected(profile);
-    if (profile) {
-      setSelectedID(profile.id);
-      if (launch !== "terminal" && !profile.definition.tools.some((item) => item.id === launch)) {
-        setLaunch("terminal");
-        setFullAccess(false);
-      }
-    }
+    if (profile) setSelectedID(profile.id);
   };
   const connectionList = useAPIConnectionList(opened);
   const data = useEnvironmentProfiles(opened, selectedID, select);
+  const { editor, setEditor, restoreFocus, listActions } = useProfileEditor(data.selected);
+  // The pinned footer covers the end of the scroll area. Its height, kept as
+  // scroll padding, keeps a focused control above it.
+  const [footer, setFooter] = useState<HTMLElement | null>(null);
+  const [footerHeight, setFooterHeight] = useState(0);
+  useLayoutEffect(() => {
+    if (!footer) return;
+    const measure = () => setFooterHeight(footer.getBoundingClientRect().height);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(footer, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [footer]);
   useEffect(() => {
     if (!opened) return;
     const draft = loadDraft(ownerID);
-    launchChosen.current = Boolean(draft);
-    const profileID = draft?.profile?.id ?? "default";
-    // The published selection can still belong to a cancelled profile choice.
-    // Validate the restored launch against the draft's current profile instead.
-    const profile =
-      data.profiles.find((item) => item.id === profileID) ??
-      data.profiles.find((item) => item.id === "default");
-    const restoredLaunch =
-      profile && draft?.launch && draft.launch!=="terminal" && !profile.definition.tools.some((item) => item.id === draft.launch)
-        ? "terminal"
-        : (draft?.launch ?? (canLaunchAgent(integrations, AGENT_KINDS[0]) ? AGENT_KINDS[0] : "terminal"));
+    const profileID = requestedProfile ?? draft?.profile?.id ?? "default";
     setRepository(draft?.repository ?? "");
     setRepositoryQuery("");
     setSelectedID(profileID);
-    setLaunch(restoredLaunch);
-    setFullAccess(restoredLaunch !== "terminal" && (draft?.agentFullAccess ?? false));
-    setConfirmed(false);
-    setConfirming(false);
+    setPreferredKind(isAgentKind(draft?.launch) ? draft.launch : undefined);
+    setOpenAs(retryLaunch?.mode === "classic" ? "terminal" : "chat");
+    setPeerAdded(retryLaunch?.mode === "headless" && Boolean(retryLaunch.peer));
+    setFullAccessKind(undefined);
+    setMessengerChoice(retryLaunch?.messenger);
+    setConfirming(null);
     setRemember(false);
-    setSubmitAfterConfirm(false);
     setEditor(null);
-  }, [opened, ownerID]);
-  const defaultAgentAvailable = canLaunchAgent(integrations, AGENT_KINDS[0]);
-  useEffect(() => {
-    if (!opened || launchChosen.current) return;
-    const agent = AGENT_KINDS[0];
-    // Keep the selected agent on a connection lapse so creation stays blocked.
-    if (defaultAgentAvailable && (!selected || selected.definition.tools.some(tool => tool.id === agent))) setLaunch(agent);
-  }, [opened, ownerID, defaultAgentAvailable, selected]);
+  }, [opened, ownerID, retryLaunch, requestedProfile]);
   useEffect(() => {
     if (opened) {
       if (!suspended && !confirming && !editor) title.current?.focus({ preventScroll: true });
@@ -175,16 +185,49 @@ export function NewSandboxDialog({
     )
       focus.focus({ preventScroll: true });
   }, [opened, suspended]);
+  const withAgent = openAs !== "shell";
+  const apiAgent = useAPIAgentSelection({ opened, enabled: opened && !suspended, ownerID, preferredKind, integrations,
+    profile: selected, retrySelection: retryLaunch?.agent, retryPeer: retryLaunch?.peer });
+  const agent = withAgent ? apiAgent.kind : undefined;
+  const selection = withAgent ? apiAgent.selection : undefined;
+  // Two agents need a conversation: a terminal runs one.
+  const pair = openAs === "chat" && peerAdded;
+  const peerSelection = pair ? apiAgent.peer.selection : undefined;
+  const kinds = [agent, pair ? apiAgent.peer.kind : undefined];
+  const codexGuidance = withAgent && (kinds.includes("codex") || (!agent && selected?.definition.tools.some(tool => tool.id === "codex")));
+  const claudeGuidance = withAgent && !canLaunchAgent(integrations, "claude") &&
+    (kinds.includes("claude") || (!agent && selected?.definition.tools.some(tool => tool.id === "claude")));
+  const fullAccess = openAs === "terminal" && agent !== undefined && fullAccessKind === agent;
+  // This project needs a repository: without one the position is Off, never widened to All.
+  const wantedMessenger = messengerChoice ?? apiAgent.lastMessenger ?? "off";
+  const messenger = wantedMessenger === "project" && !repository ? "off" : wantedMessenger;
+  // The button that adds or removes the peer disappears, so focus moves on.
+  const addPeerButton = useRef<HTMLButtonElement>(null);
+  const peerModel = useRef<HTMLButtonElement>(null);
+  const movePeerFocus = useRef(false);
+  const choosePeer = (added: boolean) => {
+    movePeerFocus.current = true;
+    setPeerAdded(added);
+  };
+  useLayoutEffect(() => {
+    if (!movePeerFocus.current) return;
+    movePeerFocus.current = false;
+    (peerAdded ? peerModel : addPeerButton).current?.focus();
+  }, [peerAdded]);
+  const chooseModel = (participant: ParticipantSelection, value: string) => {
+    const kind = participant.chooseModel(value);
+    if (kind && kind !== participant.kind) setFullAccessKind(undefined);
+  };
   const preference = useMemo<SandboxDraft>(
     () => ({
       repository,
-      launch,
+      launch: withAgent ? agent ?? "codex" : "terminal",
       profile: selected
         ? { id: selected.id, revision: selected.revision }
         : (defaults?.profile ?? { id: "default", revision: 1 }),
-      agentFullAccess: launch !== "terminal" && fullAccess,
+      agentFullAccess: fullAccess,
     }),
-    [repository, launch, selected, fullAccess],
+    [repository, withAgent, agent, selected, fullAccess],
   );
   const repositoryValid =
     (!repositoryQuery.trim() && !repository) ||
@@ -194,10 +237,11 @@ export function NewSandboxDialog({
     !selected ||
     selected.status !== "ready" ||
     !selected.ready ||
+    (withAgent && !selection) ||
+    (pair && !peerSelection) ||
     (selected.admission
       ? selected.admission.state !== "admitted"
-      : selected.ready.environment_fingerprint !== selected.desired?.environment_fingerprint) ||
-    (isAgentKind(launch) && (!selected.ready.tools.some(item => item.id === launch) || !canLaunchAgent(integrations, launch)));
+      : selected.ready.environment_fingerprint !== selected.desired?.environment_fingerprint);
 
   const blockedReason = !repositoryValid
     ? "repository_invalid"
@@ -205,7 +249,7 @@ export function NewSandboxDialog({
       ? "profile_missing"
       : selected.status !== "ready" || !selected.ready
         ? "profile_not_ready"
-        : launch === "codex" && !connection.canLaunch
+        : codexGuidance && !connection.canLaunch
           ? "codex_unavailable"
           : invalid
             ? "form_invalid"
@@ -226,6 +270,19 @@ export function NewSandboxDialog({
     integrations.codex_connection,
     selected?.id,
   ]);
+  const chooseOpenAs = (next: OpenAs) => {
+    if (next === openAs) return;
+    apiAgent.primary.pinSelection();
+    setFullAccessKind(undefined);
+    setOpenAs(next);
+  };
+  const choosePermissions = (next: "ask" | "full") => {
+    if (!agent) return;
+    apiAgent.primary.pinSelection();
+    if (next === "ask") setFullAccessKind(undefined);
+    else if (warningAcknowledged(ownerID, warningRevision, agent)) setFullAccessKind(agent);
+    else setConfirming(agent);
+  };
   const requestCreate = () => {
     diagnoseConnection("action_request", {
       ...connectionConfirmation(integrations.codex_connection),
@@ -234,29 +291,12 @@ export function NewSandboxDialog({
       outcome: invalid ? "blocked" : "clicked",
     });
     if (invalid) return;
-    if (
-      launch !== "terminal" &&
-      fullAccess &&
-      !confirmed &&
-      !warningAcknowledged(ownerID, warningRevision, permissionProvider)
-    ) {
-      setSubmitAfterConfirm(true);
-      setConfirming(true);
-      return;
-    }
-    onCreate({ draft: preference });
+    onCreate(!selection ? { draft: preference }
+      : openAs === "terminal" ? { draft: preference, classic: selection }
+      // An agent in a chat cannot ask for approval, so a chat always gets full access.
+      : { draft: { ...preference, agentFullAccess: true }, headless: selection, ...(peerSelection ? { peer: peerSelection } : {}), messenger });
   };
   const closeEditor = () => { setEditor(null); data.setError(""); };
-  const restoreEditorFocus = () => {
-    if (!opened || suspended || editor) return;
-    const trigger = profileOpener.current;
-    if (trigger?.isConnected && !trigger.hidden) trigger.focus({ preventScroll: true });
-    else scroll.current?.querySelector<HTMLElement>(".design-profile-actions > button")?.focus({ preventScroll: true });
-  };
-  const openEditor = (opener: HTMLButtonElement, edit = false) => {
-    profileOpener.current = opener;
-    setEditor(startEditor(data.selected, edit));
-  };
   const currentProfile = data.profiles.find(profile => profile.id === editor?.base?.id);
   // A selected repository needs its own source to be connected.
   const selectedSource = selectedRepository?.id === repository ? selectedRepository.source : undefined;
@@ -268,9 +308,11 @@ export function NewSandboxDialog({
             ? `Reconnect ${selectedSource ? repositorySourceName(selectedSource) : "GitLab or GitHub"}, or clear the repository.`
             : !repositoryValid
               ? "Choose an available repository or clear the selection."
-              : launch === "codex" && !connection.canLaunch
-                ? "Connect Codex, or open with Terminal."
-                : "";
+              : withAgent && !selection && apiAgent.status === "ready" && selected.status === "ready" && selected.ready
+                ? "Choose a model from a connected agent in this environment."
+                : pair && !peerSelection && apiAgent.status === "ready" && selected.status === "ready" && selected.ready
+                  ? "Choose a peer model from a connected agent in this environment."
+                  : "";
   return (
     <>
       {opened && (
@@ -286,7 +328,7 @@ export function NewSandboxDialog({
               hidden={suspended}
               style={suspended ? { display: 'none' } : undefined}
               aria-hidden={suspended || !!editor || undefined}
-              inert={suspended || confirming || !!editor || undefined}
+              inert={suspended || !!confirming || !!editor || undefined}
               onKeyDown={(event) => {
                 if (event.key === "Escape" && !confirming && !editor) {
                   event.preventDefault();
@@ -295,7 +337,7 @@ export function NewSandboxDialog({
                 }
               }}
             >
-              <div className="design-scroll" ref={scroll}>
+              <div className="design-scroll" style={{ "--new-sandbox-footer-height": `${footerHeight}px` } as CSSProperties}>
                 <header className="design-header">
                   <button
                     type="button"
@@ -348,122 +390,49 @@ export function NewSandboxDialog({
                         if (value) onRepositoryResolved?.(value);
                       }}
                     />
-                    <ProfileCards
+                    <EnvironmentSelect
                       profiles={data.profiles}
                       queue={data.queue}
                       statusID={preparationStatusID}
                       selected={data.selected}
                       onSelect={data.select}
-                      onCreate={(event) => openEditor(event.currentTarget)}
-                      onEdit={(event) => openEditor(event.currentTarget, true)}
+                      {...listActions}
                       onRetry={() => void data.retry()}
                     />
-                    <section className="design-section design-launch-section">
-                      <h2>Open with</h2>
- {isAgentKind(launch) && !canLaunchAgent(integrations, launch) ? <p>Connect {AGENTS[launch].label} in Settings → Integrations.</p> : null}
-                      <div
-                        className="design-segments"
-                        role="radiogroup"
-                        aria-label="Open with"
-                      >
-                        {LAUNCH_KINDS.map((value) => (
-                          <button
-                            type="button"
-                            role="radio"
-                            key={value}
-                            aria-checked={launch === value}
-                            tabIndex={launch === value ? 0 : -1}
-                            disabled={
-                              value !== "terminal" &&
-                              Boolean(selected) &&
-                              !selected!.definition.tools.some(
-                                (item) => item.id === value,
-                              )
-                            }
-                            onClick={() => {
-                              launchChosen.current = true;
-                              setLaunch(value);
-                              if (value !== launch) {
-                                setFullAccess(false);
-                                setConfirmed(false);
-                              }
-                            }}
-                            onKeyDown={(event) => {
-                              if (
-                                [
-                                  "ArrowLeft",
-                                  "ArrowRight",
-                                  "ArrowUp",
-                                  "ArrowDown",
-                                ].includes(event.key)
-                              ) {
-                                event.preventDefault();
-                                const enabled = LAUNCH_KINDS.filter(
-                                  choice => choice === "terminal" || selected?.definition.tools.some(item => item.id === choice),
-                                );
-                                const direction = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
-                                const next = enabled[(enabled.indexOf(value) + direction + enabled.length) % enabled.length];
-                                if (
-                                  next === "terminal" ||
-                                  selected?.definition.tools.some(
-                                    (item) => item.id === next,
-                                  )
-                                ) {
-                                  launchChosen.current = true;
-                                  if (next !== launch) { setFullAccess(false); setConfirmed(false); }
-                                  setLaunch(next);
-                                  const parent =
-                                    event.currentTarget.parentElement;
-                                  requestAnimationFrame(() =>
-                                    parent
-                                      ?.querySelector<HTMLElement>(
-                                        '[aria-checked="true"]',
-                                      )
-                                      ?.focus(),
-                                  );
-                                }
-                              }
-                            }}
-                          >
-                            {launchLabel(value)}
-                          </button>
-                        ))}
+                    {withAgent && <section className="design-section design-agents">
+                      <div className="design-section-heading">
+                        <h2>{pair ? "Agents" : "Agent"}</h2>
+                        {openAs === "chat" && !pair && <button type="button" className="design-link" ref={addPeerButton}
+                          disabled={!selection} onClick={() => choosePeer(true)}>+ Add peer</button>}
                       </div>
-                      <fieldset className="design-permissions" hidden={launch === "terminal"}>
-                        <legend>Permissions</legend>
-                        <div className="design-permission-options">
-                          {([
-                            [false, "Standard", "Ask for approval when needed"],
-                            [true, "Full access", "Run commands and edit files without approval"],
-                          ] as const).map(([full, label, description]) => (
-                            <label className="design-permission-option" key={label}>
-                              <input
-                                type="radio"
-                                name="sandbox-permissions"
-                                aria-label={label}
-                                checked={fullAccess === full}
-                                onChange={() => {
-                                  launchChosen.current = true;
-                                  if (!full) {
-                                    setFullAccess(false);
-                                    setConfirmed(false);
-                                  } else if (warningAcknowledged(ownerID, warningRevision, permissionProvider)) {
-                                    setFullAccess(true);
-                                  } else setConfirming(true);
-                                }}
-                              />
-                              <span className="design-permission-check" aria-hidden="true"><svg viewBox="0 0 16 16" width="12" height="12" fill="none"><path d="m3 8 3 3 7-7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg></span>
-                              <span><strong>{label}</strong><small>{description}</small></span>
-                            </label>
-                          ))}
+                      {claudeGuidance && <p className="design-hint">Connect {AGENTS.claude.label} in Settings → Integrations.</p>}
+                      {apiAgent.status === "loading" && <p className="design-hint" role="status">Loading agent settings…</p>}
+                      {apiAgent.status === "failed" && <div className="design-agent-catalog-error">
+                        <p className="design-hint" role="status">Agent catalog unavailable.</p>
+                        <Button type="button" appearance="compact" variant="secondary" onClick={apiAgent.retry}>Retry catalog</Button>
+                      </div>}
+                      {pair ? <>
+                        <div className="design-participant" role="group" aria-label="Primary">
+                          <span className="design-participant-role" aria-hidden="true">Primary</span>
+                          <AgentSettings agent={apiAgent.primary} onModel={value => chooseModel(apiAgent.primary, value)} />
                         </div>
-                      </fieldset>
+                        <div className="design-participant" role="group" aria-label="Peer">
+                          <div className="design-section-heading">
+                            <span className="design-participant-role" aria-hidden="true">Peer</span>
+                            <button type="button" className="design-link" aria-label="Remove peer" onClick={() => choosePeer(false)}>Remove</button>
+                          </div>
+                          <AgentSettings agent={apiAgent.peer} modelRef={peerModel} onModel={value => chooseModel(apiAgent.peer, value)} />
+                        </div>
+                      </> : <AgentSettings agent={apiAgent.primary} onModel={value => chooseModel(apiAgent.primary, value)} />}
+                      {openAs === "chat" && selection && <p className="design-hint">{pair
+                        ? <>You message the primary. The peer is told to review only.<br />Both have full access and work without asking for approval.</>
+                        : "Full access. Works without asking for approval."}</p>}
                       <div
                         className="design-codex-guidance"
-                        hidden={launch !== "codex" || connection.canLaunch}
+                        hidden={!codexGuidance || connection.canLaunch}
                       >
                         {connection.state === "not_connected" ? (
-                          <p>Connect Codex before starting a Codex tab.</p>
+                          <p>Connect Codex in Settings → Integrations.</p>
                         ) : (
                           <p>{connection.message}</p>
                         )}
@@ -473,7 +442,11 @@ export function NewSandboxDialog({
                             className="design-link"
                             onClick={() => {
                               saveDraft(ownerID, preference);
-                              onCodexAction(connection.action!);
+                              onCodexAction(connection.action!, {
+                                mode: openAs === "terminal" ? "classic" : "headless", agent: apiAgent.retainedSelection,
+                                ...(pair && apiAgent.peer.retainedSelection ? { peer: apiAgent.peer.retainedSelection } : {}),
+                                ...(messengerChoice ? { messenger: messengerChoice } : {}),
+                              });
                             }}
                           >
                             {connection.action === "reconnect"
@@ -486,8 +459,16 @@ export function NewSandboxDialog({
                           </button>
                         )}
                       </div>
-                    </section>
-                    <footer className="design-footer new-sandbox-footer">
+                    </section>}
+                    <div className="design-settings">
+                      <SettingSelect label="Open as" value={openAs} options={openAsOptions} onChange={chooseOpenAs} />
+                      {openAs === "terminal" && <SettingSelect label="Permissions" value={fullAccess ? "full" : "ask"}
+                        options={permissionOptions} disabled={!selection} onChange={choosePermissions} />}
+                      {/* This project needs a repository: without one it is not offered. */}
+                      {openAs === "chat" && <SettingSelect label="Message other sandboxes" value={messenger} disabled={!selection}
+                        options={messengerOptions.filter(({ value }) => value !== "project" || repository)} onChange={setMessengerChoice} />}
+                    </div>
+                    <footer className="design-footer new-sandbox-footer" ref={setFooter}>
                       <p
                         className="design-hint"
                         role="status"
@@ -511,7 +492,7 @@ export function NewSandboxDialog({
           </FocusTrap>
         </Portal>
       )}
-      {opened && <ProfileDialog editor={editor} onChange={setEditor} onClose={closeEditor} onClosed={restoreEditorFocus}
+      {opened && <ProfileDialog editor={editor} onChange={setEditor} onClose={closeEditor} onClosed={suspended ? undefined : restoreFocus} returnFocus={false}
         saving={saving} current={currentProfile} connectionList={connectionList} error={data.error}
         onReload={() => {
           if (currentProfile) setEditor(startEditor(currentProfile, true));
@@ -520,8 +501,21 @@ export function NewSandboxDialog({
         onDeletingChange={setSaving}
         onDelete={async base => {
           await data.archive(base);
-          const fallback = data.profiles.find(profile => profile.id === "default");
-          if (fallback) saveDraft(ownerID, { ...preference, profile: { id: fallback.id, revision: fallback.revision }, launch: (preference.launch==="terminal" || fallback.definition.tools.some(tool => tool.id === preference.launch)) ? preference.launch : "terminal", agentFullAccess: fallback.definition.tools.some(tool => tool.id === preference.launch) && preference.agentFullAccess });
+          const deletingSelection = base.id === data.selected?.id;
+          const saved = loadDraft(ownerID);
+          // Editing another card need not change the draft. Repair it only
+          // if it still refers to the profile that was just deleted.
+          const replacement = deletingSelection
+            ? data.profiles.find(profile => profile.id === "default")
+            : data.selected;
+          if (replacement && (deletingSelection || saved?.profile.id === base.id)) {
+            const draft = deletingSelection ? preference : saved ?? preference;
+            saveDraft(ownerID, {
+              ...draft,
+              profile: { id: replacement.id, revision: replacement.revision },
+              agentFullAccess: replacement.definition.tools.some(tool => tool.id === draft.launch) && draft.agentFullAccess,
+            });
+          }
           closeEditor();
         }}
         onDiscardCandidate={base => {
@@ -537,29 +531,17 @@ export function NewSandboxDialog({
           }).catch(() => {}).finally(() => setSaving(false));
         }} />}
       <FullAccessConfirmation
-        provider={launchLabel(launch)}
-        opened={confirming}
+        provider={confirming ? AGENTS[confirming].label : undefined}
+        opened={!!confirming}
         remember={remember}
         onRemember={setRemember}
-        onCancel={() => {
-          setConfirming(false);
-          setSubmitAfterConfirm(false);
-          setFullAccess(false);
-        }}
+        onCancel={() => setConfirming(null)}
         onConfirm={() => {
-          if (isAgentKind(launch) && !canLaunchAgent(integrations, launch)) {
-            setSubmitAfterConfirm(false);
-            return;
-          }
-          setConfirming(false);
-          setFullAccess(true);
-          setConfirmed(true);
-          if (remember) acknowledgeWarning(ownerID, warningRevision, permissionProvider);
-          if (submitAfterConfirm) {
-            setSubmitAfterConfirm(false);
-            if (!invalid)
-              onCreate({ draft: { ...preference, agentFullAccess: true } });
-          }
+          setConfirming(null);
+          // The environment or a connection may have changed the agent meanwhile.
+          if (!confirming || confirming !== agent || !canLaunchAgent(integrations, confirming)) return;
+          setFullAccessKind(confirming);
+          if (remember) acknowledgeWarning(ownerID, warningRevision, confirming);
         }}
       />
     </>

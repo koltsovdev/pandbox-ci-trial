@@ -8,6 +8,7 @@ import { api, APIError, type EnvironmentProfile } from "../../api";
 import { AuthInterruption } from '../auth/authOutcome';
 import { setAccessPhase } from '../auth/authContext';
 import { EnvironmentProfiles } from "./EnvironmentProfiles";
+import { loadedEnvironmentAction, options, setting } from "./wizard.test-utils";
 import { ProfileEditor, startEditor } from "./ProfileEditor";
 
 const fallback: EnvironmentProfile = { id: "default", name: "Default", revision: 1, status: "preparing", definition: { tools: [], services: [] } };
@@ -29,13 +30,24 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 async function edit(onSelect = vi.fn()) {
   render(<MantineProvider><EnvironmentProfiles opened selectedID={custom.id} onSelect={onSelect} /></MantineProvider>);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  await loadedEnvironmentAction(`Edit profile ${custom.name}`);
   return onSelect;
 }
+const named = (name: string) => options().filter(option => option.querySelector("strong")?.textContent === name);
 async function confirm() {
   fireEvent.click(screen.getByRole("button", { name: "Delete this profile" }));
   fireEvent.click(await screen.findByRole("button", { name: "Delete profile" }));
 }
+it("returns to the environment list without selecting the edited profile", async () => {
+  const onSelect = vi.fn();
+  render(<MantineProvider><EnvironmentProfiles opened selectedID={fallback.id} onSelect={onSelect} /></MantineProvider>);
+  await loadedEnvironmentAction(`Edit profile ${custom.name}`);
+  expect(screen.getByRole("textbox", { name: "Profile name" })).toHaveValue(custom.name);
+  fireEvent.click(screen.getByRole("button", { name: "Back to New sandbox" }));
+  expect(setting("Environment")).toHaveFocus();
+  expect(onSelect).not.toHaveBeenCalledWith(expect.objectContaining({ id: custom.id }));
+});
+
 it("confirms the saved identity, preserves the renamed draft on Cancel and Escape, and returns trigger focus", async () => {
   await edit();
   fireEvent.change(screen.getByRole("textbox", { name: "Profile name" }), { target: { value: "Unsaved name" } });
@@ -64,20 +76,21 @@ it("deletes the saved ID and revision, prevents conflicting actions, selects Def
   expect(screen.getByRole("button", { name: "Back to New sandbox" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Deleting…" })).toBeDisabled();
   await act(async () => { releaseDelete(); });
-  await screen.findByRole("radiogroup");
+  await screen.findByRole("combobox", { name: "Environment" });
   expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "default" }));
   await act(async () => { releaseList(response([fallback, custom])); });
-  expect(screen.queryByRole("radio", { name: "Task Tracker" })).not.toBeInTheDocument();
+  fireEvent.click(setting("Environment"));
+  expect(named("Task Tracker")).toHaveLength(0);
   vi.mocked(api.environmentProfiles).mockResolvedValue(response([fallback, custom, { ...custom, id: "replacement" }]));
   await act(async () => { poll(); });
-  expect(screen.getAllByRole("radio", { name: "Task Tracker" })).toHaveLength(1);
+  expect(named("Task Tracker")).toHaveLength(1);
 });
 it("resolves a lost DELETE acknowledgement only through authoritative exact-ID absence", async () => {
   await edit();
   vi.mocked(api.archiveEnvironmentProfile).mockRejectedValueOnce(new Error("lost response"));
   vi.mocked(api.environmentProfiles).mockResolvedValueOnce(response([fallback, { ...custom, id: "reused-name" }]));
   await confirm();
-  await screen.findByRole("radiogroup");
+  await screen.findByRole("combobox", { name: "Environment" });
   expect(screen.queryByRole("textbox", { name: "Profile name" })).not.toBeInTheDocument();
 });
 it("retains an unknown deletion after unavailable read-back and retries the same saved identity", async () => {
@@ -91,7 +104,7 @@ it("retains an unknown deletion after unavailable read-back and retries the same
   await act(async () => { poll(); });
   expect(screen.getByRole("alert")).toHaveTextContent("The profile is still present. Review it and delete it again");
   await confirm();
-  await screen.findByRole("radiogroup");
+  await screen.findByRole("combobox", { name: "Environment" });
   expect(vi.mocked(api.archiveEnvironmentProfile).mock.calls.map(call => [call[0].id, call[0].revision])).toEqual([[custom.id, 7], [custom.id, 7]]);
 });
 it("resolves same-revision Retry after an earlier lost acknowledgement even when DELETE returns conflict", async () => {
@@ -104,7 +117,7 @@ it("resolves same-revision Retry after an earlier lost acknowledgement even when
   vi.mocked(api.archiveEnvironmentProfile).mockRejectedValueOnce(new APIError({ status: 409, code: "profile_revision_conflict", body: {}, message: "already archived" }));
   vi.mocked(api.environmentProfiles).mockResolvedValueOnce(response([fallback]));
   await confirm();
-  await screen.findByRole("radiogroup");
+  await screen.findByRole("combobox", { name: "Environment" });
   expect(vi.mocked(api.archiveEnvironmentProfile).mock.calls.map(call => call[0].revision)).toEqual([7, 7]);
 });
 it("offers explicit reload after conflict without deleting the unreviewed revision", async () => {
@@ -180,9 +193,11 @@ it('reconciles a truly unknown DELETE through fresh reads after MFA without repe
   await act(async () => { setAccessPhase('ready'); });
   await waitFor(() => expect(screen.queryByText(/could not be confirmed/)).not.toBeInTheDocument());
   fireEvent.click(screen.getByRole('button', { name: 'Back to New sandbox' }));
-  await screen.findByRole('radiogroup');
+  await screen.findByRole('combobox', { name: 'Environment' });
   expect(api.archiveEnvironmentProfile).toHaveBeenCalledTimes(1);
-  expect(screen.queryByRole('radio', { name: custom.name })).not.toBeInTheDocument();
+  fireEvent.click(setting('Environment'));
+  expect(options()).not.toHaveLength(0);
+  expect(named(custom.name)).toHaveLength(0);
 });
 
 it('does not treat a malformed refresh as authoritative absence for an unknown DELETE', async () => {

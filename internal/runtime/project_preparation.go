@@ -51,6 +51,15 @@ type EnvironmentContext struct {
 	// GitAccess is optional: older runtime agents ignore it, and older
 	// persisted contexts render without the Git access line.
 	GitAccess []ContextGitAccess `json:"git_access,omitempty"`
+	// GitIdentity is optional like GitAccess: the author provisioning wrote
+	// into the sandbox's global Git configuration.
+	GitIdentity *ContextGitIdentity `json:"git_identity,omitempty"`
+}
+
+// ContextGitIdentity is the commit author and committer of the sandbox.
+type ContextGitIdentity struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 // ContextGitAccess is one Git source whose credential provisioning actually

@@ -106,9 +106,6 @@ func TestResolveChatFileTargetRequiresExactAuthorizedLink(t *testing.T) {
 			s.worker = &worker{service: s, ctx: t.Context(), owner: "owner", server: link.Instance,
 				client: newClient(server.URL, "fixture"), config: credentials.MattermostConfig{BotID: "bot"}, scope: scope,
 				bound: chatintegrations.Binding{Instance: scope, UserID: "member"}}
-			if !s.CanOfferChatFileTool("owner") || s.CanOfferChatFileTool("another-owner") {
-				t.Fatal("tool availability did not respect the bound owner")
-			}
 			if _, _, err := s.ResolveChatFileTarget(t.Context(), "another-owner", "room"); !errors.Is(err, conversation.ErrNoChatFileTarget) || reads != 0 {
 				t.Fatalf("wrong owner reached storage: reads=%d err=%v", reads, err)
 			}

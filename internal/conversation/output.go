@@ -160,6 +160,7 @@ func eventsEstimate(kind string, observations []observation) int {
 	for _, o := range observations {
 		size += fullBytes(o)
 		switch o.kind {
+		case obsLimits: // publishes nothing
 		case obsTool:
 			size += event + authorBytes + toolInputLimit + nameLimit // a completion's recovered input
 		case obsText, obsReasoning, obsPlan, obsCompact:
