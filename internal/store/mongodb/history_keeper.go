@@ -409,14 +409,15 @@ func (s *Store) sumSizes(ctx context.Context, name string, filter bson.M) (int64
 
 // removeMessageSet marks a settled conversation's message set removed, by a
 // write guarded by the revision it was found settled at, then deletes it in
-// portions. A conversation changed since is left for a later round.
+// portions. The questions of the conversation go with the mark. A conversation
+// changed since is left for a later round.
 func (s *Store) removeMessageSet(ctx context.Context, conversationID string, revision int64, at time.Time) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
 	result, err := s.database.Collection(ConversationsCollection).UpdateOne(ctx,
 		bson.M{"_id": conversationID, "revision": revision, "messages_removed_at": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"messages_removed_at": at}, "$inc": bson.M{"revision": 1}})
+		bson.M{"$set": bson.M{"messages_removed_at": at}, "$unset": bson.M{"questions": ""}, "$inc": bson.M{"revision": 1}})
 	if err != nil {
 		return fmt.Errorf("mark the message set of %s removed: %w", conversationID, err)
 	}
