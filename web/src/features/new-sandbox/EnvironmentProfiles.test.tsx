@@ -225,7 +225,7 @@ it("loads descriptions for saved catalog components when reopening their setting
     </MantineProvider>,
   );
   fireEvent.click(
-    await screen.findByRole("button", { name: "Edit" }),
+    await screen.findByRole("button", { name: `Edit profile ${saved.name}` }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Settings for gofumpt" }));
   expect(await screen.findByText("Go source formatter")).toBeVisible();

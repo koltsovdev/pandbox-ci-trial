@@ -43,6 +43,344 @@ PROBE_SOCKET_KEY = 'PANDBOX_ENVIRONMENT_PROBE_SOCKET'
 PROBE_SOCKET_PATH = '/var/lib/pandbox/ipc/probe/confirmation.sock'
 
 
+class SystemdPool(unittest.TestCase):
+    def test_budget_and_host_boundary(self):
+        pool = u.systemd_pool
+        self.assertEqual(pool.limits(dict(NCPU=10, MemTotal=27269222400)), (750, 20804 << 20))
+        self.assertEqual(pool.limits(dict(NCPU=1, MemTotal=2 << 30)), (50, 1 << 30))
+        with patch.object(pool, 'local_systemd', return_value=False):
+            self.assertEqual(pool.prepare('ignored', {}), {})
+        with patch.object(pool, 'local_systemd', return_value=True):
+            self.assertEqual(pool.prepare('ignored', dict(CgroupDriver='cgroupfs')), {})
+            with self.assertRaises(ValueError):
+                pool.prepare('../foreign', dict(CgroupDriver='systemd', CgroupVersion='2'))
+            with self.assertRaisesRegex(ValueError, 'rootful'):
+                pool.prepare('a' * 32, dict(CgroupDriver='systemd', CgroupVersion='2', SecurityOptions=['name=rootless']))
+
+    def test_only_a_verified_owned_slice_is_mounted(self):
+        pool = u.systemd_pool
+        info = dict(CgroupDriver='systemd', CgroupVersion='2', NCPU=10, MemTotal=20 << 30)
+        installation = 'a' * 32
+        name = 'pandbox' + installation + '.slice'
+        with tempfile.TemporaryDirectory() as directory, patch.object(pool, 'local_systemd', return_value=True), \
+                patch.object(pool, 'UNITS', Path(directory)), patch.object(pool, 'CGROUPS', Path(directory) / 'cgroups'):
+            group, unit = pool.CGROUPS / name, pool.UNITS / name
+            def control(*args):
+                if args[0] == 'list-unit-files':
+                    return ''
+                if args[0] == 'show':
+                    return {'--property=ControlGroup': '/' + name, '--property=UnitFileState': 'enabled',
+                            '--property=NeedDaemonReload': 'no'}[args[2]]
+                if args == ('enable', '--now', name) and not group.exists():
+                    group.mkdir(parents=True)
+                    (group / 'cgroup.events').write_text('populated 1')
+                    (group / 'cpu.max').write_text('750000 100000')
+                    (group / 'memory.max').write_text(str(16 << 30))
+                    (group / 'memory.swap.max').write_text('0')
+                self.assertIn(args[0], ('daemon-reload', 'enable'))
+            with patch.object(pool, 'control', side_effect=control) as systemctl:
+                overlay = pool.prepare(installation, info)
+                systemctl.reset_mock()
+                self.assertEqual(overlay, pool.prepare(installation, info))
+                self.assertTrue(all(call.args[0] == 'show' for call in systemctl.call_args_list))
+                self.assertEqual(set(overlay), set(u.SERVICES))
+                for service in u.SERVICES:
+                    self.assertEqual(overlay[service]['volumes'], [dict(type='bind', source=str(group),
+                        target='/run/pandbox-slice', read_only=True, bind=dict(create_host_path=False))])
+                original = unit.read_text()
+                for line in ('Before=docker.service', 'CPUQuota=750%', 'MemoryMax=17179869184', 'MemorySwapMax=0'):
+                    self.assertIn(line, original.splitlines())
+                # A newer kernel can report slightly more available memory.
+                # Keep the tighter, live budget through an ordinary update.
+                for larger in (dict(info, NCPU=12), dict(info, MemTotal=info['MemTotal'] + 2 * pool.MIB)):
+                    self.assertEqual(pool.prepare(installation, larger), overlay)
+                self.assertTrue(all(call.args[0] == 'show' for call in systemctl.call_args_list))
+                for smaller in (dict(info, NCPU=3), dict(info, MemTotal=info['MemTotal'] - 2 * pool.MIB)):
+                    with self.assertRaisesRegex(pool.BusySlice, 'close sandboxes'):
+                        pool.prepare(installation, smaller)
+                self.assertEqual(unit.read_text(), original)
+                (group / 'memory.max').write_text('max')
+                with self.assertRaisesRegex(ValueError, 'did not apply'):
+                    pool.prepare(installation, info)
+                unit.write_text('# foreign')
+                with self.assertRaisesRegex(ValueError, 'unmanaged'):
+                    pool.prepare(installation, info)
+                self.assertEqual(unit.read_text(), '# foreign')
+
+
+
+class SliceHost:
+    """Temporary unit and cgroup directories with a recorded fake systemctl."""
+
+    INSTALLATION = 'b' * 32
+    INFO = dict(CgroupDriver='systemd', CgroupVersion='2', NCPU=10, MemTotal=20 << 30)
+
+    def __init__(self, case):
+        self.pool = u.systemd_pool
+        directory = Path(case.enterContext(tempfile.TemporaryDirectory()))
+        self.units, self.cgroups = directory / 'units', directory / 'cgroups'
+        self.units.mkdir()
+        self.cgroups.mkdir()
+        self.name = self.pool.slice_name(self.INSTALLATION)
+        self.unit, self.group = self.units / self.name, self.cgroups / self.name
+        self.listed, self.enabled, self.reload, self.populated = [], False, 'no', False
+        self.calls = []
+        case.enterContext(patch.object(self.pool, 'local_systemd', return_value=True))
+        case.enterContext(patch.object(self.pool, 'UNITS', self.units))
+        case.enterContext(patch.object(self.pool, 'CGROUPS', self.cgroups))
+        case.enterContext(patch.object(self.pool, 'control', side_effect=self.control))
+
+    def control(self, *args):
+        self.calls.append(args)
+        if args[0] == 'list-unit-files':
+            return '\n'.join(name + ' enabled' for name in self.listed)
+        if args[0] == 'show':
+            return {'--property=ControlGroup': '/' + self.name if self.group.exists() else '',
+                    '--property=UnitFileState': 'enabled' if self.enabled else 'disabled',
+                    '--property=NeedDaemonReload': self.reload}[args[2]]
+        if args[0] == 'daemon-reload':
+            self.reload = 'no'
+            return ''
+        assert args == ('enable', '--now', self.name), args
+        # systemd applies the installed unit to the slice cgroup.
+        lines = self.unit.read_text().splitlines()
+        value = {line.split('=', 1)[0]: line.split('=', 1)[1] for line in lines if '=' in line}
+        self.cgroup(int(value['CPUQuota'].rstrip('%')) * 1000, value['MemoryMax'])
+        self.enabled = True
+        return ''
+
+    def cgroup(self, quota, memory, period='100000', swap='0'):
+        self.group.mkdir(exist_ok=True)
+        (self.group / 'cgroup.events').write_text('populated %d\nfrozen 0\n' % self.populated)
+        (self.group / 'cpu.max').write_text(f'{quota} {period}\n')
+        (self.group / 'memory.max').write_text(f'{memory}\n')
+        (self.group / 'memory.swap.max').write_text(swap + '\n')
+
+    def occupy(self):
+        self.populated = True
+        events = self.group / 'cgroup.events'
+        events.write_text(events.read_text().replace('populated 0', 'populated 1'))
+
+    def prepare(self, **info):
+        return self.pool.prepare(self.INSTALLATION, dict(self.INFO, **info))
+
+    def verbs(self):
+        return [call[0] for call in self.calls]
+
+
+class SystemdPoolRefusals(unittest.TestCase):
+    def setUp(self):
+        self.host = SliceHost(self)
+
+    def test_unit_path_must_be_an_owned_regular_file(self):
+        host = self.host
+        host.unit.symlink_to(host.units / 'elsewhere.slice')
+        with self.assertRaisesRegex(ValueError, 'unexpected systemd unit path'):
+            host.prepare()
+        host.unit.unlink()
+        host.unit.mkdir()
+        with self.assertRaisesRegex(ValueError, 'unexpected systemd unit path'):
+            host.prepare()
+        host.unit.rmdir()
+        content = host.pool.unit_content(host.INSTALLATION, 750, 16 << 30)
+        host.unit.write_text(content)
+        for mode in (0o664, 0o646):
+            host.unit.chmod(mode)
+            with self.assertRaisesRegex(ValueError, 'unmanaged'):
+                host.prepare()
+        host.unit.chmod(0o644)
+        with patch.object(host.pool.os, 'geteuid', return_value=os.geteuid() + 1):
+            with self.assertRaisesRegex(ValueError, 'unmanaged'):
+                host.prepare()
+        self.assertEqual(host.unit.read_text(), content)
+        self.assertNotIn('enable', host.verbs())
+
+    def test_a_name_taken_without_our_unit_is_refused(self):
+        host = self.host
+        host.listed = [host.name]
+        with self.assertRaisesRegex(ValueError, 'already in use'):
+            host.prepare()
+        host.listed = []
+        host.group.mkdir()
+        with self.assertRaisesRegex(ValueError, 'already in use'):
+            host.prepare()
+        # A unit without this installation's header is not ours either.
+        host.unit.write_text(host.pool.unit_content('c' * 32, 750, 16 << 30))
+        with self.assertRaisesRegex(ValueError, 'unmanaged'):
+            host.prepare()
+        self.assertEqual(list(host.units.iterdir()), [host.unit])
+        self.assertNotIn('enable', host.verbs())
+
+    def test_an_occupied_slice_keeps_only_exact_live_limits(self):
+        host = self.host
+        host.prepare(NCPU=4)
+        installed = host.unit.read_text()
+        host.occupy()
+        # More capacity keeps the occupied slice while its limits agree.
+        self.assertEqual(host.prepare(), host.pool.bindings(host.INSTALLATION))
+        quota, memory = host.pool.limits(dict(host.INFO, NCPU=4))
+        for live in (dict(swap='max'), dict(period='50000'), dict(quota=quota * 1000 + 500),
+                     dict(quota=10_000)):
+            with self.subTest(**live):
+                host.cgroup(**dict(dict(quota=quota * 1000, memory=memory), **live))
+                with self.assertRaises(host.pool.BusySlice):
+                    host.prepare()
+        host.cgroup(quota * 1000, memory)
+        for state in (dict(enabled=False), dict(reload='yes')):
+            with self.subTest(**state), patch.multiple(host, **state):
+                with self.assertRaises(host.pool.BusySlice):
+                    host.prepare()
+        self.assertEqual(host.unit.read_text(), installed)
+
+    def test_an_installed_unit_needs_the_memory_floor(self):
+        host = self.host
+        small = host.pool.POOL_MIN_MEMORY_BYTES
+        self.assertEqual(host.prepare(MemTotal=small), {})
+        self.assertEqual(host.calls, [])
+        host.prepare()
+        with self.assertRaisesRegex(ValueError, 'no longer has enough memory'):
+            host.prepare(MemTotal=small)
+
+    def test_a_pending_reload_activates_the_same_unit_again(self):
+        host = self.host
+        overlay = host.prepare()
+        host.calls.clear()
+        self.assertEqual(host.prepare(), overlay)
+        self.assertNotIn('daemon-reload', host.verbs())
+        host.reload = 'yes'
+        self.assertEqual(host.prepare(), overlay)
+        self.assertEqual([verb for verb in host.verbs() if verb != 'show'], ['daemon-reload', 'enable'])
+
+    def test_an_unapplied_limit_is_refused(self):
+        host = self.host
+        host.prepare()
+        (host.group / 'memory.swap.max').write_text('max\n')
+        with self.assertRaisesRegex(ValueError, 'did not apply'):
+            host.prepare()
+
+    def test_a_failed_write_leaves_neither_a_temporary_file_nor_a_unit(self):
+        host = self.host
+        with patch.object(host.pool.os, 'replace', side_effect=OSError(errno.EIO, 'fixture')):
+            with self.assertRaises(OSError):
+                host.prepare()
+        self.assertEqual(list(host.units.iterdir()), [])
+        synced = []
+        fsync = os.fsync
+        with patch.object(host.pool.os, 'fsync', side_effect=lambda fd: (synced.append(stat.S_ISDIR(os.fstat(fd).st_mode)), fsync(fd))):
+            host.prepare()
+        # The unit file first, then its directory.
+        self.assertEqual(synced, [False, True])
+        self.assertEqual(oct(host.unit.stat().st_mode & 0o777), '0o644')
+        self.assertEqual(list(host.units.iterdir()), [host.unit])
+
+    def test_a_check_takes_the_same_decision_without_changing_the_unit(self):
+        host = self.host
+        check = lambda **info: host.pool.prepare(host.INSTALLATION, dict(host.INFO, **info), apply=False)
+        self.assertEqual(check(), host.pool.bindings(host.INSTALLATION))
+        self.assertEqual(list(host.units.iterdir()), [])
+        self.assertFalse(host.group.exists())
+        host.prepare(NCPU=4)
+        installed = host.unit.read_text()
+        host.calls.clear()
+        # Resizing a free slice is allowed later; the check leaves it as is.
+        self.assertEqual(check(), host.pool.bindings(host.INSTALLATION))
+        self.assertEqual(host.unit.read_text(), installed)
+        self.assertLessEqual(set(host.verbs()), {'show'})
+        host.occupy()
+        with self.assertRaises(host.pool.BusySlice):
+            check(NCPU=2)
+        # An unchanged active unit is read back, so a broken limit is found early.
+        (host.group / 'memory.swap.max').write_text('max\n')
+        with self.assertRaisesRegex(ValueError, 'did not apply'):
+            check(NCPU=4)
+        (host.group / 'memory.swap.max').write_text('0\n')
+        host.reload = 'yes'
+        self.assertEqual(check(NCPU=4), host.pool.bindings(host.INSTALLATION))
+        self.assertEqual(host.reload, 'yes')
+        self.assertNotIn('enable', host.verbs())
+        self.assertNotIn('daemon-reload', host.verbs())
+        self.assertEqual(host.unit.read_text(), installed)
+
+    def test_an_occupied_slice_is_not_reloaded_over_other_live_limits(self):
+        host = self.host
+        host.prepare()
+        installed = host.unit.read_text()
+        quota, memory = host.pool.limits(host.INFO)
+        host.occupy()
+        # The unit file is already the target, as after an interrupted change.
+        host.reload = 'yes'
+        for live in (dict(quota=quota * 1000 // 2), dict(period='50000'), dict(memory=memory // 2), dict(swap='max')):
+            with self.subTest(**live):
+                host.cgroup(**dict(dict(quota=quota * 1000, memory=memory), **live))
+                host.calls.clear()
+                for apply in (False, True):
+                    with self.assertRaises(host.pool.BusySlice):
+                        host.pool.prepare(host.INSTALLATION, host.INFO, apply=apply)
+                self.assertLessEqual(set(host.verbs()), {'show'})
+                self.assertEqual(host.unit.read_text(), installed)
+        # The same live limits: the pending reload completes as usual.
+        host.cgroup(quota * 1000, memory)
+        self.assertEqual(host.prepare(), host.pool.bindings(host.INSTALLATION))
+        self.assertIn('daemon-reload', host.verbs())
+
+    def test_no_write_or_activation_starts_without_time_to_finish_it(self):
+        host = self.host
+        now = time.monotonic()
+        with patch.object(host.pool.time, 'monotonic', return_value=now):
+            for deadline in (now, now + host.pool.ACTIVATION_RESERVE_SECONDS - 1):
+                with self.assertRaises(host.pool.SystemctlError) as caught:
+                    host.pool.prepare(host.INSTALLATION, host.INFO, deadline=deadline)
+                self.assertEqual(caught.exception.reason, 'deadline')
+            self.assertEqual(list(host.units.iterdir()), [])
+            self.assertNotIn('daemon-reload', host.verbs())
+            # A check needs no such reserve, and enough time lets the write start.
+            host.pool.prepare(host.INSTALLATION, host.INFO, apply=False, deadline=now + 1)
+            host.pool.prepare(host.INSTALLATION, host.INFO, deadline=now + host.pool.ACTIVATION_RESERVE_SECONDS)
+        self.assertTrue(host.unit.exists())
+
+
+class SystemctlReasons(unittest.TestCase):
+    def test_each_failure_names_only_its_verb_and_outcome(self):
+        pool = u.systemd_pool
+        secret = 'fixture-private-output'
+        for side_effect, reason, message in (
+                (subprocess.CalledProcessError(4, ['systemctl'], output=secret, stderr=secret), 'failed',
+                 'systemctl show failed with exit status 4'),
+                (subprocess.TimeoutExpired(['systemctl'], 10, output=secret, stderr=secret), 'timed out',
+                 'systemctl show timed out'),
+                (FileNotFoundError(errno.ENOENT, secret), 'could not run', 'systemctl show could not run')):
+            with self.subTest(reason=reason), patch.object(pool.subprocess, 'run', side_effect=side_effect):
+                with self.assertRaises(pool.SystemctlError) as caught:
+                    pool.control('show', 'unit.slice', '--property=ControlGroup', '--value')
+                self.assertEqual((caught.exception.verb, caught.exception.reason), ('show', reason))
+                self.assertEqual(str(caught.exception), message)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertTrue(caught.exception.__suppress_context__)
+                self.assertNotIn(secret, str(caught.exception))
+
+    def test_the_calls_of_one_preparation_share_the_callers_deadline(self):
+        pool = u.systemd_pool
+        timeouts = []
+        def run(args, timeout, **kwargs):
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(args, timeout)
+        token = pool.DEADLINE.set(1000.0)
+        self.addCleanup(pool.DEADLINE.reset, token)
+        with patch.object(pool.subprocess, 'run', side_effect=run):
+            for now, reason in ((970.0, 'timed out'), (996.0, 'deadline'), (1000.0, 'deadline')):
+                with self.subTest(now=now), patch.object(pool.time, 'monotonic', return_value=now):
+                    with self.assertRaises(pool.SystemctlError) as caught:
+                        pool.control('daemon-reload')
+                    self.assertEqual(caught.exception.reason, reason)
+        # The full step limit, then only the remaining time; none once it is over.
+        self.assertEqual(timeouts, [pool.SYSTEMCTL_TIMEOUT_SECONDS, 4.0])
+        host = SliceHost(self)
+        deadline = time.monotonic() + 600
+        with patch.object(pool, 'control', side_effect=lambda *args: (host.calls.append(pool.DEADLINE.get()), host.control(*args))[1]):
+            host.pool.prepare(host.INSTALLATION, host.INFO, deadline=deadline)
+        self.assertEqual(set(call for call in host.calls if not isinstance(call, tuple)), {deadline})
+        self.assertEqual(pool.DEADLINE.get(), 1000.0)
+
 class ComposeEnvironmentContract(unittest.TestCase):
     def test_application_compose_environment_keys_are_classified(self):
         # Fixed and computed keys keep their existing updater comparisons.
@@ -63,6 +401,21 @@ class ComposeEnvironmentContract(unittest.TestCase):
         constants = set(u.RELEASE_CONSTANTS)
         self.assertEqual(u.RELEASE_CONSTANTS[PROBE_SOCKET_KEY], PROBE_SOCKET_PATH)
         compose = Path(__file__).with_name('compose.yaml').read_text()
+        # Installed updaters check every rendered key against the running
+        # services. Keep the base environment from the compatible updater
+        # frozen here. New host observations belong in launch overrides.
+        compatible = {
+            'GRAYLOG_ADDR', 'GRAYLOG_ENV', 'GRAYLOG_TRANSPORT', 'GRAYLOG_ENDPOINT',
+            'GRAYLOG_OUTBOX_DIR', 'PANDBOX_LOG_LEVEL', 'PANDBOX_DEPLOYMENT_OWNER',
+            'PANDBOX_MONGO_URI', 'PANDBOX_SANDBOX_BASE_IMAGE', 'PANDBOX_ENVIRONMENT_PROBE_SOCKET',
+            'PANDBOX_CODEX_CATALOG_URL', 'PANDBOX_GITLAB_CLI_CATALOG_URL', 'PANDBOX_ENGINE_ID',
+            'PANDBOX_TOOL_PLATFORM', 'PANDBOX_RESOURCE_LABELS',
+        }
+        service_keys = {
+            'pandbox': {'PANDBOX_ENCRYPTION_KEY_FILE', 'DOCKER_HOST', 'PANDBOX_PUBLIC_ORIGIN', 'PANDBOX_GITLAB_URL'},
+            'tool-worker': {'PANDBOX_TOOL_WORKER_HEARTBEAT_FILE', 'DOCKER_CONFIG', 'BUILDX_CONFIG',
+                            'XDG_CACHE_HOME', 'npm_config_cache', 'TMPDIR'},
+        }
         _, marker, services = compose.partition('\nservices:\n')
         self.assertTrue(marker, 'expected the Compose services mapping')
         services = re.split(r'(?m)^(?=\S)', services, maxsplit=1)[0]
@@ -90,6 +443,7 @@ class ComposeEnvironmentContract(unittest.TestCase):
                         single_quoted = "'" + expected.replace("'", "''") + "'"
                         self.assertIn(entry[2].strip(), (expected, json.dumps(expected), single_quoted),
                                       f'{service}/{key} must match the release constant')
+                self.assertEqual(keys, compatible | service_keys[service])
                 known = shared | fixed_and_computed[service]
                 self.assertEqual((known | set(u.OPTIONAL_LOGGING) | {PROBE_SOCKET_KEY}) - keys, set())
                 seen_settings.update(keys & settings)
@@ -98,6 +452,10 @@ class ComposeEnvironmentContract(unittest.TestCase):
                                  f'{service} has unclassified environment keys')
                 volumes, = [field for field in fields if field.startswith('volumes:\n')]
                 self.assertIn('      - pandbox-probe-ipc:/var/lib/pandbox/ipc', volumes.splitlines())
+                # Only the Manager reads the optional metrics settings, read-only.
+                metrics = '      - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/metrics:/run/pandbox-metrics:ro'
+                self.assertEqual(metrics in volumes.splitlines(), service == 'pandbox')
+        self.assertEqual(compose.count('/run/pandbox-metrics'), 1)
         self.assertEqual(seen_settings, settings)
         self.assertEqual(seen_constants, constants)
 
@@ -231,6 +589,7 @@ class FakeEngine:
 
     def __init__(self, fixture):
         self.fixture, self.calls = fixture, []
+        self.untagged_launches = []
         self.deadline = 10**20
 
     def identity(self):
@@ -238,8 +597,6 @@ class FakeEngine:
 
     def inspect(self, kind, value):
         if kind == 'image':
-            if value == u.BUILDKIT_IMAGE:
-                return dict(Os='linux', Architecture='arm64', RepoDigests=[value])
             return copy.deepcopy(self.fixture.images[value])
         if kind == 'volume':
             return copy.deepcopy(self.fixture.volumes[value])
@@ -298,6 +655,10 @@ class FakeEngine:
                 overlay = next((Path(value) for flag, value in zip(args, args[1:])
                                 if flag == '--file' and value.endswith('/generation.json')), None)
                 labels = json.loads(overlay.read_text())['services'] if overlay else {}
+                # Host observations also use an overlay on rollback. Only
+                # the cutover label identifies a candidate launch.
+                if not any(u.CUTOVER_LABEL in spec.get('labels', {}) for spec in labels.values()):
+                    self.untagged_launches.append(args)
                 for service, key in [('pandbox','PANDBOX_APP_IMAGE'),('tool-worker','PANDBOX_WORKER_IMAGE')]:
                     if service not in args:
                         continue
@@ -473,9 +834,9 @@ class UpdateTests(unittest.TestCase):
         self.preview.start()
         self.addCleanup(self.preview.stop)
 
-    def write_bundle(self):
+    def write_bundle(self, pipeline=2):
         (self.root/'installer.env').write_text(''.join(k+'='+v+'\n' for k,v in self.value.items()))
-        (self.root/'release.json').write_text(json.dumps(dict(schema=1,project_id=1,pipeline_id=2,job_id=3,source_sha=self.value['source_sha'],platform='linux/arm64',manifest_sha256=release.digest(self.root/'installer.env'))))
+        (self.root/'release.json').write_text(json.dumps(dict(schema=1,project_id=1,pipeline_id=pipeline,job_id=3,source_sha=self.value['source_sha'],platform='linux/arm64',manifest_sha256=release.digest(self.root/'installer.env'))))
 
     def test_real_cli_failure_keeps_component_and_provenance_before_any_cutover(self):
         cli = self.state/'docker-fixture'
@@ -1477,11 +1838,12 @@ class UpdateTests(unittest.TestCase):
         policy.parent.mkdir()
         policy.write_text(json.dumps({'script_seconds': 720}))
         started = datetime.datetime.fromtimestamp(10000, datetime.timezone.utc).isoformat()
-        with patch.dict(os.environ, {'CI_JOB_NAME': 'deploy:v1', 'CI_JOB_STARTED_AT': started}), \
-             patch.object(u.time, 'time', return_value=10640), patch.object(u.time, 'monotonic', return_value=5000), \
-             patch.object(u, 'ROOT', self.root), patch.object(u, 'Engine') as engine:
-            u.stored_engine(self.state)
-        engine.assert_called_once_with(context='default', deadline=5070)
+        for job in ('deploy:v1', 'deploy:v1:manual'):
+            with self.subTest(job=job), patch.dict(os.environ, {'CI_JOB_NAME': job, 'CI_JOB_STARTED_AT': started}), \
+                 patch.object(u.time, 'time', return_value=10640), patch.object(u.time, 'monotonic', return_value=5000), \
+                 patch.object(u, 'ROOT', self.root), patch.object(u, 'Engine') as engine:
+                u.stored_engine(self.state)
+                engine.assert_called_once_with(context='default', deadline=5070)
 
     def test_crash_loop_rollback_does_not_start_a_previously_stopped_worker(self):
         self.containers['tool-worker']['State'].update(Running=False, Status='exited')
@@ -1506,9 +1868,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.containers['tool-worker']['Image'], image(102))
         self.assertEqual(self.containers['tool-worker']['State']['Status'], 'created')
         self.assertFalse(any(call[:2] == ['exec', 'tool-worker'] for call in self.engine.calls))
-        self.assertFalse(any('tool-worker' in call and 'up' in call and '--no-start' not in call
-                             for call in self.engine.calls if call[0] == 'compose' and '--file' in call
-                             and not any(arg.endswith('/generation.json') for arg in call)))
+        self.assertFalse(any('tool-worker' in call and '--no-start' not in call
+                             for call in self.engine.untagged_launches))
 
     def test_authoritative_journal_io_failure_still_refuses_cutover(self):
         original = u.atomic_json
@@ -1678,6 +2039,341 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(report.value['failures']['candidate']['details']['http_status'],503)
         self.assertEqual(report.value['failures']['rollback']['details']['category'],'http_timeout')
 
+    def test_first_pool_release_refuses_open_rooms_before_any_stop(self):
+        self.images[self.value['manager']]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+        before = copy.deepcopy(self.containers)
+        with patch.object(u, 'open_rooms', return_value=(True, [])) as rooms, \
+             self.assertRaisesRegex(u.Refusal, 'Please close all rooms') as caught:
+            self.apply()
+        self.assertEqual(caught.exception.code, 'open_rooms')
+        rooms.assert_called_once_with(self.engine, self.installation, 'mongo')
+        self.assertEqual(self.containers, before)
+        self.assertFalse(any(args[0] == 'compose' for args in self.engine.calls))
+        self.assertFalse((self.state/'deployment.json').exists())
+
+    def test_room_opened_before_the_cutover_stop_returns_the_previous_release(self):
+        self.images[self.value['manager']]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+        with patch.object(u, 'open_rooms', side_effect=[(False, []), (False, ['sandbox'])]), patch.object(u, 'verify_running'), \
+             self.assertRaisesRegex(u.Refusal, 'rolled_back: Please close all rooms') as caught:
+            self.apply()
+        self.assertEqual(caught.exception.code, 'open_rooms')
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        self.assertEqual(self.receipt()['update']['phase'], 'rolled_back')
+
+    def test_cli_reports_the_room_guidance_on_stderr(self):
+        for code, text in (('open_rooms', u.ROOMS_OPEN), ('rooms_unconfirmed', u.ROOMS_UNCONFIRMED)):
+            stderr = io.StringIO()
+            with self.subTest(code=code), patch.object(u, 'main', side_effect=u.Refusal(text, code=code)), \
+                 patch.object(u.sys, 'stderr', stderr), self.assertRaises(SystemExit) as exited:
+                u.cli()
+            self.assertEqual(exited.exception.code, 1)
+            self.assertEqual(json.loads(stderr.getvalue()), dict(status='failed', reason=code, message=text,
+                                                                 details=dict(error_type='Refusal')))
+
+    def test_unreadable_rooms_after_the_stop_return_the_previous_release(self):
+        self.images[self.value['manager']]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+        with patch.object(u, 'open_rooms', side_effect=[(False, []), u.Refusal('Mongo stopped')]), \
+             patch.object(u, 'verify_running'), self.assertRaisesRegex(u.Refusal, 'rolled_back: Open rooms could not be checked') as caught:
+            self.apply()
+        self.assertEqual(caught.exception.code, 'rooms_unconfirmed')
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        self.assertTrue(self.containers['pandbox']['State']['Running'])
+
+    @patch.object(u, 'mac_physical_cpus', lambda: '')
+    def test_systemd_slice_cutover_and_return_to_earlier_images(self):
+        self.images[image(1)]['Config']['Labels'][u.systemd_pool.LABEL] = 'true'
+        candidate = dict(images=self.value, root=str(self.root), cutover_generation='candidate')
+        overlays = []
+        call = self.engine.call
+        def observe(args, **kwargs):
+            if args[0] == 'info':
+                return json.dumps(dict(CgroupDriver='systemd', CgroupVersion='2'))
+            if args[0] == 'compose' and 'up' in args:
+                files = [Path(path) for flag, path in zip(args, args[1:]) if flag == '--file']
+                overlays.append(json.loads(files[-1].read_text())['services'] if len(files) > 1 else {})
+            return call(args, **kwargs)
+        mount = dict(source='/sys/fs/cgroup/test.slice', target=u.systemd_pool.MOUNT, read_only=True)
+        overlay = {service: dict(volumes=[mount]) for service in u.SERVICES}
+        with patch.object(u.systemd_pool, 'local_systemd', return_value=True), \
+             patch.object(u.systemd_pool, 'prepare', side_effect=[ValueError('foreign'), u.systemd_pool.BusySlice('busy'), overlay]) as prepare, \
+             patch.object(self.engine, 'call', side_effect=observe):
+            with self.assertRaises(u.CandidateFailure) as foreign:
+                u.replace_services(self.engine, self.installation, self.settings, candidate)
+            self.assertEqual(foreign.exception.code, 'sandbox_slice_unavailable')
+            with self.assertRaises(u.CandidateFailure) as busy:
+                u.replace_services(self.engine, self.installation, self.settings, candidate)
+            self.assertEqual(busy.exception.code, u.ROOMS_OPEN_CODE)
+            # The slice is written only after the confirmed stop; a refusal starts nothing.
+            self.assertEqual(sum('stop' in args for args in self.engine.calls), 2)
+            self.assertFalse(any('up' in args for args in self.engine.calls))
+            u.replace_services(self.engine, self.installation, self.settings, candidate)
+            u.replace_services(self.engine, self.installation, self.settings, dict(self.previous(), root=str(self.root)))
+            u.replace_services(self.engine, self.installation, self.settings, dict(candidate, cutover_generation=None, restore_slice=True))
+        self.assertEqual(prepare.call_count, 3)
+        self.assertEqual(overlays, [{service: dict(volumes=[mount], labels={u.CUTOVER_LABEL: 'candidate'})
+                                    for service in u.SERVICES}, {}, u.systemd_pool.bindings('a' * 32)])
+
+    def slice_update(self, *outcomes):
+        """Run update() on a systemd Engine; prepare returns or raises outcomes in order."""
+        self.images[self.value['manager']]['Config']['Labels'][u.systemd_pool.LABEL] = 'true'
+        self.prepared = []
+        call = self.engine.call
+        def observe(args, **kwargs):
+            if args == ['info', '--format', '{{json .}}']:
+                return json.dumps(dict(CgroupDriver='systemd', CgroupVersion='2'))
+            return call(args, **kwargs)
+        queue = list(outcomes)
+        def prepare(installation, info, *, apply, deadline):
+            self.prepared.append(dict(apply=apply, deadline=deadline, engine_deadline=self.engine.deadline,
+                                      stopped=sum('stop' in args for args in self.engine.calls)))
+            outcome = queue.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome() if callable(outcome) else outcome
+        return (patch.object(u.systemd_pool, 'local_systemd', return_value=True),
+                patch.object(u.systemd_pool, 'prepare', side_effect=prepare),
+                patch.object(self.engine, 'call', side_effect=observe))
+
+    def slice_overlay(self):
+        return u.systemd_pool.bindings(self.installation['installation_id'])
+
+    def test_a_busy_slice_refuses_a_new_update_before_anything_stops(self):
+        before = copy.deepcopy(self.containers)
+        local, prepare, engine = self.slice_update(u.systemd_pool.BusySlice('busy'))
+        with local, prepare, engine, self.assertRaises(u.Refusal) as caught:
+            self.apply()
+        self.assertNotIsInstance(caught.exception, u.CandidateFailure)
+        self.assertEqual(caught.exception.code, u.ROOMS_OPEN_CODE)
+        self.assertNotIn('rolled_back', str(caught.exception))
+        # This is no pool transition: the check does not depend on one.
+        self.assertEqual([(step['apply'], step['stopped']) for step in self.prepared], [(False, 0)])
+        self.assertFalse(any(action in args for args in self.engine.calls for action in ('stop', 'up', 'start')))
+        self.assertEqual(self.containers, before)
+        self.assertFalse((self.state / 'deployment.json').exists())
+        self.assertIsNone(u.deploy_hold(self.state))
+
+    def test_an_unusable_slice_refuses_a_new_update_with_its_reason(self):
+        before = copy.deepcopy(self.containers)
+        local, prepare, engine = self.slice_update(ValueError('synthetic slice state'))
+        with local, prepare, engine, self.assertRaises(u.Refusal) as caught:
+            self.apply()
+        self.assertNotIsInstance(caught.exception, u.CandidateFailure)
+        # The CLI reports only the closed reason, never the cause.
+        self.assertEqual(u.safe_failure(caught.exception), u.SLICE_UNAVAILABLE_CODE)
+        self.assertFalse(any('stop' in args for args in self.engine.calls))
+        self.assertEqual(self.containers, before)
+
+    def test_a_slice_taken_after_the_check_returns_the_previous_release(self):
+        local, prepare, engine = self.slice_update(self.slice_overlay(), u.systemd_pool.BusySlice('busy'))
+        with local, prepare, engine, patch.object(u, 'verify_running'), \
+                self.assertRaisesRegex(u.Refusal, 'rolled_back: Please close all rooms') as caught:
+            self.apply()
+        self.assertEqual(caught.exception.code, u.ROOMS_OPEN_CODE)
+        self.assertEqual([(step['apply'], step['stopped']) for step in self.prepared], [(False, 0), (True, 1)])
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        self.assertTrue(self.containers['pandbox']['State']['Running'])
+        self.assertEqual(self.receipt()['update']['outcome'], 'rollback_verified')
+
+    def test_the_slice_deadline_after_the_stop_returns_the_previous_release(self):
+        exhausted = u.systemd_pool.SystemctlError('enable', 'deadline', 'timed out at the deadline')
+        local, prepare, engine = self.slice_update(self.slice_overlay(), exhausted)
+        deadline = self.engine.deadline
+        with local, prepare, engine, patch.object(u, 'verify_running'), \
+                self.assertRaisesRegex(u.Refusal, 'rolled_back: candidate readiness budget exhausted'):
+            self.apply()
+        intent = self.receipt()['update']
+        self.assertEqual((intent['outcome'], intent['failure_reason']), ('rollback_verified', 'candidate_not_ready'))
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        # Both decisions share the candidate budget; the rollback reserve stays outside it.
+        for step in self.prepared:
+            self.assertEqual(step['deadline'], step['engine_deadline'])
+            self.assertLessEqual(step['deadline'], deadline - u.ROLLBACK_SECONDS)
+
+    def test_a_docker_timeout_reading_the_image_after_the_stop_returns_the_previous_release(self):
+        self.assert_slice_read_after_the_stop_returns(
+            'image', u.DockerCallTimeout('Docker operation unavailable: image inspect'), 'candidate_not_ready')
+
+    def test_a_docker_timeout_reading_the_engine_after_the_stop_returns_the_previous_release(self):
+        self.assert_slice_read_after_the_stop_returns(
+            'info', u.DockerCallTimeout('Docker operation unavailable: info'), 'candidate_not_ready')
+
+    def test_an_unexpected_answer_after_the_stop_returns_the_previous_release(self):
+        for kind, answer in (('image', lambda value: dict(value, Config=None)),
+                             ('image', lambda value: dict(value, Config=dict(value['Config'], Labels=['x']))),
+                             # An empty list is no answer either, not a Manager without the slice.
+                             ('image', lambda value: dict(value, Config=dict(value['Config'], Labels=[]))),
+                             ('info', lambda value: json.dumps([value]))):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.assert_slice_read_after_the_stop_returns(kind, answer, u.SLICE_UNAVAILABLE_CODE)
+
+    def assert_slice_read_after_the_stop_returns(self, kind, fault, reason):
+        """One read of the slice decision fails after the confirmed stop only.
+
+        Before it and for the rollback the Engine answers normally.
+        """
+        local, prepare, engine = self.slice_update(self.slice_overlay())
+        # The candidate's Manager image ID, as the cutover names it.
+        manager, faults = image(1), [fault]
+        stopped = lambda: any('stop' in args for args in self.engine.calls)
+        def answer(value):
+            failure = faults.pop()
+            if isinstance(failure, BaseException):
+                raise failure
+            return failure(value)
+        candidate = manager
+        with local, prepare, engine:
+            inspect, call = self.engine.inspect, self.engine.call
+            def faulty_inspect(kind_, value):
+                result = inspect(kind_, value)
+                return answer(result) if kind == 'image' and kind_ == 'image' and value == manager and faults and stopped() else result
+            def faulty_call(args, **kwargs):
+                result = call(args, **kwargs)
+                return answer(json.loads(result)) if kind == 'info' and args[0] == 'info' and faults and stopped() else result
+            with patch.object(self.engine, 'inspect', side_effect=faulty_inspect), \
+                    patch.object(self.engine, 'call', side_effect=faulty_call), patch.object(u, 'verify_running'), \
+                    self.assertRaisesRegex(u.Refusal, 'rolled_back: ') as caught:
+                self.apply()
+        self.assertFalse(faults)
+        # The check before the stop ran, the slice was never applied.
+        self.assertEqual([step['apply'] for step in self.prepared], [False])
+        self.assertFalse([env for env in self.environments if env['PANDBOX_APP_IMAGE'] == candidate])
+        intent = self.receipt()['update']
+        self.assertEqual((intent['outcome'], intent['failure_reason']), ('rollback_verified', reason))
+        # The closed projection keeps the reason for the CLI and the history.
+        self.assertEqual(u.safe_failure(intent['failure_reason']), reason)
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        self.assertTrue(self.containers['pandbox']['State']['Running'])
+
+    def test_a_slow_successful_slice_leaves_no_candidate_start(self):
+        self.assert_no_candidate_start_after_a_slow_slice(self.slice_overlay)
+
+    def test_a_slow_step_without_a_slice_overlay_leaves_no_candidate_start(self):
+        # On cgroupfs, or for a Manager image without the label, Docker can
+        # still spend the time while nothing is written.
+        self.assert_no_candidate_start_after_a_slow_slice(dict)
+
+    def test_a_slow_step_without_a_slice_decision_leaves_no_candidate_start(self):
+        self.assert_no_candidate_start_after_a_slow_slice(lambda: None)
+
+    def assert_no_candidate_start_after_a_slow_slice(self, overlay):
+        clock = [time.monotonic()]
+        def slow():
+            # The calls succeed, but leave exactly the margin that
+            # verify_running does not enter for a first attempt.
+            clock[0] = self.engine.deadline - u.MIN_READINESS_ATTEMPT_SECONDS
+            return overlay()
+        local, prepare, engine = self.slice_update(overlay(), slow)
+        candidate = image(1)
+        with local, prepare, engine, patch.object(u, 'verify_running'), \
+                patch.object(u.time, 'monotonic', side_effect=lambda: clock[0]), \
+                self.assertRaisesRegex(u.Refusal, 'rolled_back: candidate readiness budget exhausted'):
+            self.apply()
+        self.assertEqual([step['apply'] for step in self.prepared], [False, True])
+        self.assertFalse([env for env in self.environments if env['PANDBOX_APP_IMAGE'] == candidate])
+        self.assertTrue([env for env in self.environments if env['PANDBOX_APP_IMAGE'] == image(101)])
+        intent = self.receipt()['update']
+        self.assertEqual((intent['outcome'], intent['failure_reason']), ('rollback_verified', 'candidate_not_ready'))
+        self.assertEqual(self.containers['pandbox']['Image'], image(101))
+        self.assertTrue(self.containers['pandbox']['State']['Running'])
+
+    def test_a_resumed_cutover_prepares_the_slice_only_after_its_stop(self):
+        local, prepare, engine = self.slice_update(self.slice_overlay(), KeyboardInterrupt(), self.slice_overlay())
+        with local, prepare, engine, patch.object(u, 'worker_heartbeat_ready', return_value=True):
+            with self.assertRaises(KeyboardInterrupt):
+                self.apply()
+            self.assertEqual(self.receipt()['update']['phase'], 'submitted')
+            self.assertFalse(self.containers['pandbox']['State']['Running'])
+            self.prepared.clear()
+            self.engine.calls.clear()
+            with patch.object(u, 'verify_running'):
+                self.assertEqual(self.apply(), 'updated')
+        self.assertEqual([(step['apply'], step['stopped']) for step in self.prepared], [(True, 1)])
+        self.assertEqual(self.containers['pandbox']['Image'], image(1))
+
+    def test_first_systemd_pool_after_cgroupfs_only_release(self):
+        for ref in (image(101), image(1)):
+            self.images[ref]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+        self.images[image(1)]['Config']['Labels'][u.systemd_pool.LABEL] = 'true'
+        with patch.object(u.systemd_pool, 'local_systemd', return_value=True):
+            for driver in ('systemd', 'cgroupfs'):
+                with patch.object(self.engine, 'call', return_value=driver), patch.object(u, 'observe', return_value=self.containers):
+                    def transition():
+                        return u.pool_transition(self.engine, self.previous()['images'], dict(manager=image(1)), self.installation)
+                    self.assertEqual(transition(), driver == 'systemd')
+                    self.images[image(101)]['Config']['Labels'][u.systemd_pool.LABEL] = 'true'
+                    self.assertEqual(transition(), driver == 'systemd')
+                    with patch.dict(self.containers['pandbox'], Mounts=[dict(Destination=u.systemd_pool.MOUNT)]):
+                        self.assertFalse(transition())
+
+    def test_rooms_are_checked_only_on_the_first_pool_release(self):
+        for previous, desired, first in ((None, None, False), ('true', 'true', False), (None, 'true', True)):
+            with self.subTest(previous=previous, desired=desired):
+                self.images[image(101)]['Config']['Labels'][u.POOL_IMAGE_LABEL] = previous
+                self.images[image(1)]['Config']['Labels'][u.POOL_IMAGE_LABEL] = desired
+                self.assertEqual(u.pool_transition(self.engine, self.previous()['images'], dict(manager=image(1)), self.installation), first)
+
+    def test_first_pool_release_checks_rooms_before_the_stop_and_again_before_the_start(self):
+        self.images[self.value['manager']]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+        steps = []
+        def rooms(*args):
+            steps.append('rooms')
+            return False, []
+        compose = u.compose
+        def ordered(engine, settings, release, args):
+            steps.extend(step for step in ('stop', 'up') if step in args)
+            return compose(engine, settings, release, args)
+        with patch.object(u, 'open_rooms', side_effect=rooms), patch.object(u, 'compose', side_effect=ordered), \
+             patch.object(u, 'verify_running'):
+            self.assertEqual(self.apply(), 'updated')
+        self.assertEqual(steps, ['rooms', 'stop', 'rooms', 'up'])
+        self.assertEqual(self.receipt()['update']['phase'], 'committed')
+
+    def test_interrupted_first_pool_update_rechecks_only_after_the_stop(self):
+        class Interrupted(BaseException):
+            pass
+        for code, reply in ((u.ROOMS_OPEN_CODE, (True, [])), (u.ROOMS_UNCONFIRMED_CODE, u.Refusal('Mongo is slow'))):
+            with self.subTest(code=code):
+                self.setUp()
+                self.images[self.value['manager']]['Config']['Labels'][u.POOL_IMAGE_LABEL] = 'true'
+                # Interrupted after the stop, before the recheck: both writers are stopped.
+                with patch.object(u, 'open_rooms', side_effect=[(False, []), Interrupted()]), self.assertRaises(Interrupted):
+                    self.apply()
+                self.assertEqual(self.receipt()['update']['phase'], 'submitted')
+                self.assertFalse(any(self.containers[service]['State']['Running'] for service in u.SERVICES))
+                # The retry has no plain first check: the room is found after the
+                # stop and the previous release runs again, with the reason.
+                with patch.object(u, 'open_rooms', side_effect=[reply]) as rooms, patch.object(u, 'verify_running'), \
+                     self.assertRaisesRegex(u.Refusal, 'rolled_back') as caught:
+                    self.apply()
+                self.assertEqual((caught.exception.code, rooms.call_count), (code, 1))
+                self.assertTrue(all(self.containers[service]['State']['Running'] for service in u.SERVICES))
+                self.assertEqual(self.containers['pandbox']['Image'], image(101))
+                # Once the rooms are closed, the update goes through.
+                with patch.object(u, 'open_rooms', return_value=(False, [])), patch.object(u, 'verify_running'):
+                    self.assertEqual(self.apply(), 'updated')
+
+    def test_room_check_skips_the_managers_own_confirmation_sessions(self):
+        go = (Path(__file__).parent.parent / 'internal/session/environment_probe.go').read_text()
+        self.assertIn('const EnvironmentProbeOwner = "%s"' % u.PROBE_OWNER, go)
+        self.assertIn('owner_id:{$ne:"%s"}' % u.PROBE_OWNER, u.OPEN_ROOMS)
+
+    def test_open_rooms_count_sessions_and_sandboxes_but_not_login_or_system_containers(self):
+        def row(id, state='exited', role='', confirmation='', session='', unit=''):
+            return json.dumps(dict(id=id, state=state, role=role, confirmation=confirmation, session=session, unit=unit))
+        rows = [row('w', role='workspace'), row('s', role='service'), row('c', role='workspace', confirmation='true'),
+                row('l', 'running', role='login'), row('i', 'running', role='tool-installer'),
+                row('x', role='tool-installer'), row('a', 'running', role='tool-installer', session='auth-cleanup-1'),
+                row('u', 'running', unit='attempt'), row('v', unit='attempt')]
+        engine = SimpleNamespace(call=Mock(side_effect=['banner\ntrue\n', '\n'.join(rows)]))
+        self.assertEqual(u.open_rooms(engine, self.installation, 'mongo'), (True, ['w', 's', 'i', 'u']))
+        self.assertIn('label=io.pandbox.installation-id=' + 'a'*32, engine.call.call_args_list[1].args[0])
+        for reply in (['["room"]', ''], u.Refusal('exec failed')):
+            engine = SimpleNamespace(call=Mock(side_effect=reply))
+            with self.subTest(reply=reply), self.assertRaisesRegex(u.Refusal, 'could not be checked') as caught:
+                u.require_closed_rooms(engine, self.installation, 'mongo')
+            self.assertEqual(caught.exception.code, 'rooms_unconfirmed')
+
     def test_update_repeat_and_exact_scope(self):
         with patch.object(u,'verify_running'):
             self.assertEqual(self.apply(),'updated')
@@ -1804,6 +2500,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(socket.call_count, 2)
         self.assertEqual(self.receipt()['update']['phase'], 'committed')
 
+    @patch.object(u, 'mac_physical_cpus', lambda: '8')
     def test_desktop_rollback_checks_final_stopped_worker_without_start_or_exec(self):
         self.enable_desktop_binds()
         self.containers['tool-worker']['State'].update(Running=False, Status='exited')
@@ -1816,7 +2513,7 @@ class UpdateTests(unittest.TestCase):
                 proxy_reads.append(args)
                 return json.dumps({'ID': self.installation['engine_id']})
             result = original(args, **kwargs)
-            if args[0] == 'compose' and 'up' in args and any(arg.endswith('/generation.json') for arg in args):
+            if args[0] == 'compose' and 'up' in args and args not in self.engine.untagged_launches:
                 manager = self.containers['pandbox']
                 manager['State']['Restarting'] = True
                 manager['RestartCount'] = 3
@@ -1832,9 +2529,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(len(proxy_reads), 1)
         self.assertEqual(self.receipt()['update']['outcome'], 'rollback_verified')
         self.assertEqual(self.containers['tool-worker']['State']['Status'], 'created')
-        self.assertFalse(any('tool-worker' in args and 'up' in args and '--no-start' not in args
-                             and not any(arg.endswith('/generation.json') for arg in args)
-                             for args in self.engine.calls if args[0] == 'compose'))
+        self.assertFalse(any('tool-worker' in args and '--no-start' not in args
+                             for args in self.engine.untagged_launches))
 
     def test_desktop_submitted_crash_loop_can_roll_back_with_restarting_worker(self):
         self.enable_desktop_binds()
@@ -1905,22 +2601,28 @@ class UpdateTests(unittest.TestCase):
             recorded = u.capture(self.state, self.engine, overwrite=True, initial_install=True)
         self.assertEqual(recorded['baseline']['worker_mounts'][u.DOCKER_SOCKET], socket)
 
-    def test_buildkit_prefetch_preserves_the_candidate_floor(self):
-        clock = [1000.0]
+    def test_preflight_preserves_cutover_budget_without_inspecting_buildkit(self):
+        clock = [1012.0]
         self.engine.deadline = 1180.0
-
-        def prefetch(engine, platform):
-            self.assertEqual(platform, self.installation['platform'])
-            self.assertEqual(engine.deadline, 1060.0)
-            clock[0] += 12
 
         def smoke(*args):
             self.assertEqual(len(args), 5)
-            self.assertEqual(clock[0], 1012.0)
             clock[0] += 4
 
+        inspect = self.engine.inspect
+        call = self.engine.call
+
+        def inspect_without_buildkit(kind, reference):
+            self.assertNotEqual(reference, release.BUILDKIT_IMAGE)
+            return inspect(kind, reference)
+
+        def call_without_buildkit(args, **kwargs):
+            self.assertNotIn(release.BUILDKIT_IMAGE, args)
+            return call(args, **kwargs)
+
         with patch.object(u.time, 'monotonic', side_effect=lambda: clock[0]), \
-             patch.object(u, 'prepare_buildkit_image', side_effect=prefetch), \
+             patch.object(self.engine, 'inspect', side_effect=inspect_without_buildkit), \
+             patch.object(self.engine, 'call', side_effect=call_without_buildkit), \
              patch.object(u, 'probe_preflight', side_effect=smoke) as preflight:
             with self.assertRaises(u.Refusal) as caught:
                 self.apply()
@@ -1930,43 +2632,7 @@ class UpdateTests(unittest.TestCase):
         self.assertIsNone(u.deploy_hold(self.state))
         self.assertFalse(any(call[0] == 'compose' and 'stop' in call for call in self.engine.calls))
 
-    def test_unavailable_buildkit_refuses_before_cutover(self):
-        inspect = self.engine.inspect
-        call = self.engine.call
-
-        def missing(kind, reference):
-            if kind == 'image' and reference == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is missing')
-            return inspect(kind, reference)
-
-        def unavailable(args, **kwargs):
-            if args[:1] == ['pull'] and args[-1] == u.BUILDKIT_IMAGE:
-                raise u.CommandFailure('pinned BuildKit is unavailable')
-            return call(args, **kwargs)
-
-        with patch.object(self.engine, 'inspect', side_effect=missing), patch.object(self.engine, 'call', side_effect=unavailable) as calls:
-            with self.assertRaisesRegex(u.CommandFailure, 'pinned BuildKit is unavailable'):
-                self.apply()
-        self.assertTrue(any(args[0][-1] == u.BUILDKIT_IMAGE for args, _ in calls.call_args_list))
-        self.assertFalse(any(request[0] == 'compose' and 'stop' in request for request in self.engine.calls))
-        self.assertFalse((self.state / 'deployment.json').exists())
-
-    def test_buildkit_prefetch_pulls_missing_image_and_checks_its_identity(self):
-        matching = dict(Os='linux', Architecture='arm64', RepoDigests=[u.BUILDKIT_IMAGE])
-        engine = Mock()
-        engine.inspect.side_effect = [u.CommandFailure('pinned BuildKit is missing'), matching]
-        u.prepare_buildkit_image(engine, 'linux/arm64')
-        engine.call.assert_called_once_with(['pull', '--platform', 'linux/arm64', u.BUILDKIT_IMAGE], timeout=60)
-        self.assertEqual(engine.inspect.call_count, 2)
-        for mismatch in (dict(matching, Architecture='amd64'), dict(matching, RepoDigests=[])):
-            with self.subTest(mismatch=mismatch):
-                engine = Mock()
-                engine.inspect.return_value = mismatch
-                with self.assertRaisesRegex(u.Refusal, 'pinned BuildKit platform or digest mismatch'):
-                    u.prepare_buildkit_image(engine, 'linux/arm64')
-                engine.call.assert_not_called()
-
-    def test_worker_and_release_prefetch_use_the_same_buildkit_pin(self):
+    def test_legacy_drain_and_rollback_fixture_use_the_same_buildkit_pin(self):
         worker = Path(__file__).resolve().parents[1] / 'internal/tools/local_managed_builder.go'
         pins = re.findall(r'^\s*managedBuildkitImage\s*=\s*"([^"]+)"', worker.read_text(), re.MULTILINE)
         self.assertEqual(pins, [release.BUILDKIT_IMAGE])
@@ -2019,6 +2685,48 @@ class UpdateTests(unittest.TestCase):
         graph['volumes'] = {u.PROBE_VOLUME: dict(name='test-v1_' + u.PROBE_VOLUME, labels=labels)}
         return graph
 
+    def test_host_cpu_only_changes_the_launch_overlay(self):
+        self.preview.stop()
+        key = 'PANDBOX_MAC_PHYSICAL_CPUS'
+        candidate = dict(images={k:image(i) for i,k in enumerate(release.COMPONENTS)}, root='/candidate')
+        def call(args, **kwargs):
+            files = [Path(value) for flag, value in zip(args, args[1:]) if flag == '--file']
+            self.assertEqual(files[0], Path('/candidate/deploy/compose.yaml'))
+            if len(files) == 1:
+                return None
+            self.assertEqual(len(files), 2)
+            return json.loads(files[1].read_text())['services']
+        with patch.object(self.engine, 'call', side_effect=call), patch.dict(os.environ, {key: '99'}):
+            for cores in ('8', ''):
+                with patch.object(u, 'mac_physical_cpus', return_value=cores):
+                    for args in (['config', '--format', 'json'], ['stop', *u.SERVICES]):
+                        self.assertIsNone(u.compose(self.engine, self.settings, candidate, args))
+                    for generation in ('', 'new'):
+                        actual = u.compose(self.engine, self.settings, dict(candidate, cutover_generation=generation),
+                                           ['up', '-d', *u.SERVICES])
+                        expected = {}
+                        if cores:
+                            expected['environment'] = {key: cores}
+                        if generation:
+                            expected['labels'] = {u.CUTOVER_LABEL: generation}
+                        self.assertEqual(actual, {name: expected for name in u.SERVICES} if expected else None)
+
+    def test_host_cpu_observation_supersedes_old_and_ambient_values(self):
+        self.preview.stop()
+        key = 'PANDBOX_MAC_PHYSICAL_CPUS'
+        graph = self.probe_socket_graph()
+        self.containers['tool-worker']['Config']['Env'].append(key + '=4')
+        with patch.object(u, 'mac_physical_cpus', return_value='8'), patch.dict(os.environ, {key: '99'}):
+            env = u.compose_environment(self.settings, dict(images={k:image(i) for i,k in enumerate(release.COMPONENTS)}))
+            self.assertEqual(env[key], '8')
+            for service in u.SERVICES:
+                graph['services'][service]['environment'][key] = '8'
+            with patch.object(u, 'compose', return_value=json.dumps(graph)):
+                u.verify_compose(self.engine, self.installation, self.settings, {})
+            graph['services']['tool-worker']['environment'][key] = '99'
+            with patch.object(u, 'compose', return_value=json.dumps(graph)), self.assertRaisesRegex(u.Refusal, 'Mac CPU count'):
+                u.verify_compose(self.engine, self.installation, self.settings, {})
+
     def test_prepared_update_adds_probe_socket_to_historical_containers(self):
         self.preview.stop()
         original = u.compose
@@ -2031,6 +2739,9 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.receipt()['update']['phase'], 'committed')
         self.assertIn(['start', '--attach', 'c'*64], self.engine.calls)
         self.assertIn(['rm', '--force', 'c'*64], self.engine.calls)
+        smoke = next(args for args in self.engine.calls if args[0] == 'create')
+        self.assertIn(u.POOL_CHECK_ENV, smoke)
+        self.assertIn('PANDBOX_UPDATE_SLICE_CHECK=1', smoke)
         volume = self.probe_socket_graph()['volumes'][u.PROBE_VOLUME]
         self.assertEqual(self.volumes[volume['name']]['Labels'], dict(volume['labels'], **{
             'com.docker.compose.project': 'test-v1', 'com.docker.compose.volume': u.PROBE_VOLUME}))
@@ -2688,14 +3399,42 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.receipt()['rollback']['source_sha'],'b'*40)
         self.assertEqual(self.containers['pandbox']['Image'],image(1))
 
+    def run_update_cli(self, *extra):
+        report = self.state/'v1-deployment.json'
+        output, errors = io.StringIO(), io.StringIO()
+        args = ['prepared-update.py', '--update', '--state-dir', str(self.state),
+                '--component-manifest', str(self.root/'installer.env'), '--expected-project', '1',
+                '--expected-pipeline', '2', '--expected-sha', 'a'*40, '--diagnostics', str(report), *extra]
+        status = 0
+        with patch.object(sys, 'argv', args), patch.object(u, 'REPORT', None), \
+             patch.object(u, 'stored_engine', return_value=self.engine), \
+             patch.object(u, 'operation_locks', return_value=contextlib.nullcontext()), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            try:
+                u.cli()
+            except SystemExit as error:
+                status = error.code
+        message = json.loads(output.getvalue() or errors.getvalue())
+        return status, message, json.loads(report.read_text())['events'][-1]
+
     def test_newer_confirmed_pipeline_blocks_old_button(self):
-        with patch.object(u,'verify_running'): self.apply()
-        receipt=self.receipt();receipt['current']['pipeline_id']=3
-        provenance=Path(receipt['current']['root'])/'release.json'
-        value=json.loads(provenance.read_text());value['pipeline_id']=3
-        provenance.write_text(json.dumps(value))
-        release.atomic_json(self.state/'deployment.json',receipt)
-        with self.assertRaisesRegex(u.Refusal,'outdated pipeline'): self.apply()
+        self.write_bundle(pipeline=3)
+        with patch.object(u, 'verify_running'):
+            self.assertEqual(u.update(self.state, self.engine, self.root, '1', '3', 'a'*40), 'updated')
+        before = (self.state/'deployment.json').read_bytes()
+        self.assertEqual(self.receipt()['current']['pipeline_id'], 3)
+        self.write_bundle()
+        status, message, event = self.run_update_cli('--skip-outdated')
+        self.assertEqual((status, message), (11, {'status': 'skipped', 'reason': 'outdated_pipeline'}))
+        self.assertEqual((event['outcome'], event['reason']), ('skipped', 'outdated_pipeline'))
+        status, message, _ = self.run_update_cli()
+        self.assertEqual((status, message['reason']), (1, 'outdated_pipeline'))
+        self.assertEqual((self.state/'deployment.json').read_bytes(), before)
+
+    def test_automatic_deploy_still_fails_for_genuine_refusals(self):
+        with patch.object(u, 'verify', side_effect=u.Refusal('manifest verification failed')):
+            status, message, event = self.run_update_cli('--skip-outdated')
+        self.assertEqual((status, message['status'], event['outcome']), (1, 'failed', 'failed'))
 
     def test_completed_intent_does_not_block_next_candidate(self):
         with patch.object(u,'verify_running'): self.apply()
@@ -2801,6 +3540,17 @@ class IncompatibleRollback(unittest.TestCase):
     # preflight refuses the marker: produced by that tree's own logger with
     # the wrapping of its run.go (Initialize, then the deferred Join).
     REFUSAL = (Path(__file__).parent/'testdata'/'previous-manager-incompatible-storage.jsonl').read_text()
+
+    def test_storage_refusal_accepts_current_packed_cause_and_previous_logs(self):
+        manager = {'Id': 'previous-manager'}
+        entry = {'reason_code': 'manager_run_failed'}
+        self.manager_logs = self.REFUSAL
+        self.assertTrue(u.refused_storage(self.engine, manager))
+        for value in ('{"causes":[{"error_type":"*mongodb.IncompatibleStorageError"}]}',
+                      '{"causes":[null,{"error_type":"*mongo.CommandError"}]}', 'broken'):
+            with self.subTest(value=value):
+                self.manager_logs = json.dumps(dict(entry, cause_chain=value))
+                self.assertEqual(u.refused_storage(self.engine, manager), 'IncompatibleStorageError' in value)
 
     def apply(self, pipeline='2', sha='a'*40):
         return u.update(self.state, self.engine, self.root, '1', pipeline, sha)

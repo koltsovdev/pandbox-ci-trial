@@ -147,7 +147,7 @@ func TestUnknownInputSettlesFromTerminalConversationKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := w.sendRoomInput(r, commandTarget{source, link, generation}, request, "the agent"); err != nil || attempts != 3 {
+			if err := w.sendRoomInput(t.Context(), r, commandTarget{source, link, generation}, request, "the agent"); err != nil || attempts != 3 {
 				t.Fatalf("terminal key result: %v (%d attempts)", err, attempts)
 			}
 			if got := inboundReceive(t, f.notices); !strings.Contains(got, "has not confirmed") {

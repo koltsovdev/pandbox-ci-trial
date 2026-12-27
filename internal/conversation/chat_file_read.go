@@ -26,6 +26,7 @@ var errChatFileStaleProcess = errors.New("the execution is no longer the current
 // MCP. The sandbox and its incarnation come from the authorized execution.
 type chatFileSource struct {
 	ownerID, sessionID, incarnation, relative string
+	copyName                                  string // set: read this saved copy instead
 }
 
 type checkedChatFile struct {
@@ -67,9 +68,9 @@ func (s *Service) chatFileExecution(ctx context.Context, ownerID, sessionID, exe
 // checkChatFile is used for both admission and delivery. Upload may only use
 // these bytes after verifying the recorded size and digest.
 func (s *Service) checkChatFile(ctx context.Context, source chatFileSource, limit int64) (checkedChatFile, error) {
-	reader, _ := s.chatFileDependencies()
-	if reader == nil {
-		return checkedChatFile{}, errors.New("the workspace file reader is unavailable")
+	files, _ := s.chatFileDependencies()
+	if files == nil {
+		return checkedChatFile{}, errors.New("the workspace files are unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, chatFileReadTimeout)
 	defer cancel()
@@ -85,7 +86,13 @@ func (s *Service) checkChatFile(ctx context.Context, source chatFileSource, limi
 	if limit <= 0 || limit > session.MaxUploadBytes {
 		limit = session.MaxUploadBytes
 	}
-	data, err := reader.ReadWorkspaceFile(ctx, source.ownerID, source.sessionID, source.incarnation, source.relative, limit)
+	var data []byte
+	var err error
+	if source.copyName != "" {
+		data, err = files.ReadFile(ctx, source.ownerID, source.sessionID, source.copyName)
+	} else {
+		data, err = files.ReadWorkspaceFile(ctx, source.ownerID, source.sessionID, source.incarnation, source.relative, limit)
+	}
 	if err != nil {
 		return checkedChatFile{}, err
 	}

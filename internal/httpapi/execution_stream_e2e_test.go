@@ -75,7 +75,7 @@ func executionStreamRecoveryE2E(t *testing.T, ctx context.Context, baseURL, toke
 	}
 	decodeResponse(t, seed, &seeded)
 	waitExecutionStatus(t, ctx, baseURL, token, seeded.Execution.ID, execution.StateRunning)
-	readQuotaSeedE2E(t, ctx, baseURL, token, seeded.Execution.ID)
+	readQuotaSeedE2E(t, ctx, baseURL, token, seeded.Execution.ID, true)
 	stalledTransport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 		connection, err := (&net.Dialer{}).DialContext(ctx, network, address)
 		if err == nil {
@@ -105,7 +105,8 @@ func executionStreamRecoveryE2E(t *testing.T, ctx context.Context, baseURL, toke
 	}
 	// Read the same retained history while the first client is stalled. Keep
 	// eviction behind this barrier so it cannot remove the backpressure fixture.
-	readQuotaSeedE2E(t, ctx, baseURL, token, seeded.Execution.ID)
+	// The second reader must complete on its first attachment.
+	readQuotaSeedE2E(t, ctx, baseURL, token, seeded.Execution.ID, false)
 	select {
 	case <-stalledDone:
 	case <-time.After(8 * time.Second):
@@ -552,47 +553,68 @@ func assertRecoveredExecutionCursorsE2E(t *testing.T, stream []byte, id string, 
 }
 
 // Verify a bounded seed without retaining its payload or printing it in CI.
-func readQuotaSeedE2E(t *testing.T, parent context.Context, baseURL, token, id string) {
+func readQuotaSeedE2E(t *testing.T, parent context.Context, baseURL, token, id string, allowResume bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	response := executionStreamResponseE2E(t, ctx, baseURL, token, id, 0)
-	defer response.Body.Close()
-	scanner := bufio.NewScanner(response.Body)
-	scanner.Buffer(make([]byte, 64<<10), 256<<10)
-	kind := ""
 	var cursor uint64
 	total := 0
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "event: ") {
-			kind = strings.TrimPrefix(line, "event: ")
+	resumes := 0
+	read := func() bool {
+		response := executionStreamResponseE2E(t, ctx, baseURL, token, id, cursor)
+		defer response.Body.Close()
+		scanner := bufio.NewScanner(response.Body)
+		scanner.Buffer(make([]byte, 64<<10), 256<<10)
+		kind := ""
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "event: ") {
+				kind = strings.TrimPrefix(line, "event: ")
+			}
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := []byte(strings.TrimPrefix(line, "data: "))
+			switch kind {
+			case "gap", "terminal":
+				t.Fatalf("quota seed was not fully retained and active: %s (resumes=%d)", kind, resumes)
+			case "error":
+				var failure execution.StreamError
+				if err := json.Unmarshal(payload, &failure); err != nil {
+					t.Fatalf("decode quota seed stream error (resumes=%d): %v", resumes, err)
+				}
+				if !allowResume || !failure.Retryable || failure.ID != id {
+					t.Fatalf("quota seed stream failed: code=%s retryable=%t execution=%s resumes=%d", failure.Code, failure.Retryable, failure.ID, resumes)
+				}
+				// A detached reader can replay retained output from its last verified cursor.
+				return false
+			case "output":
+				var event execution.Event
+				if err := json.Unmarshal(payload, &event); err != nil {
+					t.Fatalf("decode quota seed output (resumes=%d): %v", resumes, err)
+				}
+				data, err := base64.StdEncoding.DecodeString(event.Data)
+				if err != nil || event.Sequence != cursor+1 || bytes.Count(data, []byte{'q'}) != len(data) {
+					t.Fatalf("quota seed changed: cursor=%d expected=%d decode=%v resumes=%d", event.Sequence, cursor+1, err, resumes)
+				}
+				cursor = event.Sequence
+				total += len(data)
+				if total > 3<<20 {
+					t.Fatalf("quota seed exceeded its deterministic bound: bytes=%d resumes=%d", total, resumes)
+				}
+				if total == 3<<20 {
+					return true
+				}
+			}
 		}
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		if kind == "gap" || kind == "error" || kind == "terminal" {
-			t.Fatalf("quota seed was not fully retained and active: %s", kind)
-		}
-		if kind != "output" {
-			continue
-		}
-		var event execution.Event
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
-			t.Fatal(err)
-		}
-		data, err := base64.StdEncoding.DecodeString(event.Data)
-		if err != nil || event.Sequence != cursor+1 || bytes.Count(data, []byte{'q'}) != len(data) {
-			t.Fatalf("quota seed changed: cursor=%d expected=%d decode=%v", event.Sequence, cursor+1, err)
-		}
-		cursor = event.Sequence
-		total += len(data)
-		if total > 3<<20 {
-			t.Fatalf("quota seed exceeded its deterministic bound: %d", total)
-		}
-		if total == 3<<20 {
-			return
-		}
+		t.Fatalf("quota seed incomplete: bytes=%d resumes=%d error=%v", total, resumes, scanner.Err())
+		return false
 	}
-	t.Fatalf("quota seed incomplete: bytes=%d error=%v", total, scanner.Err())
+	for !read() {
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("quota seed incomplete: bytes=%d resumes=%d error=%v", total, resumes, err)
+		}
+		resumes++
+		t.Logf("quota seed stream resuming: cursor=%d resumes=%d", cursor, resumes)
+	}
 }

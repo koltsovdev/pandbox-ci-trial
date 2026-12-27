@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -28,6 +29,7 @@ type sessionAPI struct {
 func (api sessionAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/sessions", api.authorize("sessions:read", api.list))
 	mux.HandleFunc("POST /v1/sessions", api.authorize("sessions:write", api.create))
+	mux.HandleFunc("POST /v1/sessions/resolve-creation", api.authorize("sessions:write", api.resolveCreation))
 	mux.HandleFunc("GET /v1/sessions/{id}", api.authorize("sessions:read", api.get))
 	mux.HandleFunc("PATCH /v1/sessions/{id}", api.authorize("sessions:write", api.updateSession))
 	mux.HandleFunc("GET /v1/instance", api.authorize("sessions:read", api.instance))
@@ -169,6 +171,29 @@ func (api sessionAPI) delete(w http.ResponseWriter, r *http.Request, ownerID str
 
 type sessionHandler func(http.ResponseWriter, *http.Request, string)
 
+type requestAuthKindKey struct{}
+
+const (
+	authBrowser = "browser_cookie"
+	authService = "service_bearer"
+)
+
+func requestAuthKind(ctx context.Context) string {
+	kind, _ := ctx.Value(requestAuthKindKey{}).(string)
+	return kind
+}
+
+func sandboxCreationOrigin(ctx context.Context) session.CreationOrigin {
+	switch requestAuthKind(ctx) {
+	case authBrowser:
+		return session.CreationOriginWeb
+	case authService:
+		return session.CreationOriginAPI
+	default:
+		return ""
+	}
+}
+
 func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if authorization := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authorization, "Bearer ") {
@@ -180,7 +205,7 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "Valid service credentials are required")
 				return
 			}
-			next(w, r.WithContext(context.WithValue(r.Context(), repositoryAuthKindKey{}, repositoryService)), "owner")
+			next(w, r.WithContext(context.WithValue(r.Context(), requestAuthKindKey{}, authService)), "owner")
 			return
 		}
 		principal, err := api.auth.service.AuthenticatePrincipal(r.Context(), r)
@@ -194,8 +219,16 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 		}
 		requestCtx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
-		next(w, r.WithContext(context.WithValue(requestCtx, repositoryAuthKindKey{}, repositoryBrowser)), principal.Owner.ID)
+		next(w, r.WithContext(context.WithValue(requestCtx, requestAuthKindKey{}, authBrowser)), principal.Owner.ID)
 	}
+}
+
+func (api sessionAPI) writeOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if requestAuthKind(r.Context()) == authService || api.auth.validOrigin(r) {
+		return true
+	}
+	writeAPIError(w, http.StatusForbidden, "origin_forbidden", "Request origin is not trusted")
+	return false
 }
 
 func (api sessionAPI) list(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -225,7 +258,7 @@ func (api sessionAPI) get(w http.ResponseWriter, r *http.Request, ownerID string
 	writeJSON(w, http.StatusOK, map[string]any{"session": record})
 }
 
-func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+func readSessionCreation(w http.ResponseWriter, r *http.Request, ownerID string) (session.CreateRequest, bool) {
 	var input struct {
 		ProfileID       string                         `json:"profile_id"`
 		ProfileRevision int64                          `json:"profile_revision"`
@@ -244,9 +277,45 @@ func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID str
 		ExcludeFromRecentRepositories bool              `json:"exclude_from_recent_repositories"`
 	}
 	if !decodeJSON(w, r, &input) {
+		return session.CreateRequest{}, false
+	}
+	return session.CreateRequest{TaskDescription: input.TaskDescription, OwnerID: ownerID, RepositoryID: input.RepositoryID, Checkout: input.Checkout, RepositoryOrigin: input.RepositoryOrigin, ExcludeFromRecentRepositories: input.ExcludeFromRecentRepositories, Capabilities: input.Capabilities, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")), InitialTerminal: input.InitialTerminal, ProfileID: input.ProfileID, ProfileRevision: input.ProfileRevision, ReleaseID: input.ReleaseID, AgentFullAccess: input.AgentFullAccess, LaunchMode: input.LaunchMode, AgentSelection: input.AgentSelection, RecapEnabled: input.RecapEnabled, CreationOrigin: sandboxCreationOrigin(r.Context())}, true
+}
+
+func (api sessionAPI) resolveCreation(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
-	record, err := api.service.Create(r.Context(), session.CreateRequest{TaskDescription: input.TaskDescription, OwnerID: ownerID, RepositoryID: input.RepositoryID, Checkout: input.Checkout, RepositoryOrigin: input.RepositoryOrigin, ExcludeFromRecentRepositories: input.ExcludeFromRecentRepositories, Capabilities: input.Capabilities, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")), InitialTerminal: input.InitialTerminal, ProfileID: input.ProfileID, ProfileRevision: input.ProfileRevision, ReleaseID: input.ReleaseID, AgentFullAccess: input.AgentFullAccess, LaunchMode: input.LaunchMode, AgentSelection: input.AgentSelection, RecapEnabled: input.RecapEnabled})
+	input, ok := readSessionCreation(w, r, ownerID)
+	if !ok {
+		return
+	}
+	record, err := api.service.ResolveCreation(r.Context(), input)
+	outcome, reason := "accepted", ""
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"outcome": outcome, "session": record})
+	case errors.Is(err, session.ErrCreationNotAdmitted):
+		outcome = "not_admitted"
+		writeJSON(w, http.StatusOK, map[string]string{"outcome": outcome})
+	case errors.Is(err, session.ErrInvalidInput):
+		outcome, reason = "rejected", "invalid_request"
+		writeAPIError(w, http.StatusBadRequest, reason, "Session request is invalid")
+	default:
+		outcome, reason = "unknown", "creation_resolution_unavailable"
+		writeAPIError(w, http.StatusServiceUnavailable, reason, "Repeat resolution with the original key and request")
+	}
+	if logger, ok := r.Context().Value(loggerContextKey{}).(*slog.Logger); ok {
+		logger.Info("Session creation resolution", "event", "session_creation_resolution", "operation", "resolve_creation", "outcome", outcome, "reason_code", reason)
+	}
+}
+
+func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+	input, ok := readSessionCreation(w, r, ownerID)
+	if !ok {
+		return
+	}
+	record, err := api.service.Create(r.Context(), input)
 	if err != nil {
 		writeSessionCreateError(w, r, err)
 		return
@@ -307,6 +376,10 @@ func sessionCreateErrorStatus(err error) int {
 // writeSessionCreateError maps sandbox creation failures; pair creation
 // reuses it so both APIs report the same codes.
 func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, session.ErrCreationNotAdmitted) {
+		writeAPIError(w, http.StatusConflict, "creation_not_admitted", "This creation key was permanently closed")
+		return
+	}
 	if writeUnsupportedSelection(w, err) {
 		return
 	}

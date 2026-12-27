@@ -3698,7 +3698,7 @@ test('Claude compact notices are bounded per execution while context still updat
  assert.equal(warnings.filter(([message])=>message==='Claude compact notices limited').length,1);
 });
 
-async function guideHarness(t) {
+async function guideHarness(t, environment = {}) {
  const root=await mkdtemp(join(tmpdir(),'pandbox-guide-'));
  // CI has a read-only home and no filesystem override capabilities. Map only
  // the helper's trusted root into this disposable, payload-writable fixture.
@@ -3712,7 +3712,7 @@ async function guideHarness(t) {
   await rm(root,{recursive:true,force:true});
  });
  const profile=testProcessProfile();
- profile.environment={CODEX_HOME:join(profile.home,'codex'),CLAUDE_CONFIG_DIR:join(profile.home,'claude')};
+ profile.environment={CODEX_HOME:join(profile.home,'codex'),CLAUDE_CONFIG_DIR:join(profile.home,'claude'),...environment};
  const harness=await startHarness({processProfile:profile,fileHelperPath,supervisorPath:join(packageRoot,'test/fake-supervisor.mjs'),environmentContextDir:join(root,'public'),spawnFileHelper:(path,args,options)=>{
   assert.equal(args[0],'agent-guide');
   const mapped=[...args],index=mapped.indexOf('-root');assert.equal(mapped[index+1],profile.home);mapped[index+1]=root;
@@ -3722,6 +3722,18 @@ async function guideHarness(t) {
  const client=await connect(harness);t.after(()=>client.close());
  return {...harness,root,destinations,payload,readInstructions,resetInstructions,client};
 }
+
+test('project context accepts the browser from the frozen process profile', async t => {
+ const unitBrowsers = `/opt/pandbox/environment/units/${'a'.repeat(64)}/browsers`;
+ const {client, stateDir} = await guideHarness(t, {PLAYWRIGHT_BROWSERS_PATH:unitBrowsers});
+ const context={version:1,revision:1,sandbox_id:'session-test',installation_id:'installation-test',workspace:'/workspace/repo',tools:[],services:[],preparation:{state:'succeeded'}};
+ await client.request({type:'environment.context',context:{...context,browser_path:unitBrowsers}});
+ const otherBrowsers = `/opt/pandbox/environment/units/${'b'.repeat(64)}/browsers`;
+ await assert.rejects(client.request({type:'environment.context',context:{...context,revision:2,browser_path:otherBrowsers}}),
+   {code:'environment_context_invalid'});
+ const published = JSON.parse(await readFile(join(stateDir,'environment-context.json'),'utf8'));
+ assert.equal(published.browser_path, unitBrowsers);
+});
 
 test('environment guides reach both agents on context delivery and every terminal/headless launch', {timeout:30000}, async t => {
  const {destinations,readInstructions,resetInstructions,client,...harness}=await guideHarness(t);

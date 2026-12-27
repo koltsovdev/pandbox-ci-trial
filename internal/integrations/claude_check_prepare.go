@@ -3,26 +3,28 @@ package integrations
 import (
 	"context"
 	"errors"
-	"github.com/koltsovdev/pandbox/internal/environment"
-	"github.com/koltsovdev/pandbox/internal/session"
 	"log/slog"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/session"
 )
 
 func (s *Service) prepareClaudeCheck(ctx context.Context, owner string, check *claudeCheck) (session.Record, string) {
 	var reason string
-	profile, err := s.claudeCheckRepository.EnvironmentProfile(ctx, owner, environment.DefaultProfileID)
+	profile, err := s.claudeCheckRepository.EnvironmentProfileForAdmission(ctx, owner, environment.DefaultProfileID)
 	if err != nil {
 		reason = "default_unavailable"
 		return session.Record{}, reason
 	}
-	if !profile.ReadyForCreate(time.Now()) {
+	admission := profile.DecideAdmission(time.Now())
+	if admission.State != environment.AdmissionAdmitted {
 		reason = "default_preparing"
 		return session.Record{}, reason
 	}
 	// No agent selection/terminal intent: ordinary empty workspace admission
 	// deliberately bypasses the launch gate for a previously rejected token.
-	sandbox, err := s.claudeCheckSessions.Create(ctx, session.CreateRequest{OwnerID: owner, ProfileID: profile.ID, ProfileRevision: profile.Revision, ReleaseID: profile.Ready.ReleaseID(), IdempotencyKey: check.ID, TaskDescription: "Проверка подключения Claude", LaunchMode: session.LaunchHeadless})
+	sandbox, err := s.claudeCheckSessions.Create(ctx, session.CreateRequest{OwnerID: owner, ProfileID: profile.ID, ProfileRevision: profile.Revision, ReleaseID: admission.ReleaseID, IdempotencyKey: check.ID, TaskDescription: "Проверка подключения Claude", LaunchMode: session.LaunchHeadless})
 	if sandbox.ID != "" {
 		s.claudeLog(ctx, owner, "prepare", "created", check.Revision, check.ID, err, slog.String("sandbox_id", sandbox.ID))
 		check.SessionID = sandbox.ID

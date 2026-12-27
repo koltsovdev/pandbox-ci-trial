@@ -24,6 +24,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/integrationicons"
 	"github.com/koltsovdev/pandbox/internal/integrations"
 	"github.com/koltsovdev/pandbox/internal/observability"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 	"github.com/koltsovdev/pandbox/internal/openai"
 	"github.com/koltsovdev/pandbox/internal/resources"
 	"github.com/koltsovdev/pandbox/internal/session"
@@ -65,6 +66,7 @@ type HandlerConfig struct {
 	OutputStorage          OutputStoragePolicy
 	ConversationHistory    ConversationHistory
 	TimeZoneSettings       TimeZoneSettingsStore
+	GitIdentitySettings    GitIdentitySettingsStore
 	WorkspaceLimits        WorkspaceLimitsService
 	RecapDefaults          RecapDefaultsStore
 	ThemeSettings          ThemeSettingsStore
@@ -83,7 +85,9 @@ type HandlerConfig struct {
 	// browser voice transcription; either nil disables both routes.
 	Credentials *credentials.Service
 	OpenAI      *openai.Client
-	Tools       interface {
+	// VoiceAdmission is shared with the chat bots; nil gives the web its own.
+	VoiceAdmission *openai.Admission
+	Tools          interface {
 		Catalog(context.Context, string) ([]tools.PublicTool, error)
 		Search(context.Context, string, string, int, int) (tools.SearchResult, error)
 	}
@@ -97,6 +101,9 @@ type HandlerConfig struct {
 	CookieSecure bool
 	PublicOrigin string
 	Logger       *slog.Logger
+	// FeedOpens is optional; nil keeps feed opening timing off in the browser
+	// and discards any sample a browser sends.
+	FeedOpens feedopen.Sink
 }
 
 type DependencyChecker interface {
@@ -139,7 +146,7 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
 	if cfg.Auth != nil {
-		authEndpoints := authAPI{service: cfg.Auth, cookieSecure: cfg.CookieSecure, publicOrigin: cfg.PublicOrigin, limiter: newAttemptLimiter()}
+		authEndpoints := authAPI{service: cfg.Auth, cookieSecure: cfg.CookieSecure, publicOrigin: cfg.PublicOrigin, limiter: newAttemptLimiter(), feedOpens: cfg.FeedOpens}
 		authEndpoints.register(mux)
 		if cfg.Mattermost != nil {
 			mattermostAPI{service: cfg.Mattermost, auth: authEndpoints}.register(mux)
@@ -156,6 +163,9 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 		}
 		if cfg.TimeZoneSettings != nil {
 			timeZoneAPI{store: cfg.TimeZoneSettings, auth: authEndpoints}.register(mux)
+		}
+		if cfg.GitIdentitySettings != nil {
+			gitIdentityAPI{store: cfg.GitIdentitySettings, auth: authEndpoints}.register(mux)
 		}
 		if cfg.WorkspaceLimits != nil {
 			workspaceLimitsAPI{service: cfg.WorkspaceLimits, auth: authEndpoints}.register(mux)
@@ -184,14 +194,18 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 			if cfg.Workspace != nil {
 				invalidate = cfg.Workspace.Invalidate
 			}
-			apiConnectionAPI{service: cfg.APIConnections, profiles: profiles, auth: authEndpoints, invalidate: invalidate}.register(mux)
+			apiConnectionAPI{service: cfg.APIConnections, profiles: profiles, profileView: profileAPI{store: cfg.Profiles, catalogConfig: cfg.ProfileCatalog}, auth: authEndpoints, invalidate: invalidate}.register(mux)
 		}
 		if cfg.Integrations != nil {
 			integrationAPI{service: cfg.Integrations, auth: authEndpoints}.register(mux)
 			agentAPI{status: cfg.Integrations.Status, sessions: sessionAPI{auth: authEndpoints}}.register(mux)
 		}
 		if cfg.Credentials != nil && cfg.OpenAI != nil {
-			voiceAPI{auth: authEndpoints, credentials: cfg.Credentials, openai: cfg.OpenAI, slots: newVoiceSlots(maxGlobalVoiceJobs)}.register(mux)
+			admission := cfg.VoiceAdmission
+			if admission == nil {
+				admission = openai.NewAdmission(openai.MaxConcurrentTranscriptions)
+			}
+			voiceAPI{auth: authEndpoints, credentials: cfg.Credentials, openai: cfg.OpenAI, slots: admission}.register(mux)
 		}
 		if cfg.Resources != nil {
 			resourceAPI{service: cfg.Resources, sessions: sessionAPI{auth: authEndpoints, lifecycleCtx: cfg.LifecycleContext}}.register(mux)

@@ -102,3 +102,9 @@ func (s *Service) HoldSessionForConversation(ctx context.Context, ownerID, sessi
 	}
 	return release, false, nil
 }
+
+// HoldSessionForChatUnlink serializes removing a link against Close and a
+// link insert. Detaching a chat is allowed while its sandbox is closing.
+func (s *Service) HoldSessionForChatUnlink(ctx context.Context, ownerID, sessionID string) (func(), error) {
+	return s.acquireWorkspaceOperation(ctx, ownerID, sessionID)
+}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -28,6 +30,10 @@ type SendRequest struct {
 	To             Role
 	Text           string
 	Delivery       string
+	FromWeb        bool
+	// ClientRef is the client's reference for this send (client_ref.go);
+	// empty when the client sent none.
+	ClientRef string
 	// Attachments are the names of uploaded files, in order;
 	// normalize makes them as the upload does.
 	Attachments []string
@@ -42,7 +48,7 @@ func (request *SendRequest) normalize() error {
 	}
 	names, valid := attachmentNames(request.Attachments)
 	if !valid || !request.To.Valid() || (request.Delivery != DeliverySteer && request.Delivery != DeliveryInterrupt) || !userContent(request.Text, names) ||
-		request.IdempotencyKey == "" || len(request.IdempotencyKey) > maxKeyLength {
+		request.IdempotencyKey == "" || len(request.IdempotencyKey) > maxKeyLength || !validClientRef(request.ClientRef, request.IdempotencyKey) {
 		return ErrInvalidInput
 	}
 	request.Attachments = names
@@ -60,35 +66,84 @@ func userContent(text string, attachments []string) bool {
 // process gets it later, one message at a time (pump). A repeated key
 // answers the message it made, in its current state, before any state
 // check.
+//
+// Every attempt that reaches the conversation is measured and logged once
+// (admission_timing.go).
 func (s *Service) SendMessage(ctx context.Context, request SendRequest) (Message, error) {
 	if err := request.normalize(); err != nil {
 		return Message{}, err
 	}
-	fingerprint := messageFingerprint(request.To, request.Delivery, request.Text, request.Attachments)
-	p, err := s.load(ctx, request.OwnerID, request.ConversationID)
+	timing := newAdmissionTiming(time.Now())
+	fingerprint := withClientRef(messageFingerprint(request.To, request.Delivery, request.Text, request.Attachments), request.ClientRef)
+	loading := time.Now()
+	p, err := s.loadConversation(ctx, request.OwnerID, request.ConversationID, false, timing)
+	if timing.load == 0 {
+		timing.load = since(loading) // read from the store: no runner queue
+	}
 	if err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			s.logAdmission(request.ConversationID, timing, err, true)
+		}
 		return Message{}, err
 	}
 	if p.ServiceControlled {
+		s.logAdmission(p.ID, timing, ErrUnavailable, true)
 		return Message{}, ErrUnavailable
 	}
 	if p.Status.Terminal() {
-		if m, found, err := s.replayStoredKey(ctx, p, request.IdempotencyKey, fingerprint); err != nil || found {
-			return m, err
+		timing.kind = admissionTerminal
+		lookup := time.Now()
+		m, found, err := s.replayStoredKey(ctx, p, request.IdempotencyKey, fingerprint)
+		timing.keyLookup = since(lookup)
+		if err == nil && !found {
+			err = ErrStopped
 		}
-		return Message{}, ErrStopped
+		timing.messageID = m.ID
+		s.logAdmission(p.ID, timing, err, true)
+		return m, err
 	}
 	r, err := s.liveRunner(p.ID)
 	if err != nil {
+		s.logAdmission(p.ID, timing, err, true)
 		return Message{}, err
 	}
-	var m Message
+	// The command hands its message over a channel: a caller that stopped
+	// waiting never reads what the runner may still be writing.
+	answer := make(chan Message, 1)
+	var started atomic.Bool
+	timing.posted = time.Now()
 	err = r.call(ctx, func() error {
-		var sendErr error
-		m, sendErr = r.sendMessage(request, fingerprint)
+		// From here the runner owns timing; the record is written here, also
+		// for a command that runs after its caller gave up.
+		started.Store(true)
+		timing.sendQueue = since(timing.posted)
+		r.admission = timing
+		m, sendErr := r.sendMessage(request, fingerprint)
+		r.admission = nil
+		if m.ID != "" {
+			timing.messageID = m.ID
+		}
+		s.logAdmission(p.ID, timing, sendErr, ctx.Err() == nil)
+		answer <- m
 		return sendErr
 	})
-	return m, err
+	if !commandAnswered(err) {
+		if !started.Load() {
+			// The command had not run: its caller left, or the runner ended
+			// first. Only what the caller measured is known here. A command
+			// that runs after its caller left writes a second, late record
+			// (caller_waiting=false).
+			gone := ctx.Err() != nil
+			kind := admissionRunnerStopped
+			if gone {
+				kind = admissionCallerTimeout
+			}
+			unrun := &admissionTiming{start: timing.start, loadQueue: timing.loadQueue, load: timing.load, kind: kind}
+			s.logAdmission(p.ID, unrun, err, !gone)
+		}
+		return Message{}, err
+	}
+	return <-answer, err
 }
 
 // Message returns one message in its current, stored state: the stored
