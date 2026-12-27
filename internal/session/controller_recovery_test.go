@@ -255,7 +255,7 @@ func readyRecoveryRecord(now time.Time) Record {
 	l.ResourcesRecoveredGeneration = 1
 	first := now.Add(-time.Hour)
 	// The fields a stored session document has (the store's validator).
-	identity, slot, _ := AssignDisplayIdentity(nil, nil)
+	identity, slot, _ := AssignDisplayIdentity(nil, nil, DefaultSandboxLimit, DefaultNameSet, firstName)
 	return Record{DisplayIdentity: &identity, NamespaceSlot: &slot, ID: recoverySession, OwnerID: "owner", Capabilities: []string{}, IdempotencyKey: recoverySession, RequestFingerprint: strings.Repeat("a", 64), SandboxImage: "image-id",
 		CreatedAt: now.Add(-time.Hour).Truncate(time.Millisecond), UpdatedAt: now.Add(-time.Hour).Truncate(time.Millisecond),
 		ContainerID: "workspace", Status: StateReady, RuntimeReachable: true, FirstReadyAt: &first,
@@ -1455,5 +1455,21 @@ func TestEarlierFailureWithAStoppedContainerBeginsRecoveryAtOnce(t *testing.T) {
 	}
 	if got := h.drive(recovered); !recovered(got) || h.runtime.starts != 1 {
 		t.Fatalf("not recovered: %+v", got.Lifecycle.Recovery)
+	}
+}
+
+func TestClassifyRetainedStopsOnBlockedResourcePool(t *testing.T) {
+	blocked := &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomeNotDispatched, Reason: "resource_pool_parent_stopped", Cause: appRuntime.ErrResourcePoolBlocked}
+	for _, service := range []bool{false, true} {
+		if reason, message := classifyRetained(fmt.Errorf("start retained workspace: %w", blocked), service); reason != RecoveryStartFailed || !strings.Contains(message, "resource limit") {
+			t.Fatalf("service=%v: %q %q", service, reason, message)
+		}
+	}
+	outside := &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomeRejected, Reason: "resource_pool_sandbox_outside_pool", Cause: appRuntime.ErrSandboxOutsidePool}
+	if reason, _ := classifyRetained(outside, false); reason != RecoveryIdentityMismatch {
+		t.Fatalf("sandbox outside the pool: %q", reason)
+	}
+	if reason, _ := classifyRetained(errors.New("temporary"), false); reason != "" {
+		t.Fatalf("temporary error stopped recovery: %q", reason)
 	}
 }

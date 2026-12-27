@@ -1,20 +1,12 @@
 import type { HistoryEvent } from "./types";
+import type { HistorySource } from "./messageFilterCategories";
 
-export const historySources = {
-  primary: "Primary",
-  peer: "Peer",
-  input: "Owner or API client",
-  tools: "Tool calls",
-  peers: "Messages between peers",
-  sandbox: "Messages between sandboxes",
-  system: "System notices",
-} as const;
-
-export type HistorySource = keyof typeof historySources;
-
-// Feed filters list the sources in this order; peer sources exist only in pairs.
-export const historySourceOrder = Object.keys(historySources) as HistorySource[];
-export const pairHistorySources: ReadonlySet<HistorySource> = new Set(["peer", "peers"]);
+export function feedAgentLabel(role: "primary" | "peer", pair: boolean, name: string | undefined, agents: ReadonlyMap<string, string>) {
+  const slot = role === "primary" ? "Primary" : "Peer";
+  if (!name) return pair || role === "peer" ? `${slot} agent` : "Agent";
+  const other = agents.get(role === "primary" ? "peer" : "primary");
+  return pair && other === name ? `${name} (${slot})` : name;
+}
 
 export type HistoryRow = {
   key: string;
@@ -37,6 +29,10 @@ export function objectField(data: HistoryEvent["data"], key: string): Record<str
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+export function questionNumber(data: HistoryEvent["data"]) {
+  return numberField(data, "question_id");
+}
+
 export function humanize(value: string) {
   return /^[a-z0-9]+(?:[_.][a-z0-9]+)+$/.test(value) ? value.replaceAll(/[_.]/g, " ") : value;
 }
@@ -52,7 +48,7 @@ const messageUpdates = new Set([
 
 export function historySource(event: HistoryEvent): HistorySource | undefined {
   if (event.type === "user.input" || event.type === "message.edited") return "input";
-  if (event.type.startsWith("sandbox.message")) return "sandbox";
+  if (event.type.startsWith("sandbox.message")) return "peers";
   if (event.type === "message" || event.type === "message.refused") {
     const from = textField(event.data, "from");
     const to = textField(event.data, "to");
@@ -60,12 +56,13 @@ export function historySource(event: HistoryEvent): HistorySource | undefined {
     if (from === "primary" || from === "peer") return from;
     return event.role;
   }
-  if (["agent.text", "agent.tool", "agent.turn", "agent.todo", "agent.reasoning", "agent.compact"].includes(event.type)) return event.role;
+  if (["agent.text", "agent.tool", "agent.turn", "agent.todo", "agent.reasoning", "agent.compact", "user.question"].includes(event.type)) return event.role;
 }
 
 export function buildHistoryRows(events: HistoryEvent[]): HistoryRow[] {
   const rows: HistoryRow[] = [];
   const messages = new Map<string, HistoryRow>();
+  const questions = new Map<string, HistoryRow>();
   for (const event of events) {
     const { data, conversation_id: conversationID, type } = event;
     const key = `${conversationID}:${event.seq}`;
@@ -83,6 +80,19 @@ export function buildHistoryRows(events: HistoryEvent[]): HistoryRow[] {
       else {
         const row = { key: messageKey, event, updates: [] };
         messages.set(messageKey, row);
+        rows.push(row);
+      }
+      continue;
+    }
+    const question = type === "user.question" ? questionNumber(data) : undefined;
+    if (question !== undefined) {
+      // One card for a question: the events that close it update it in place.
+      const questionKey = `${conversationID}:question:${question}`;
+      const asked = questions.get(questionKey);
+      if (asked) asked.updates.push(event);
+      else {
+        const row = { key: questionKey, event, updates: [] };
+        questions.set(questionKey, row);
         rows.push(row);
       }
       continue;
