@@ -15,7 +15,7 @@ func (h *harness) requireDenseEvents() []Event {
 	var events []Event
 	var stored Conversation
 	read := func() {
-		events = h.events()
+		events = h.eventsNow()
 		stored, _ = h.repo.ConversationByID(context.Background(), h.pair.ID)
 	}
 	if r := h.runner(); r == nil || r.call(context.Background(), func() error { r.housekeeping(); read(); return nil }) != nil {

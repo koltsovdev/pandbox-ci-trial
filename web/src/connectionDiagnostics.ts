@@ -1,5 +1,12 @@
 import { takeBrowserTraffic, sentHTTPRequest } from "./trafficStats";
 import { safeFields } from "./connectionDiagnosticPolicy";
+import {
+  admit,
+  appendFeedOpens,
+  assembleBatch,
+  feedOpenSlots,
+} from "./diagnosticBatch";
+import type { Diagnostic, FeedOpenSample } from "./diagnosticBatch";
 import type {
   ConnectionObservation,
   Event,
@@ -14,13 +21,22 @@ const recent = new Map<
   string,
   { signature: string; at: number; state?: string; reason?: string }
 >();
-const queue: Record<string, unknown>[] = [];
+let queue: readonly Diagnostic[] = [];
 let active = false;
 let dropped = 0;
 let diagnosticGeneration = 0;
 let flushTimer = 0;
 let lastFlush = performance.now();
-const encoder = new TextEncoder();
+// Feed opening samples wait outside the event queue and only fill the room a
+// batch leaves. The last answer from Manager (auth/me) turns them on or off;
+// a new diagnostics context keeps that answer but drops what was collected.
+const noFeedOpens = () => ({
+  enabled: false,
+  samples: [] as FeedOpenSample[],
+  completed: 0,
+  dropped: 0,
+});
+let feedOpens = noFeedOpens();
 
 export function connectionDiagnosticContext(fields: ConnectionObservation) {
   context = { ...context, ...safeFields(fields) };
@@ -85,6 +101,16 @@ export function diagnoseConnection(
       metadata.blocked_reason,
       metadata.operation_id,
       metadata.sandbox_id,
+      metadata.conversation_id,
+      metadata.history_pages,
+      metadata.history_posts,
+      metadata.history_before,
+      metadata.history_floor,
+      metadata.history_older,
+      metadata.history_fills,
+      metadata.history_button,
+      metadata.history_first_continuation,
+      metadata.history_reason,
       metadata.acceptance_source,
       metadata.cancellation_reason,
     ]);
@@ -105,24 +131,8 @@ export function diagnoseConnection(
       state: metadata.state ?? metadata.server_state,
       reason: metadata.reason_code,
     });
-    if (queue.length >= 19) {
-      const critical = new Set([
-        "auth_transition",
-        "action_request",
-        "action_result",
-        "creation_accepted",
-        "connection_check",
-        "integration_ignored",
-      ]);
-      const disposable = queue.findIndex(
-        (item) => !critical.has(String(item.event)),
-      );
-      dropped++;
-      if (!critical.has(event) || disposable < 0) return;
-      queue.splice(disposable, 1);
-    }
     if (!browserID) browserID = crypto.randomUUID();
-    queue.push({
+    const item = {
       event,
       browser_id: browserID,
       ...metadata,
@@ -130,11 +140,30 @@ export function diagnoseConnection(
         previous_state: previous?.state,
         previous_reason_code: previous?.reason,
       }),
-    });
-    scheduleFlush();
+    };
+    const admitted = admit(queue, item);
+    queue = admitted.queue;
+    if (admitted.outcome === "displaced" || admitted.outcome === "refused")
+      dropped++;
+    if (admitted.outcome === "added" || admitted.outcome === "displaced")
+      scheduleFlush();
   } catch {
     /* Diagnostics cannot change the caller's outcome. */
   }
+}
+export function enableFeedOpens(enabled: boolean) {
+  if (enabled) feedOpens.enabled = true;
+  else feedOpens = noFeedOpens();
+}
+// The context a measurement starts in, or undefined while it is off.
+export const feedOpenEpoch = () =>
+  feedOpens.enabled ? diagnosticGeneration : undefined;
+export function reportFeedOpen(sample: FeedOpenSample, epoch: number) {
+  if (!feedOpens.enabled || epoch !== diagnosticGeneration) return;
+  feedOpens.completed++;
+  if (feedOpens.samples.length < feedOpenSlots) feedOpens.samples.push(sample);
+  else feedOpens.dropped++;
+  scheduleFlush();
 }
 function scheduleFlush() {
   if (flushTimer) return;
@@ -148,30 +177,20 @@ function scheduleFlush() {
 }
 async function drain() {
   if (active || performance.now() - lastFlush < 60000) {
-    if (queue.length) scheduleFlush();
+    if (queue.length || feedOpens.samples.length) scheduleFlush();
     return;
   }
   if (!browserID) browserID = crypto.randomUUID();
-  const events: Record<string, unknown>[] = [];
-  while (queue.length) {
-    const item = queue.shift()!;
-    if (
-      encoder.encode(JSON.stringify({ events: [...events, item] }))
-        .byteLength <= 15500
-    )
-      events.push(item);
-    else dropped++;
-  }
-  const traffic = takeBrowserTraffic();
-  events.push({
-    event: "browser_traffic_stats",
-    browser_id: browserID,
-    traffic: {
-      ...traffic,
-      diagnostics_sent: events.length,
-      diagnostics_dropped: dropped,
-    },
-  });
+  const batch = appendFeedOpens(
+    assembleBatch(queue, dropped, takeBrowserTraffic(), browserID),
+    feedOpens.samples,
+    feedOpens.completed,
+    feedOpens.dropped,
+  );
+  const { events } = batch;
+  feedOpens.samples = feedOpens.samples.slice(batch.sent);
+  if (batch.counted) feedOpens.completed = feedOpens.dropped = 0;
+  queue = [];
   dropped = 0;
   lastFlush = performance.now();
   active = true;
@@ -212,10 +231,11 @@ export function clearConnectionDiagnostics() {
   lastReceived = undefined;
   context = {};
   recent.clear();
-  queue.length = 0;
+  queue = [];
   dropped = 0;
   diagnosticGeneration++;
   browserID = "";
+  feedOpens = { ...noFeedOpens(), enabled: feedOpens.enabled };
   takeBrowserTraffic();
   window.clearTimeout(flushTimer);
   flushTimer = 0;

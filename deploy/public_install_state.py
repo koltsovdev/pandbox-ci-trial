@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 
 from public_release import IMAGE_REPOSITORIES, MANIFEST_NAME, SIGNATURES_NAME, protected_bytes
@@ -75,12 +76,17 @@ def release_root(state, selected):
     return state / 'public/releases' / selected.manifest_sha256
 
 
-def manager_identity_directory(public):
+def require_manager_directory(public):
     path = public / 'manager'
-    path.mkdir(mode=0o755, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError('public Manager identity directory must be owned and read-only to other users')
+    return path
+
+
+def manager_identity_directory(public):
+    (public / 'manager').mkdir(mode=0o755, exist_ok=True)
+    path = require_manager_directory(public)
     path.chmod(0o755)
     return path
 
@@ -152,6 +158,38 @@ def fresh_preparations(state, entries):
     return abandoned
 
 
+# deploy/install.sh creates this layout before the first installation intent.
+# v0.1.3 recorded mktemp failures via the EXIT trap. Explicit ACL failures
+# have their own code. Never treat a rejected symlink as a retry signal.
+DESKTOP_PREPARATION = {'install.lock', 'public', 'install-status.json', 'diagnostics', 'worker', 'secrets'}
+EMPTY_WORKER_DIRS = {'buildx', 'cache', 'tmp', 'docker-config'}
+DESKTOP_RETRY_REASONS = ('state_operation_failed', 'diagnostics_access_denied')
+
+
+def failed_desktop_preparation(state, entries, engine):
+    if sys.platform != 'darwin' or entries != DESKTOP_PREPARATION:
+        return False
+    status = json.loads(read_private(state / 'install-status.json'))
+    return (isinstance(status, dict) and status.get('status') == 'failed' and status.get('stage') == 'state'
+            and status.get('reason_code') in DESKTOP_RETRY_REASONS and status.get('engine_id') == engine['engine_id']
+            and empty_desktop_preparation(state))
+
+
+def empty_desktop_preparation(state):
+    # The container owns diagnostics. The Desktop user cannot enumerate it.
+    if not stat.S_ISDIR((state / 'diagnostics').lstat().st_mode):
+        return False
+    worker = state / 'worker'
+    require_private_directory(worker)
+    if {path.name for path in worker.iterdir()} != EMPTY_WORKER_DIRS:
+        return False
+    for directory in (state / 'secrets', *worker.iterdir()):
+        require_private_directory(directory)
+        if any(directory.iterdir()):
+            return False
+    return not any(require_manager_directory(state / 'public').iterdir())
+
+
 def validate_public_state(state, scratch, selected):
     data = read_private(scratch / 'config.json')
     config = json.loads(data)
@@ -187,12 +225,22 @@ def validate_public_state(state, scratch, selected):
             raise ValueError('repeat installation is unavailable after switching to a restored Mongo volume')
     destination = release_root(state, selected)
     require_private_directory(destination.parent)
-    if not destination.exists():
+    if os.path.lexists(destination):
+        verify_preserved_bundle(destination, scratch, selected.archive_name)
+    elif not failed_desktop_preparation(state, entries, engine):
         raise ValueError('retry the original public release for this installation')
-    verify_preserved_bundle(destination, scratch, selected.archive_name)
     if read_private(public / 'install.py') != read_private(scratch / 'bootstrap.py'):
         raise ValueError('existing public installation data differs from the verified release')
     return data, engine, True
+
+
+def preserve_retry_bundle(destination, scratch, archive):
+    """Keep the old bundle intact and publish only a complete verified retry."""
+    with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
+        pending = Path(staging) / 'bundle'
+        preserve_bundle(pending, scratch, archive)
+        pending.rename(destination)
+        sync_directory(destination.parent)
 
 
 def prepare_public_state(state, scratch, selected, fd):
@@ -201,6 +249,9 @@ def prepare_public_state(state, scratch, selected, fd):
     data, engine, existing = validate_public_state(state, scratch, selected)
     public = state / 'public'
     if existing:
+        destination = release_root(state, selected)
+        if not os.path.lexists(destination):
+            preserve_retry_bundle(destination, scratch, selected.archive_name)
         manager_identity_directory(public)
         return
     abandoned = fresh_preparations(state, {entry.name for entry in state.iterdir()})

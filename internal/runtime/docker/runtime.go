@@ -24,9 +24,9 @@ import (
 	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/config"
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
-	"github.com/koltsovdev/pandbox/internal/preparationlimits"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/runtimewire"
 )
@@ -52,6 +52,10 @@ const (
 
 const environmentConfirmationLabel = "io.pandbox.environment-confirmation"
 
+// authCleanupSessionPrefix names the one-off tool installer sessions that
+// clear the Codex auth projection: system helpers, not user workloads.
+const authCleanupSessionPrefix = "auth-cleanup-"
+
 func (r *Runtime) ClearCodexAuthProjection(ctx context.Context, image, generation string) error {
 	if err := r.checkMutation(ctx); err != nil {
 		return err
@@ -62,7 +66,7 @@ func (r *Runtime) ClearCodexAuthProjection(ctx context.Context, image, generatio
 	if strings.TrimSpace(generation) == "" {
 		return errors.New("auth projection cleanup generation is required")
 	}
-	sessionID := "auth-cleanup-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	sessionID := authCleanupSessionPrefix + strconv.FormatInt(time.Now().UnixNano(), 36)
 	options := client.ContainerCreateOptions{
 		Name: "pandbox-" + sessionID,
 		Config: &containertypes.Config{
@@ -166,6 +170,7 @@ type engine interface {
 
 type Runtime struct {
 	workspaceLimits   *workspaceLimitManager
+	resourcePool      *resourcePool
 	deletedFilesMu    sync.RWMutex
 	deletedFiles      appRuntime.DeletedFilesRepository
 	sharedMu          sync.Mutex
@@ -185,6 +190,7 @@ type Runtime struct {
 
 	engine            engine
 	installationID    string
+	deploymentOwner   string
 	mutationCtx       context.Context
 	logger            *slog.Logger
 	authorityMu       sync.RWMutex
@@ -916,7 +922,8 @@ func OpenWithMutationContext(mutationCtx context.Context, installationID string,
 		_ = apiClient.Close()
 		return nil, fmt.Errorf("ping Docker: %w", err)
 	}
-	runtime = &Runtime{engine: apiClient, installationID: installationID, mutationCtx: mutationCtx, logger: logger, resourceLabels: resourceLabels}
+	runtime = &Runtime{engine: apiClient, installationID: installationID, deploymentOwner: os.Getenv("PANDBOX_DEPLOYMENT_OWNER"),
+		mutationCtx: mutationCtx, logger: logger, resourceLabels: resourceLabels}
 	return runtime, nil
 }
 
@@ -1246,10 +1253,28 @@ func (r *Runtime) runStream(ctx context.Context, request appRuntime.RunRequest, 
 }
 
 func (r *Runtime) failExecution(containerID, execID string, cause error) error {
-	if terminationErr := r.terminateExecution(containerID, execID); terminationErr != nil {
-		return errors.Join(cause, appRuntime.ErrTerminationUnconfirmed, terminationErr)
+	terminationErr := r.terminateExecution(containerID, execID)
+	var stopped stoppedAfterCancel
+	switch {
+	case terminationErr == nil:
+		return cause
+	case errors.As(terminationErr, &stopped):
+		return errors.Join(cause, terminationErr)
 	}
-	return cause
+	return errors.Join(cause, appRuntime.ErrTerminationUnconfirmed, terminationErr)
+}
+
+// stoppedAfterCancel is a cancelled execution whose sandbox may not start
+// again outside its pool and was stopped instead: the stop and the end of
+// the execution were both read back, so the termination is confirmed.
+type stoppedAfterCancel struct{ cause error }
+
+func (e stoppedAfterCancel) Error() string {
+	return "sandbox stopped after execution cancellation: " + e.cause.Error()
+}
+
+func (e stoppedAfterCancel) Unwrap() []error {
+	return []error{appRuntime.ErrSandboxContainerStopped, e.cause}
 }
 
 // terminateExecution resets the single-execution sandbox when Docker has not
@@ -1267,11 +1292,19 @@ func (r *Runtime) terminateExecution(containerID, execID string) error {
 		return fmt.Errorf("inspect canceled sandbox execution: %w", err)
 	}
 	restarted := inspection.Running
+	var refused error
 	if restarted {
 		if err := r.checkMutation(ctx); err != nil {
 			return err
 		}
-		if _, err := r.engine.ContainerRestart(ctx, containerID, client.ContainerRestartOptions{Timeout: intPointer(5)}); err != nil {
+		// A restart starts the container again: only under its confirmed
+		// pool. Otherwise the cancelled command still ends: the sandbox is
+		// stopped, read back, and resumes once the pool is confirmed.
+		if refused = r.admitPoolStart(ctx, containerID); refused != nil {
+			if err := r.stopRetained(ctx, containerID, func(client.ContainerInspectResult) error { return nil }); err != nil {
+				return errors.Join(fmt.Errorf("reset sandbox after cancellation: %w", refused), err)
+			}
+		} else if _, err := r.engine.ContainerRestart(ctx, containerID, client.ContainerRestartOptions{Timeout: intPointer(5)}); err != nil {
 			return fmt.Errorf("reset sandbox after cancellation: %w", err)
 		}
 	}
@@ -1286,6 +1319,12 @@ func (r *Runtime) terminateExecution(containerID, execID string) error {
 			sandbox, inspectErr := r.Inspect(ctx, containerID)
 			if inspectErr != nil {
 				return inspectErr
+			}
+			if refused != nil {
+				if sandbox.Running {
+					return fmt.Errorf("sandbox started again after cancellation: %w", refused)
+				}
+				return stoppedAfterCancel{cause: refused}
 			}
 			if !sandbox.Running {
 				if restarted {
@@ -1343,10 +1382,19 @@ func (r *Runtime) Create(ctx context.Context, spec appRuntime.SandboxSpec) (appR
 	if err := spec.Validate(); err != nil {
 		return appRuntime.Sandbox{}, err
 	}
+	if len(spec.ToolUnits) != 0 {
+		if err := r.VerifyLocalImage(ctx, spec.LocalImage); err != nil {
+			return appRuntime.Sandbox{}, err
+		}
+		if err := r.verifyToolVolumes(ctx, spec.LocalImage, spec.ToolUnits); err != nil {
+			return appRuntime.Sandbox{}, err
+		}
+	}
 	createOptions, err := buildCreateOptions(spec, r.installationID)
 	if err != nil {
 		return appRuntime.Sandbox{}, err
 	}
+	r.ownerResources(ctx, &createOptions.HostConfig.Resources)
 	r.decorateResourceLabels(createOptions.Config.Labels)
 	if err := r.checkMutation(ctx); err != nil {
 		return appRuntime.Sandbox{}, err
@@ -1384,6 +1432,11 @@ func roleForSpec(spec appRuntime.SandboxSpec) string {
 func (r *Runtime) installToolBundle(ctx context.Context, sessionID, workspaceID string, index int, bundle appRuntime.ToolBundle) error {
 	options := buildToolInstallerOptions(sessionID, workspaceID, index, bundle, r.installationID)
 	r.decorateResourceLabels(options.Config.Labels)
+	admission, err := r.admitPoolCreate(ctx, options.Config.Labels)
+	if err != nil {
+		return fmt.Errorf("create %s tool installer: %w", bundle.Name, err)
+	}
+	options.HostConfig.CgroupParent = admission.parent
 	if err := r.checkMutation(ctx); err != nil {
 		return err
 	}
@@ -1407,6 +1460,9 @@ func (r *Runtime) installToolBundle(ctx context.Context, sessionID, workspaceID 
 	}()
 	if err := r.checkMutation(ctx); err != nil {
 		return err
+	}
+	if err := r.admitPoolStart(ctx, created.ID); err != nil {
+		return fmt.Errorf("start %s tool installer: %w", bundle.Name, err)
 	}
 	if _, err := r.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return fmt.Errorf("start %s tool installer: %w", bundle.Name, err)
@@ -1455,14 +1511,7 @@ func buildCreateOptions(spec appRuntime.SandboxSpec, installationID string) (cli
 		managedLabel: "true", installationLabel: installationID,
 		sessionLabel: spec.SessionID, roleLabel: role,
 	}
-	resources := containertypes.Resources{CPUShares: 1024, PidsLimit: &pids}
-	if spec.EnvironmentConfirmation {
-		labels[environmentConfirmationLabel] = "true"
-		pids = preparationlimits.PIDs
-		resources.CPUShares = preparationlimits.CPUShares
-		resources.Memory = preparationlimits.Memory
-		resources.MemorySwap = resources.Memory
-	}
+	resources := containertypes.Resources{CPUShares: sandboxCPUShares, PidsLimit: &pids}
 	environment := append([]string{"PATH=" + bootstrapPATH}, spec.Environment...)
 	volumes := map[string]struct{}{"/workspace": {}, "/home/sandbox": {}, "/opt/pandbox/tools": {}}
 	if spec.AgentRuntime && role == appRuntime.RoleWorkspace {
@@ -1471,6 +1520,24 @@ func buildCreateOptions(spec appRuntime.SandboxSpec, installationID string) (cli
 		volumes["/run/pandbox"] = struct{}{}
 	}
 	mounts := []mounttypes.Mount{}
+	if len(spec.ToolUnits) != 0 {
+		launch, err := artifact.ComposeToolLaunch(spec.ToolUnits)
+		if err != nil {
+			return client.ContainerCreateOptions{}, err
+		}
+		encoded, err := json.Marshal(launch)
+		if err != nil {
+			return client.ContainerCreateOptions{}, err
+		}
+		volumes["/run/pandbox"] = struct{}{}
+		environment = append(environment, "PANDBOX_TOOL_LAUNCH="+string(encoded))
+		for _, unit := range spec.ToolUnits {
+			mounts = append(mounts, mounttypes.Mount{
+				Type: mounttypes.TypeVolume, Source: unit.Volume, Target: unit.Root(), ReadOnly: true,
+				VolumeOptions: &mounttypes.VolumeOptions{NoCopy: true},
+			})
+		}
+	}
 	if spec.PrivateHome != nil {
 		if spec.PrivateHome.InstallationID != installationID || !spec.CodexAuthOwner {
 			return client.ContainerCreateOptions{}, appRuntime.ErrSandboxIdentityMismatch

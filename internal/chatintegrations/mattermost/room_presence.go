@@ -101,11 +101,26 @@ type roomPresence struct {
 	logger               *slog.Logger
 	channelID            string
 	botID                string
+	recovery             *outputRecovery
 	// The indicator writer owns capability discovery. Clearing can use
 	// its result after the writer has stopped.
 	ccSupport  ccSessionSupport
 	ccCleared  bool
 	ccWarnings *ccSessionWarnings
+}
+
+var errDecorationPaused = errors.New("chat output is waiting for delivery")
+
+func (p *roomPresence) writeDecoration(ctx context.Context, send func(context.Context) error) error {
+	if p.recovery.deliveryBlocked() {
+		return errDecorationPaused
+	}
+	return p.pacer.Attempt(ctx, p.checkLink, func(ctx context.Context) error {
+		if p.recovery.deliveryBlocked() {
+			return errDecorationPaused
+		}
+		return send(ctx)
+	})
 }
 
 func (p *roomPresence) run(parent context.Context, initial conversation.Snapshot) {
@@ -235,9 +250,10 @@ func (p *roomPresence) sendTyping(ctx context.Context, updates <-chan observedRo
 	timer.Stop()
 	defer timer.Stop()
 	var typing roomTyping
+	var warning providerWarning
 	for ctx.Err() == nil {
 		var tick <-chan time.Time
-		if typing.activeAt(maxTime(time.Now(), typing.next)) {
+		if !p.recovery.deliveryBlocked() && typing.activeAt(maxTime(time.Now(), typing.next)) {
 			timer.Reset(time.Until(typing.next))
 			tick = timer.C
 		}
@@ -254,12 +270,19 @@ func (p *roomPresence) sendTyping(ctx context.Context, updates <-chan observedRo
 			}
 		}
 		timer.Stop()
+		if p.recovery.deliveryBlocked() {
+			continue
+		}
 		if err := typing.send(ctx, time.Now(), func(ctx context.Context) error {
-			return p.pacer.Attempt(ctx, p.checkLink, func(ctx context.Context) error {
-				return p.client.typing(ctx, p.botID, p.channelID)
+			return p.writeDecoration(ctx, func(ctx context.Context) error {
+				err := p.client.typing(ctx, p.botID, p.channelID)
+				if err == nil {
+					warning = providerWarning{}
+				}
+				return err
 			})
-		}); err != nil && ctx.Err() == nil {
-			p.logger.Warn("Mattermost typing could not be sent", "channel_id", p.channelID, "error", err)
+		}); err != nil && !errors.Is(err, errDecorationPaused) && ctx.Err() == nil {
+			warning.log(p.logger, "Mattermost typing could not be sent", p.channelID, "send_typing", err)
 		}
 	}
 }
@@ -269,11 +292,13 @@ func (p *roomPresence) sendHeaders(ctx context.Context, updates <-chan headerPub
 	timer.Stop()
 	defer timer.Stop()
 	var publication headerPublication
+	var warning providerWarning
 	writer := channelHeaderWriter{client: p.client, channelID: p.channelID, patch: func(ctx context.Context, text string) error {
-		return p.pacer.Attempt(ctx, p.checkLink, func(ctx context.Context) error {
+		return p.writeDecoration(ctx, func(ctx context.Context) error {
 			if err := p.patchHeader(ctx, publication, text); err != nil {
 				return err
 			}
+			warning = providerWarning{}
 			if p.headerWritten != nil {
 				p.headerWritten(text)
 			}
@@ -282,7 +307,7 @@ func (p *roomPresence) sendHeaders(ctx context.Context, updates <-chan headerPub
 	}}
 	for ctx.Err() == nil {
 		var tick <-chan time.Time
-		if publication.current(maxTime(time.Now(), writer.next)) && publication.header.text != "" &&
+		if !p.recovery.deliveryBlocked() && publication.current(maxTime(time.Now(), writer.next)) && publication.header.text != "" &&
 			publication.header.text != writer.lastWritten && !writer.forbidden {
 			timer.Reset(time.Until(writer.next))
 			tick = timer.C
@@ -298,7 +323,7 @@ func (p *roomPresence) sendHeaders(ctx context.Context, updates <-chan headerPub
 			}
 		}
 		timer.Stop()
-		if !publication.current(time.Now()) {
+		if !publication.current(time.Now()) || p.recovery.deliveryBlocked() {
 			continue
 		}
 		requestCtx, cancel := context.WithCancel(publication.ctx)
@@ -312,8 +337,8 @@ func (p *roomPresence) sendHeaders(ctx context.Context, updates <-chan headerPub
 			case p.wake <- struct{}{}:
 			default:
 			}
-		} else if err != nil && ctx.Err() == nil && publication.ctx.Err() == nil {
-			p.logger.Warn("Mattermost channel header could not be written", "channel_id", p.channelID, "error", err)
+		} else if err != nil && !errors.Is(err, errDecorationPaused) && ctx.Err() == nil && publication.ctx.Err() == nil {
+			warning.log(p.logger, "Mattermost channel header could not be written", p.channelID, "write_header", err)
 		}
 	}
 }
