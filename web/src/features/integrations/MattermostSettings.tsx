@@ -7,6 +7,7 @@ import { RadioChoices } from "../../ui/RadioChoices";
 import { Select, type SelectOption } from "../../ui/Select";
 import { SettingsRow } from "../../ui/SettingsRow";
 import { AgentOutputSection } from "./AgentOutputSection";
+import { ChatMessageFilter } from "./ChatMessageFilter";
 import { BindingCodeAnnouncement, OwnerBindingCode, OwnerBindingInstructions } from "./OwnerBindingCode";
 import { ServiceConnection, type ConnectionStatus } from "./ServiceConnection";
 import { useMattermostSettings } from "./useMattermostSettings";
@@ -38,7 +39,7 @@ const headerModeOptions: (SelectOption & { value: MattermostChannelHeaderMode })
 
 function connectionStatus({ settings, operation, error }: Form): ConnectionStatus {
   if (operation) {
-    const labels = { save: "Verifying…", code: "Generating code…", disconnect: "Disconnecting…", presentation: "Saving…" };
+    const labels = { save: "Verifying…", code: "Generating code…", disconnect: "Disconnecting…", presentation: "Saving…", "message-filter": "Saving…" };
     return { label: labels[operation], tone: "pending" };
   }
   if (settings?.bot_id) return { label: "Connected", tone: "connected" };
@@ -167,19 +168,25 @@ function MattermostAgentOutput({ form, settings }: { form: Form; settings: NonNu
   const mode = settings.presentation?.author_display ?? "automatic";
   const status = identityStatus[settings.agent_identity_override] ?? identityStatus.not_checked_yet;
   return (
-    <AgentOutputSection>
-      <RadioChoices appearance="stacked" label="Author display" value={mode} disabled={form.operation !== null}
-        options={[
-          { value: "automatic", label: "Automatic", hint: <>
-            Uses the agent name and avatar when supported. Otherwise adds an author line.
-            {mode === "automatic" && <><br /><span role="status">{status}</span></>}
-          </> },
-          { value: "line", label: "Line in message" },
-          { value: "bot_only", label: "Bot only" },
-        ]}
-        onChange={mode => void form.savePresentation({ author_display: mode })} />
-      {form.operation === "presentation" && <p role="status">Saving agent output settings…</p>}
-      {form.presentationError && <p role="alert">{form.presentationError}</p>}
-    </AgentOutputSection>
+    <>
+      <ChatMessageFilter disabledSources={settings.presentation?.disabled_message_sources}
+        busy={form.operation !== null} saving={form.operation === "message-filter"}
+        error={form.presentationError?.source === "message-filter" ? form.presentationError.text : undefined}
+        onChange={disabled_message_sources => void form.savePresentation({ disabled_message_sources })} />
+      <AgentOutputSection>
+        <RadioChoices appearance="stacked" label="Author display" value={mode} disabled={form.operation !== null}
+          options={[
+            { value: "automatic", label: "Automatic", hint: <>
+              Uses the agent name and avatar when supported. Otherwise adds an author line.
+              {mode === "automatic" && <><br /><span role="status">{status}</span></>}
+            </> },
+            { value: "line", label: "Line in message" },
+            { value: "bot_only", label: "Bot only" },
+          ]}
+          onChange={mode => void form.savePresentation({ author_display: mode })} />
+        {form.operation === "presentation" && <p role="status">Saving agent output settings…</p>}
+        {form.presentationError?.source === "presentation" && <p role="alert">{form.presentationError.text}</p>}
+      </AgentOutputSection>
+    </>
   );
 }

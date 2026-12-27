@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
 	"github.com/koltsovdev/pandbox/internal/auth"
@@ -17,10 +16,11 @@ type apiConnectionProfiles interface {
 	EnvironmentProfile(context.Context, string, string) (environment.Profile, error)
 }
 type apiConnectionAPI struct {
-	service    *apiconnections.Service
-	profiles   apiConnectionProfiles
-	auth       authAPI
-	invalidate func(string)
+	service     *apiconnections.Service
+	profiles    apiConnectionProfiles
+	profileView profileAPI
+	auth        authAPI
+	invalidate  func(string)
 }
 
 func (a apiConnectionAPI) register(mux *http.ServeMux) {
@@ -127,7 +127,7 @@ func (a apiConnectionAPI) assign(w http.ResponseWriter, r *http.Request, p auth.
 	if a.invalidate != nil {
 		a.invalidate(p.Owner.ID)
 	}
-	writeJSON(w, 200, map[string]any{"profile": profile.PublicAt(time.Now().UTC())})
+	a.profileView.writeProfile(w, r, p.Owner.ID, profile, nil, http.StatusOK)
 }
 func (a apiConnectionAPI) failure(w http.ResponseWriter, err error) {
 	var assignment *profileAssignmentError

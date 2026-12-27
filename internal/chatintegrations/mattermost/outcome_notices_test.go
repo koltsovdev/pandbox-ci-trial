@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -144,6 +145,39 @@ func TestMattermostRetriesDeliveryNoticeLookupBeforeLaterOutput(t *testing.T) {
 	_ = inboundReceive(t, r.output.Reader.Done)
 	if !r.output.Reader.Drained() || w.outputPaused(store.link) || store.cursor.Seq != 2 || len(posts) != 0 {
 		t.Fatalf("drained=%v, paused=%v, checkpoint=%d, extra posts=%d", r.output.Reader.Drained(), w.outputPaused(store.link), store.cursor.Seq, len(posts))
+	}
+}
+
+func TestMattermostDoesNotRepeatWhatAgentsWereTold(t *testing.T) {
+	writes := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		writes <- string(body)
+		_ = json.NewEncoder(out).Encode(post{ID: "notice"})
+	}))
+	defer server.Close()
+	w := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{})}
+	sender := testEventSender(w, "channel")
+	current := conversation.Conversation{ID: "room", Participants: []conversation.Participant{{Role: conversation.Primary, Spec: conversation.AgentSpec{Kind: "codex"}}}}
+	const private = "PRIVATE_CANARY"
+	for _, test := range []struct {
+		event string
+		data  map[string]any
+		want  delivery.Outcome
+	}{
+		{conversation.EventConversationStatus, map[string]any{"status": "active", "reason": "sandbox_ready", "instructions_follow": true, "asks_questions": true, "environment_guide": private}, delivery.Delivered},
+		{conversation.EventAgentProcess, map[string]any{"reason": "started_for_input", "instructions": private}, delivery.Ignored},
+		{conversation.EventAgentMessenger, map[string]any{"state": "on", "text": private}, delivery.Ignored},
+	} {
+		if got := sender.SendEvent(t.Context(), current, conversation.Event{Type: test.event, Role: conversation.Primary, Full: true, Data: test.data}); got.Outcome != test.want {
+			t.Fatalf("%s = %+v", test.event, got)
+		}
+	}
+	if len(writes) != 1 {
+		t.Fatalf("%d posts, want the ready notice only", len(writes))
+	}
+	if ready := <-writes; strings.Contains(ready, private) || strings.Contains(ready, "instructions") {
+		t.Fatalf("ready notice = %s", ready)
 	}
 }
 
