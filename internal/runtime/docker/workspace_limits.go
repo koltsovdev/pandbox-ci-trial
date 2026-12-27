@@ -61,6 +61,14 @@ func (m *workspaceLimitMutation) unlock() {
 }
 
 func (r *Runtime) WorkspaceLimits(ctx context.Context) (appRuntime.WorkspaceLimitsState, error) {
+	state, err := r.workspaceLimitsState(ctx)
+	if err == nil {
+		state.Pool = r.resourcePoolView(ctx)
+	}
+	return state, err
+}
+
+func (r *Runtime) workspaceLimitsState(ctx context.Context) (appRuntime.WorkspaceLimitsState, error) {
 	settings, err := r.workspaceLimits.repository.LoadWorkspaceLimits(ctx)
 	return appRuntime.WorkspaceLimitsState{Settings: settings, Capacity: r.workspaceLimits.capacity()}, err
 }
@@ -87,9 +95,15 @@ func (r *Runtime) changeWorkspaceLimits(parent context.Context, expected int64, 
 	if err := r.checkMutation(ctx); err != nil {
 		return appRuntime.WorkspaceLimitsState{}, err
 	}
-	state, err := r.WorkspaceLimits(ctx)
+	state, err := r.workspaceLimitsState(ctx)
 	if err != nil {
 		return state, err
+	}
+	// Under the pool an older client's save or reapply would bring back
+	// saved limits or lower the memory of running workspaces. Refuse it
+	// before the revision check, with the record and containers unchanged.
+	if r.poolSetsWorkspaceLimits() {
+		return state, appRuntime.ErrWorkspaceLimitsAutomatic
 	}
 	if state.Settings.Revision != expected {
 		return state, appRuntime.ErrWorkspaceLimitConflict
@@ -119,6 +133,7 @@ func (r *Runtime) changeWorkspaceLimits(parent context.Context, expected int64, 
 		state.Settings = settings
 	}
 	state.Apply = r.applyWorkspaceLimits(ctx, mutation, limits)
+	state.Pool = r.resourcePoolView(ctx)
 	return state, nil
 }
 
@@ -190,6 +205,13 @@ func (r *Runtime) updateWorkspaceLimits(ctx context.Context, mutation *workspace
 	if code != "" {
 		return code
 	}
+	// Saves are refused under the pool; one that began just before the pool
+	// left unavailable keeps the workspace's CPU. Only admission and the pool
+	// reconciler may raise CPU, after confirming placement. A blocked pool
+	// must never widen a legacy workspace outside it.
+	if r.resourcePool != nil && r.resourcePool.state() != appRuntime.ResourcePoolUnavailable {
+		limits.NanoCPUs = host.NanoCPUs
+	}
 	if confirmation {
 		// The owner quota is already bounded by the sampled Engine CPU count.
 		capConfirmationWorkspaceLimits(&limits, preparationlimits.MaxNanoCPUs)
@@ -197,6 +219,10 @@ func (r *Runtime) updateWorkspaceLimits(ctx context.Context, mutation *workspace
 	if onlyIfChanged && workspaceResourceLimitsEqual(host, limits) {
 		return ""
 	}
+	return r.dispatchWorkspaceLimits(ctx, mutation, sandbox, limits)
+}
+
+func (r *Runtime) dispatchWorkspaceLimits(ctx context.Context, mutation *workspaceLimitMutation, sandbox appRuntime.Sandbox, limits containertypes.Resources) string {
 	engine, ok := r.engine.(interface {
 		ContainerUpdate(context.Context, string, client.ContainerUpdateOptions) (client.ContainerUpdateResult, error)
 	})
@@ -222,7 +248,7 @@ func (r *Runtime) updateWorkspaceLimits(ctx context.Context, mutation *workspace
 	if errdefs.IsNotFound(err) {
 		return limitTargetGone
 	}
-	host, _, code = r.inspectWorkspaceLimitTarget(ctx, sandbox)
+	host, _, code := r.inspectWorkspaceLimitTarget(ctx, sandbox)
 	if code != "" {
 		return code
 	}
@@ -235,7 +261,11 @@ func (r *Runtime) updateWorkspaceLimits(ctx context.Context, mutation *workspace
 	return ""
 }
 
+// setWorkspaceResourceLimits applies saved limits, only without a pool.
 func setWorkspaceResourceLimits(resources *containertypes.Resources, settings appRuntime.WorkspaceLimitSettings, capacity *appRuntime.EngineCapacity) error {
+	if settings.Revision == 0 {
+		return nil
+	}
 	quota, err := settings.NanoCPUs(capacity)
 	if err != nil {
 		return err
@@ -256,10 +286,25 @@ func capConfirmationWorkspaceLimits(resources *containertypes.Resources, maxNano
 
 func (m *workspaceLimitManager) loadWorkspaceResourceLimits(ctx context.Context, resources *containertypes.Resources) (bool, error) {
 	settings, err := m.repository.LoadWorkspaceLimits(ctx)
-	if err != nil || settings.Revision == 0 {
+	if err != nil {
 		return false, err
 	}
-	return true, setWorkspaceResourceLimits(resources, settings, m.capacity())
+	return settings.Revision != 0, setWorkspaceResourceLimits(resources, settings, m.capacity())
+}
+
+// newWorkspaceResources sets the limits of a workspace about to be created.
+// A confirmed pool sets them for every new workspace from its budget,
+// without reading the saved limits; those apply only without a pool.
+func (r *Runtime) newWorkspaceResources(ctx context.Context, resources *containertypes.Resources, budget *appRuntime.ResourcePoolBudget) error {
+	if budget != nil {
+		poolWorkspaceResources(resources, budget)
+		return nil
+	}
+	if r.workspaceLimits == nil {
+		return nil
+	}
+	_, err := r.workspaceLimits.loadWorkspaceResourceLimits(ctx, resources)
+	return err
 }
 
 func workspaceResourceLimitsEqual(host *containertypes.HostConfig, want containertypes.Resources) bool {
@@ -269,6 +314,11 @@ func workspaceResourceLimitsEqual(host *containertypes.HostConfig, want containe
 func (r *Runtime) reconcileNewWorkspaceLimits(ctx context.Context, sandbox appRuntime.Sandbox) error {
 	m := r.workspaceLimits
 	if m == nil || sandbox.Role != appRuntime.RoleWorkspace || sandbox.EverStarted {
+		return nil
+	}
+	// Under the pool the workspace was created with the pool's limits, and
+	// no save can race the create: saves are refused. Nothing to correct.
+	if r.poolSetsWorkspaceLimits() {
 		return nil
 	}
 	var limits containertypes.Resources
