@@ -1,5 +1,7 @@
-import { buildHistoryRows, historySource, textField, type HistoryRow, type HistorySource } from "./rows";
+import { buildHistoryRows, historySource, textField, type HistoryRow } from "./rows";
+import type { HistorySource } from "./messageFilterCategories";
 import { inheritedRoots } from "./historyAnchors";
+import { matchPendingSends, type PendingSend } from "./outbox";
 import type { HistoryAnchor, HistoryEvent, HistoryPageEdges } from "./types";
 
 export type FeedPost = HistoryRow & {
@@ -14,7 +16,46 @@ export type FeedPost = HistoryRow & {
   toolStatus?: "ended" | "reconnecting";
   connectionLostAt?: string;
   updatedAt?: string;
+  // local: a send the history does not show yet (outbox.ts).
+  local?: LocalSend;
 };
+
+export type LocalSend = { send: PendingSend; retry: () => void; restore: () => void };
+
+type PendingRows = {
+  sends: readonly PendingSend[];
+  aliases: ReadonlyMap<string, string>;
+  retry: (localKey: string) => void;
+  restore: (localKey: string) => void;
+};
+
+// withPendingRows puts the client's pending sends after the stored rows, as
+// rows of the same list. A stored user.input that matches a pending send (by
+// its client_ref, or by the message ID of its 202) replaces it and takes its
+// render key, so the row stays where it is and is never shown twice.
+// Matching never uses the text: two sends of the same words are two rows.
+export function withPendingRows(rows: FeedPost[], events: readonly HistoryEvent[], conversationID: string,
+  pending: PendingRows, showInput: boolean): FeedPost[] {
+  const { waiting, aliases } = matchPendingSends(pending.sends, events, pending.aliases);
+  const prefix = `${conversationID}:message:`;
+  const merged = aliases.size ? rows.map(row => {
+    const alias = row.key.startsWith(prefix) ? aliases.get(row.key.slice(prefix.length)) : undefined;
+    return alias ? { ...row, key: alias } : row;
+  }) : rows;
+  if (!showInput || !waiting.length) return merged;
+  return [...merged, ...waiting.map((send): FeedPost => ({
+    key: send.localKey,
+    seq: Number.MAX_SAFE_INTEGER,
+    event: {
+      conversation_id: conversationID, seq: Number.MAX_SAFE_INTEGER, type: "user.input", at: send.at,
+      data: { to: "primary", text: send.text, client_ref: send.ref,
+        ...(send.attachments ? { attachments: send.attachments } : {}),
+        ...(send.messageID ? { message_id: send.messageID } : {}) },
+    },
+    updates: [], tools: [], thinking: [], replies: [],
+    local: { send, retry: () => pending.retry(send.localKey), restore: () => pending.restore(send.localKey) },
+  }))];
+}
 
 const processEnded = new Set(["exited", "idle", "unavailable", "restarting", "stopped"]);
 const terminalConversations = new Set(["failed", "stopped"]);

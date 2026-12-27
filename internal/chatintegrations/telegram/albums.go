@@ -159,25 +159,32 @@ func albumCommandMessage(first message, rest []message) message {
 
 func (w *worker) processMessage(m message, albumItems ...message) bool {
 	r := w.room(m.Chat.ID)
-	var input roomInput
+	input := roomInput{retryDeadline: time.Now().Add(roomUpdateBudget)}
 	var lastErr error
-	var rateDeadline time.Time
+	rateWaitLeft := roomRateLimitWait
 	for attempt := 0; attempt < roomUpdateTries && w.ctx.Err() == nil; attempt++ {
 		if err := w.pendingChatMigration(r.id); err != nil {
 			lastErr = err
 			break
 		}
 		if cooldown := time.Until(r.inputRetryAt); cooldown > 0 {
-			if rateDeadline.IsZero() {
-				rateDeadline = time.Now().Add(roomRateLimitWait)
-			}
-			if r.inputRetryAt.After(rateDeadline) {
+			if cooldown > rateWaitLeft {
 				lastErr = delivery.RateLimited{RetryAfter: cooldown}
 				break
 			}
 			if !wait(w.ctx, cooldown) {
 				return false
 			}
+			// Provider cooldowns have their own total budget. They must not
+			// renew the time available for reads, transfers or admission.
+			rateWaitLeft -= cooldown
+			input.retryDeadline = input.retryDeadline.Add(cooldown)
+		}
+		if !time.Now().Before(input.deadline()) {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
+			break
 		}
 		lastErr = w.handleMessage(m, &input, albumItems...)
 		if lastErr == nil {
@@ -188,32 +195,27 @@ func (w *worker) processMessage(m message, albumItems ...message) bool {
 		}
 		if delay, limited := inputRetryAfter(lastErr); limited {
 			r.inputRetryAt = time.Now().Add(delay)
-			// Keep the update unsettled through the requested cooldown and
-			// reserve the ordinary retry budget for work after the cooldown.
-			input.retryDeadline = r.inputRetryAt.Add(roomUpdateBudget)
 			continue
-		}
-		if input.retryDeadline.IsZero() {
-			// The first attempt has its own deadline, including file transfer.
-			input.retryDeadline = time.Now().Add(roomUpdateBudget)
 		}
 		delay := roomUpdateRetry
 		if errors.Is(lastErr, conversation.ErrInboxFull) {
 			delay = max(delay, 5*time.Second)
 		}
-		if attempt+1 == roomUpdateTries || delay >= time.Until(input.retryDeadline) {
+		if attempt+1 == roomUpdateTries || delay >= time.Until(input.deadline()) {
 			break
 		}
 		if input.request != nil && !input.retryNotified {
-			title := w.inputTargetName(input)
+			noticeCtx, cancel := context.WithDeadline(w.ctx, input.deadline())
+			title := w.inputTargetName(noticeCtx, input)
 			notice := "Pandbox has not confirmed this message to " + title + " yet. A retry is in progress."
 			if errors.Is(lastErr, conversation.ErrInboxFull) {
 				notice = "The inbox of " + title + " is full. A retry is in progress."
 			}
 			input.retryNotified = true
-			w.replyToInput(r, m, input, notice)
+			w.replyToInput(noticeCtx, r, m, input, notice)
+			cancel()
 		}
-		if !wait(w.ctx, delay) {
+		if delay >= time.Until(input.deadline()) || !wait(w.ctx, delay) {
 			break
 		}
 	}
@@ -243,7 +245,16 @@ func inputRetryAfter(err error) (time.Duration, bool) {
 }
 
 func (w *worker) reportRefusedInput(r *room, m message, input roomInput, err error) {
+	ctx, cancel := context.WithTimeout(w.ctx, requestTimeout)
+	defer cancel()
 	notice := "Pandbox could not send this message because the room is unavailable."
+	notDelivered := func(reason string) string {
+		notice := "Not delivered to " + w.inputTargetName(ctx, input) + ": " + reason
+		if hint := input.transcript.notDeliveredHint(); hint != "" {
+			notice += " " + hint
+		}
+		return notice
+	}
 	var moved chatMigrated
 	_, rateLimited := inputRetryAfter(err)
 	if rateLimited || errors.As(err, &moved) || errors.Is(err, errAccessUnknown) ||
@@ -261,29 +272,39 @@ func (w *worker) reportRefusedInput(r *room, m message, input roomInput, err err
 		notice = "Pandbox could not send this message because the Telegram group moved. Check the new chat’s link in Pandbox before resending."
 	case rateLimited:
 		notice = "Pandbox could not send this message because Telegram is rate-limiting the chat. Try again after the cooldown."
+		if input.preparingFiles {
+			notice = "Telegram is rate-limiting the attachment download. Resend the attachment after the cooldown or upload it in Pandbox."
+		}
+	case errors.Is(err, errPrivacyNeedsAdmin):
+		notice = "Make the Pandbox bot an administrator in this group, then resend your message. The bot has privacy mode enabled."
 	case errors.Is(err, errAccessUnknown), errors.Is(err, errAccessDenied), errors.Is(err, errAccessUnreachable):
 		notice = "Pandbox could not confirm your access to the chat. Check the chat before resending."
-	case input.preparingFiles && !errors.Is(err, delivery.ErrLinkChanged):
+	case input.preparingFiles && (input.transcribing || errors.Is(err, errVoiceUnavailable)) && !errors.Is(err, delivery.ErrLinkChanged):
+		notice = voicePreparationNotice(err)
+		if reason := chatintegrations.InputRefusal(err); reason != "" {
+			notice = notDelivered(reason + ".")
+		}
+	case (input.preparingFiles || errors.Is(err, errAttachmentSource)) && !errors.Is(err, delivery.ErrLinkChanged):
 		notice = attachmentNotice(err)
 	case errors.Is(err, conversation.ErrInboxFull):
-		notice = "Not delivered to " + w.inputTargetName(input) + ": the inbox is still full. Send the message again when there is room."
+		notice = notDelivered("the inbox is still full. Send the message again when there is room.")
 	case errors.Is(err, conversation.ErrBacklog):
-		notice = "Not delivered to " + w.inputTargetName(input) + ": Pandbox is still waiting to save conversation events. Send the message again later."
+		notice = notDelivered("Pandbox is still waiting to save conversation events. Send the message again later.")
 	case errors.Is(err, conversation.ErrRecovering):
-		notice = "Not delivered to " + w.inputTargetName(input) + ": Pandbox is still restoring the conversation. Send the message again later."
+		notice = notDelivered("Pandbox is still restoring the conversation. Send the message again later.")
 	default:
 		if reason := chatintegrations.InputRefusal(err); reason != "" {
-			notice = "Not delivered to " + w.inputTargetName(input) + ": " + reason + "."
+			notice = notDelivered(reason + ".")
 		}
 	}
-	w.replyToInput(r, m, input, notice)
+	w.replyToInput(ctx, r, m, input, notice)
 }
 
-func (w *worker) inputTargetName(input roomInput) string {
+func (w *worker) inputTargetName(ctx context.Context, input roomInput) string {
 	if !input.route.role.Valid() {
 		return "the agent"
 	}
-	read, cancel := context.WithTimeout(w.ctx, requestTimeout)
+	read, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	if current, err := w.service.deps.Conversations.Get(read, w.owner, input.link.ConversationID); err == nil &&
 		current.ID == input.link.ConversationID {
@@ -296,17 +317,22 @@ func (w *worker) inputTargetName(input roomInput) string {
 	return "the " + chatintegrations.StatusRoleLabel(input.route.role) + " agent"
 }
 
-func (w *worker) replyToInput(r *room, source message, input roomInput, text string) {
+func (w *worker) replyToInput(parent context.Context, r *room, source message, input roomInput, text string) {
+	w.replyToInputWithEntities(parent, r, source, input, formattedText{text: text})
+}
+
+func (w *worker) replyToInputWithEntities(parent context.Context, r *room, source message, input roomInput, reply formattedText) {
+	text, entities := reply.text, reply.entities
 	owner := w.bound.Load()
 	if source.From == nil || source.From.ID != owner || source.From.IsBot || source.SenderChat != nil ||
 		!supportedChat(source.Chat, owner) || source.Chat.ID != r.id || source.ID <= 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(w.ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(parent, requestTimeout)
 	defer cancel()
 	if input.link != (Link{}) && input.generation != "" {
 		err := w.send(ctx, r, sendMessage{
-			ChatID: r.id, ThreadID: source.ThreadID, Text: text, Reply: &replyParameters{MessageID: source.ID},
+			ChatID: r.id, ThreadID: source.ThreadID, Text: text, Entities: entities, Reply: &replyParameters{MessageID: source.ID},
 		}, func(ctx context.Context) error {
 			if w.bound.Load() != owner {
 				return errAccessDenied
@@ -328,7 +354,10 @@ func (w *worker) replyToInput(r *room, source message, input roomInput, text str
 			label = "“" + splitText(title, 160)[0] + "”"
 		}
 	}
-	_ = w.send(ctx, w.room(owner), sendMessage{ChatID: owner, Text: "Message in " + label + ". " + text}, func(ctx context.Context) error {
+	prefix := "Message in " + label + ". "
+	_ = w.send(ctx, w.room(owner), sendMessage{
+		ChatID: owner, Text: prefix + text, Entities: appendShiftedEntities(nil, entities, textWidth(prefix)),
+	}, func(ctx context.Context) error {
 		return w.access(ctx, owner, owner)
 	})
 }

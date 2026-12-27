@@ -1,9 +1,11 @@
 import { useCallback, useRef, useState } from "react";
 import { api } from "../../api";
 import { useProtectedRead } from "../auth/useProtectedRead";
+import { failFeedHistory, markFeedHistory } from "./feedOpenTiming";
 import type { HistoryAnchor, HistoryEvent, HistoryPage, HistoryPageEdges } from "./types";
 
 type History = {
+  pages: number;
   events: HistoryEvent[];
   anchors: HistoryAnchor[];
   edges?: Map<number, HistoryPageEdges>;
@@ -76,7 +78,8 @@ export function mergePage(previous: History | undefined, page: HistoryPage, olde
     edges.set(last, { before: first - 1, edges: retainedEdges(page.anchor_edges ?? []) });
   }
   return {
-    floor, before,
+    // Count the initial page and pages loaded backwards, never live forward pages.
+    floor, before, pages: (previous?.pages ?? 0) + (older ? 1 : 0),
     anchors: Array.from(references.values()),
     edges,
     events: Array.from(entries.values()).sort((a, b) => a.seq - b.seq),
@@ -185,13 +188,17 @@ export function useConversationHistory(id: string | undefined, live: boolean) {
           connect();
           return;
         }
+        markFeedHistory(conversationID, "history_request_ms");
         const page = await api.conversationEventsPage(conversationID, undefined, signal);
         if (signal.aborted) return;
         published = current.confirmedThrough = page.published_through;
         accept(page, true);
+        markFeedHistory(conversationID, "history_ms");
         connect();
       } catch {
-        if (!signal.aborted) setState(() => ({ initialError: true }));
+        if (signal.aborted) return;
+        setState(() => ({ initialError: true }));
+        failFeedHistory(conversationID);
       }
     }
 

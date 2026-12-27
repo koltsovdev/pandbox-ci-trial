@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.yaml.in/yaml/v3"
+
 	"github.com/koltsovdev/pandbox/internal/artifact"
+	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/environment"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
@@ -308,9 +315,11 @@ func (readyProfileRepository) EnvironmentProfile(_ context.Context, _, id string
 	if id != environment.DefaultProfileID {
 		return environment.Profile{}, environment.ErrProfileNotFound
 	}
-	resolution := environment.Resolution{WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, Platform: "linux/amd64", Tools: []environment.Tool{}, Services: []environment.Service{}}
+	resolution := environment.Resolution{WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, Platform: "linux/amd64", BuildContract: environment.LegacyWorkspaceBuildContract, Tools: []environment.Tool{}, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	return environment.Profile{ID: id, Revision: 1, Status: "ready", Desired: &resolution, Ready: &resolution}, nil
+	profile := environment.Profile{ID: id, Revision: 1, Status: "ready", Desired: &resolution, Ready: &resolution}
+	profile.PublishedDefinition = profile.Definition.PublicationDefinition()
+	return profile, nil
 }
 
 func (*sandboxLimitRepository) SessionByID(context.Context, string) (session.Record, error) {
@@ -346,3 +355,169 @@ func (staticImageResolver) Resolve([]string, []session.Tool) (string, []session.
 }
 
 func (unusedSandboxRuntime) VerifyLocalImage(context.Context, artifact.LocalImage) error { return nil }
+
+type creationHTTPRepo struct {
+	session.Repository
+	calls    int
+	marker   *session.CreationReservation
+	accepted *session.Record
+	err      error
+}
+
+func (s *creationHTTPRepo) SessionByIdempotencyKey(context.Context, string) (session.Record, error) {
+	if s.marker != nil {
+		return session.Record{}, s.marker
+	}
+	return session.Record{}, session.ErrNotFound
+}
+
+func (s *creationHTTPRepo) ResolveSessionCreation(_ context.Context, owner, key, fingerprint string) (session.Record, error) {
+	s.calls++
+	if s.err != nil {
+		return session.Record{}, s.err
+	}
+	if s.accepted != nil {
+		return *s.accepted, nil
+	}
+	if s.marker == nil {
+		s.marker = &session.CreationReservation{OwnerID: owner, RequestFingerprint: fingerprint}
+	}
+	return session.Record{}, s.marker
+}
+
+func resolveCreationResponseSchema(t *testing.T) *jsonschema.Schema {
+	t.Helper()
+	data, err := os.ReadFile("../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("openapi.json", document); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := compiler.Compile("openapi.json#/paths/~1v1~1sessions~1resolve-creation/post/responses/200/content/application~1json/schema")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return schema
+}
+
+func TestSessionAPIResolveCreation(t *testing.T) {
+	const path = "/v1/sessions/resolve-creation"
+	const body = `{"profile_id":"default","profile_revision":7,"release_id":"private-release"}`
+	const origin = "https://example.com"
+	publicOrigin := origin
+	schema := resolveCreationResponseSchema(t)
+	repo := &creationHTTPRepo{}
+	service, err := session.NewService(repo, &unusedSandboxRuntime{}, unusedProvisioner{}, staticImageResolver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	send := func(route, content, media, scope, site string, cookie bool, want int) string {
+		t.Helper()
+		var credentials auth.Repository = browserDiagnosticRepository{}
+		if scope != "" {
+			credentials = &metadataTokenStore{scopes: []string{scope}}
+		}
+		authentication, err := auth.NewService(credentials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		sessionAPI{service: service, auth: authAPI{service: authentication, publicOrigin: publicOrigin}}.register(mux)
+		r := httptest.NewRequest("POST", route, strings.NewReader(content))
+		if cookie {
+			r.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "cookie"})
+		}
+		if scope != "" {
+			r.Header.Set("Authorization", "Bearer service-token")
+		}
+		r.Header.Set("Origin", site)
+		r.Header.Set("Idempotency-Key", "private-creation-key")
+		r.Header.Set("Content-Type", media)
+		w := httptest.NewRecorder()
+		requestLogging(slog.New(slog.NewJSONHandler(&output, nil)), mux).ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("got %d, want %d: %s", w.Code, want, w.Body.String())
+		}
+		if route == path && w.Code == http.StatusOK {
+			response, err := jsonschema.UnmarshalJSON(bytes.NewReader(w.Body.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := schema.Validate(response); err != nil {
+				t.Fatalf("response violates the OpenAPI contract: %v", err)
+			}
+		}
+		return strings.TrimSpace(w.Body.String())
+	}
+	const media = "application/json"
+	const write = "sessions:write"
+	send(path, body, media, "sessions:read", "", false, 401)
+	send(path, body, media, write, origin, true, 400)
+	send(path, body, media, "", "https://untrusted.example", true, 403)
+	send(path, body, media, "", "", true, 403)
+	send(path, body, "text/plain", write, "", false, 415)
+	send(path, `{"extra":true}`, media, write, "", false, 400)
+	if repo.calls != 0 {
+		t.Fatal("invalid request reached storage")
+	}
+	if got := send(path, body, media, "", origin, true, 200); got != `{"outcome":"not_admitted"}` {
+		t.Fatal(got)
+	}
+	publicOrigin = ""
+	send(path, body, media, "", "", true, 200)
+	publicOrigin = origin
+	send(path, body, media, write, "https://untrusted.example", false, 200)
+	resolve := func(input string, status int) string {
+		t.Helper()
+		return send(path, input, media, write, "", false, status)
+	}
+	if got := resolve(body, 200); got != `{"outcome":"not_admitted"}` {
+		t.Fatal(got)
+	}
+	changed := strings.ReplaceAll(body, "private-release", "another")
+	if got := resolve(changed, 400); strings.Contains(got, `"session"`) {
+		t.Fatal(got)
+	}
+	if got := send("/v1/sessions", body, media, write, "", false, 409); !strings.Contains(got, `"code":"creation_not_admitted"`) || strings.Contains(got, `"session"`) {
+		t.Fatal(got)
+	}
+	repo.err = errors.New("private write failure")
+	resolve(body, 503)
+	send("/v1/sessions", body, media, write, "", false, 503)
+	repo.err = nil
+	now := time.Now().UTC()
+	lifecycle := session.NewLifecycle("existing-session", now)
+	lifecycle.Provision.Step, lifecycle.Provision.FailedStep = session.StepFailed, session.StepEnsureWorkspace
+	lifecycle.Provision.ResourcesMayExist = true
+	repo.accepted = &session.Record{
+		OwnerID: "owner", ID: "existing-session", RequestFingerprint: repo.marker.RequestFingerprint,
+		Status: session.StateFailed, Failure: "workspace creation failed", CleanupPending: true,
+		Capabilities: []string{}, Lifecycle: lifecycle, CreatedAt: now, UpdatedAt: now,
+	}
+	got := resolve(body, 200)
+	var result struct {
+		Outcome string         `json:"outcome"`
+		Session session.Record `json:"session"`
+	}
+	if err := json.Unmarshal([]byte(got), &result); err != nil || result.Outcome != "accepted" || result.Session.ID != repo.accepted.ID ||
+		result.Session.Status != session.StateFailed || !result.Session.CleanupPending || result.Session.Capabilities == nil {
+		t.Fatal("missing failed session or pending cleanup", got, err)
+	}
+	if got := resolve(changed, 400); strings.Contains(got, "existing-session") {
+		t.Fatal("mismatch exposed identity")
+	}
+	repo.accepted.ID = ""
+	resolve(body, 503)
+	for _, secret := range []string{"private-release", "private-creation-key", "private write failure", repo.marker.RequestFingerprint} {
+		if strings.Contains(output.String(), secret) {
+			t.Fatal("operation details in log")
+		}
+	}
+}

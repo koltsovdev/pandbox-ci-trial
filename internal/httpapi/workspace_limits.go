@@ -76,6 +76,8 @@ func respondWorkspaceLimits(w http.ResponseWriter, r *http.Request, state appRun
 		writeAPIError(w, http.StatusConflict, "revision_conflict", "Sandbox limits changed in another session. Review the saved limits.")
 	case errors.Is(err, appRuntime.ErrWorkspaceLimitsUnset):
 		writeAPIError(w, http.StatusConflict, "sandbox_limits_unset", "Save sandbox limits before reapplying them.")
+	case errors.Is(err, appRuntime.ErrWorkspaceLimitsAutomatic):
+		writeAPIError(w, http.StatusConflict, "sandbox_limits_automatic", "The shared resource pool sets sandbox limits automatically. Saved limits were not changed.")
 	default:
 		logRequestError(r, "sandbox limits", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "sandbox_limits_unavailable", "Sandbox limits could not be confirmed.")

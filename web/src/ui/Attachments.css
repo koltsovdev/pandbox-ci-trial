@@ -1,0 +1,176 @@
+.ui-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin: .45rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.ui-attachments > li { display: grid; gap: .2rem; min-width: 0; max-width: 100%; }
+.ui-attachment {
+  display: flex;
+  box-sizing: border-box;
+  width: 15.5rem;
+  max-width: 100%;
+  min-width: 0;
+  height: 3.6rem;
+  align-items: center;
+  gap: .65rem;
+  padding: .45rem .75rem .45rem .45rem;
+  border: 1px solid var(--color-divider);
+  border-radius: .6rem;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  text-align: start;
+}
+button.ui-attachment { cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease; }
+button.ui-attachment:hover { border-color: var(--color-control); background: var(--color-hover); }
+button.ui-attachment:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+button.ui-attachment[aria-busy="true"] { cursor: progress; }
+.ui-attachment[data-state] { color: var(--color-secondary); }
+.ui-attachment-thumbnail {
+  display: grid;
+  flex: 0 0 2.6rem;
+  width: 2.6rem;
+  height: 2.6rem;
+  place-items: center;
+  overflow: hidden;
+  border-radius: .4rem;
+  color: var(--color-secondary);
+  background: var(--color-subtle);
+}
+.ui-attachment-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ui-attachment-icon { width: 1.4rem; height: 1.4rem; }
+.ui-attachment-thumbnail[data-size="large"] { flex-basis: 4.5rem; width: 4.5rem; height: 4.5rem; border-radius: .7rem; }
+.ui-attachment-thumbnail[data-size="large"] .ui-attachment-icon { width: 2.4rem; height: 2.4rem; }
+.ui-attachment-text { display: grid; min-width: 0; gap: .1rem; line-height: 1.25; }
+.ui-attachment-name, .ui-attachment-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-attachment-name { font-size: .85rem; font-weight: 600; }
+.ui-attachment-meta { color: var(--color-secondary); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.ui-attachment-alert { color: var(--color-danger); font-size: .75rem; }
+
+/* The viewer covers the window: a header in the theme, the file on a dark stage. */
+.ui-attachment-viewer.mantine-Modal-content { display: flex; flex-direction: column; background: transparent; }
+.ui-attachment-viewer-body.mantine-Modal-body { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 0; }
+.ui-attachment-viewer-header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: .6rem;
+  padding: .55rem .75rem .55rem 1rem;
+  border-bottom: 1px solid var(--color-divider);
+  color: var(--color-text);
+  background: var(--color-raised);
+}
+.ui-attachment-viewer-title { display: grid; min-width: 0; flex: 1; line-height: 1.3; }
+.ui-attachment-viewer-title > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-attachment-viewer-title > span { color: var(--color-secondary); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.ui-attachment-viewer-download { flex: none; }
+.ui-attachment-viewer-stage {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem 4rem;
+  background: color-mix(in srgb, var(--neutral-black) 97%, transparent);
+}
+.ui-attachment-viewer-image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: .25rem;
+  box-shadow: 0 1rem 3rem var(--color-shadow);
+}
+.ui-attachment-viewer-document {
+  display: flex;
+  width: min(100%, 64rem);
+  max-height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-divider);
+  border-radius: .6rem;
+  color: var(--color-text);
+  background: var(--color-raised);
+}
+.ui-attachment-viewer-document > pre {
+  min-height: 0;
+  flex: 1;
+  margin: 0;
+  padding: 1rem 1.1rem;
+  overflow: auto;
+  /* The terminal's stack: Linux may map the generic monospace to a proportional face. */
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: .8rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ui-attachment-viewer-document > pre:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.ui-attachment-viewer-note {
+  margin: 0;
+  padding: .5rem 1.1rem;
+  border-top: 1px solid var(--color-divider);
+  color: var(--color-secondary);
+  font-size: .8rem;
+}
+.ui-attachment-viewer-status { margin: 0; color: var(--neutral-paper); }
+.ui-attachment-viewer-placeholder {
+  display: grid;
+  max-width: 24rem;
+  justify-items: center;
+  gap: .5rem;
+  padding: 1.5rem;
+  border-radius: .8rem;
+  color: var(--color-text);
+  background: var(--color-raised);
+  text-align: center;
+}
+.ui-attachment-viewer-placeholder > strong { max-width: 100%; overflow-wrap: anywhere; }
+.ui-attachment-viewer-placeholder > span { color: var(--color-secondary); font-size: .8rem; }
+.ui-attachment-viewer-placeholder > p { margin: 0; color: var(--color-secondary); }
+.ui-attachment-viewer-placeholder > p[role="alert"] { color: var(--color-danger); }
+.ui-attachment-viewer-stage > .ui-attachment-viewer-step {
+  position: absolute;
+  top: 50%;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 999px;
+  color: var(--color-text);
+  background: var(--color-raised);
+  box-shadow: 0 .4rem 1.2rem var(--color-shadow);
+  transform: translateY(-50%);
+}
+.ui-attachment-viewer-stage > .ui-attachment-viewer-step:not(:disabled):hover { background: var(--color-hover); }
+.ui-attachment-viewer-step[data-direction="previous"] { left: .6rem; }
+.ui-attachment-viewer-step[data-direction="next"] { right: .6rem; }
+
+@media (max-width: 480px) {
+  .ui-attachment { width: 100%; }
+  .ui-attachments > li { flex: 1 1 100%; }
+  .ui-attachment-viewer-header { padding-inline: .75rem .25rem; gap: .25rem; }
+  .ui-attachment-viewer-download > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .ui-attachment-viewer-download.ui-button[data-appearance="compact"] {
+    width: 48px;
+    height: 48px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .ui-attachment-viewer-stage { padding: .75rem; }
+  .ui-attachment-viewer-stage > .ui-attachment-viewer-step { top: auto; bottom: .75rem; transform: none; }
+  .ui-attachment-viewer-step[data-direction="previous"] { left: calc(50% - 3.5rem); }
+  .ui-attachment-viewer-step[data-direction="next"] { right: calc(50% - 3.5rem); }
+  .ui-attachment-viewer-stage:has(.ui-attachment-viewer-step) { padding-bottom: 4.5rem; }
+}
