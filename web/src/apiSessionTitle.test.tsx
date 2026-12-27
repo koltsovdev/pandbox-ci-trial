@@ -1,15 +1,22 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
-import type { ComponentProps } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { MantineProvider } from "@mantine/core";
+import { cleanup, render as renderComponent, screen } from "@testing-library/react";
+import type { ComponentProps, ReactElement, ReactNode } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Session, TerminalResource } from "./api";
 import { HeadlessSandboxView } from "./HeadlessSandboxView";
 import { identifySandboxReadings } from "./features/statistics/SandboxUsageTable";
 import { apiSessionTitle } from "./sessionTitle";
 import { WorkspaceSidebar } from "./WorkspaceChrome";
 
-afterEach(cleanup);
+const wrapper = ({ children }: { children: ReactNode }) => <MantineProvider env="test">{children}</MantineProvider>;
+const render = (view: ReactElement) => renderComponent(view, { wrapper });
+
+beforeEach(() => {
+  vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const apiSandbox: Session = {
   id: "task", status: "ready", launch_mode: "headless", session_integration: "api", capabilities: [],
