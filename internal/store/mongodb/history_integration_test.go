@@ -21,6 +21,16 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+func historyMongoStore(t *testing.T) *Store {
+	t.Helper()
+	names := slices.Concat(historyCollections, []string{InstallationsCollection, ManagerLocksCollection})
+	store, ctx := mongoStoreWithCollections(t, names...)
+	if _, err := store.InstallationID(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func storedEvent(id string, seq uint64, at time.Time, text string) conversation.Event {
 	return conversation.Event{ConversationID: id, Seq: seq, Type: conversation.EventAgentText, Role: conversation.Primary, Agent: "claude", At: at,
 		Data: map[string]any{"text": text}, Full: true}
@@ -35,7 +45,7 @@ func TestEventFloorRefusesAndHides(t *testing.T) {
 	t.Run("a raise applied with its answer lost", lostRaiseAnswer)
 	t.Run("a deletion finished from a floor memory did not know", finishedFloorIsRemembered)
 	t.Run("a late write of a conversation with nothing more to remove", lateWriteGoesWithTheNextRound)
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for seq := uint64(1); seq <= 4; seq++ {
@@ -112,7 +122,7 @@ func TestEventFloorRefusesAndHides(t *testing.T) {
 // largest allowed event comes alone. What it fetches is bounded too.
 func TestEventReadsAreBoundedByBytes(t *testing.T) {
 	t.Run("what a page fetches", pagePrefetchIsBounded)
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	sizes := []int{1 << 20, 2 << 20, 10 << 20, 100}
@@ -205,7 +215,7 @@ func TestKeeperRemovesTheOldestHistoryFirst(t *testing.T) {
 	t.Run("the breakdown of the estimate", breakdownMatchesTheDocuments)
 	t.Run("conversations interleaved in time", interleavedConversationsCountOnce)
 	t.Run("within the limit while the quick use is above it", withinLimitWaitsForGrowth)
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	historyBase(t, store, base)
@@ -279,7 +289,7 @@ func TestKeeperRemovesTheOldestHistoryFirst(t *testing.T) {
 // A settled conversation found changed since (its revision moved) is not
 // marked; one that is not settled is never a unit.
 func TestMessageSetIsRemovedOnlyFromTheSettledRevision(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	historyBase(t, store, time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond))
 	if err := store.removeMessageSet(ctx, "ended", 2, time.Now().UTC()); err != nil {
@@ -304,7 +314,7 @@ func TestMessageSetIsRemovedOnlyFromTheSettledRevision(t *testing.T) {
 // between the first batch and the next one of the same cursor, and the
 // retained tail is served.
 func TestRemovedPrefixNeverHidesTheTail(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for seq := uint64(1); seq <= 300; seq++ {
@@ -355,7 +365,7 @@ func TestRemovedPrefixNeverHidesTheTail(t *testing.T) {
 // The end of a conversation's events counts a removal of its whole prefix
 // that runs between reading the last event and the floor.
 func TestEventsEndCountsAPrefixRemovedDuringTheRead(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for seq := uint64(1); seq <= 3; seq++ {
@@ -393,7 +403,7 @@ func TestEventsEndCountsAPrefixRemovedDuringTheRead(t *testing.T) {
 // the retry first finishes what was left marked, and only that.
 func TestKeeperRetriesAFailedPass(t *testing.T) {
 	t.Run("completed message sets", finishedSetsCostNothing)
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	installations := store.database.Collection(InstallationsCollection)
 	if err := store.database.RunCommand(ctx, bson.D{{Key: "collMod", Value: InstallationsCollection}, {Key: "validationLevel", Value: "off"}}).Err(); err != nil {
@@ -485,7 +495,7 @@ func TestKeeperRetriesAFailedPass(t *testing.T) {
 // caller read: the first save from none stored, each later one from the
 // one before; a stale revision changes nothing.
 func TestHistoryPolicyIsSavedOnlyFromTheExpectedRevision(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	policy, err := store.HistoryPolicy(ctx)
 	if err != nil || policy.Revision != 0 || policy.LimitBytes != DefaultHistoryLimit {

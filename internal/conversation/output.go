@@ -126,6 +126,7 @@ func (r *runner) apply(role Role, generation int, a *Participant, live *liveAgen
 		} else {
 			r.peerRequest(role, event.Sequence, data)
 			r.sandboxRequest(role, event.Sequence, data)
+			r.questionRequest(role, event.Sequence, data)
 		}
 		// A request inside a partial stdout line leaves the cursor before that
 		// line; its saved outcome answers the replay.
@@ -160,6 +161,7 @@ func eventsEstimate(kind string, observations []observation) int {
 	for _, o := range observations {
 		size += fullBytes(o)
 		switch o.kind {
+		case obsLimits: // publishes nothing
 		case obsTool:
 			size += event + authorBytes + toolInputLimit + nameLimit // a completion's recovered input
 		case obsText, obsReasoning, obsPlan, obsCompact:

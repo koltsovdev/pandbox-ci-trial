@@ -100,7 +100,7 @@ func (w *worker) routeInput(ctx context.Context, r *room, input *roomInput, firs
 				return inputRoute{}, nil
 			}
 			if role != conversation.Peer || body == "" {
-				w.replyToInput(r, first, *input, "Send /peer followed by a message as a new message to reach Peer.")
+				w.replyToInput(ctx, r, first, *input, "Send /peer followed by a message as a new message to reach Peer.")
 				return inputRoute{}, nil
 			}
 			return inputRoute{role: role, text: body}, nil
@@ -115,7 +115,7 @@ func (w *worker) routeInput(ctx context.Context, r *room, input *roomInput, firs
 		return inputRoute{role: conversation.Primary, text: text}, nil
 	}
 	if body == "" {
-		w.replyToInput(r, first, *input, "Send /peer followed by a message.")
+		w.replyToInput(ctx, r, first, *input, "Send /peer followed by a message.")
 		return inputRoute{}, nil
 	}
 	current, err := w.service.deps.Conversations.Get(ctx, w.owner, input.link.ConversationID)
@@ -126,7 +126,7 @@ func (w *worker) routeInput(ctx context.Context, r *room, input *roomInput, firs
 		return inputRoute{}, delivery.ErrLinkChanged
 	}
 	if !current.Paired() || current.Participant(conversation.Peer) == nil {
-		w.replyToInput(r, first, *input, "This is a solo room. Send your message without /peer to reach the Primary agent.")
+		w.replyToInput(ctx, r, first, *input, "This is a solo room. Send your message without /peer to reach the Primary agent.")
 		return inputRoute{}, nil
 	}
 	return inputRoute{role: conversation.Peer, text: body}, nil
@@ -155,7 +155,7 @@ func (w *worker) sayUnverifiedReply(ctx context.Context, r *room, target linkedR
 	if err == nil && current.ID == target.link.ConversationID && current.Paired() {
 		text = unverifiedPairReply
 	}
-	w.replyToInput(r, first, roomInput{link: target.link, generation: target.generation}, text)
+	w.replyToInput(ctx, r, first, roomInput{link: target.link, generation: target.generation}, text)
 }
 
 func (w *worker) sayToLink(ctx context.Context, r *room, target linkedRoom, text string) {

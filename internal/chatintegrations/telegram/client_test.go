@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -61,6 +63,44 @@ func TestBotAPIConfirmsDestinationAndDoesNotExposeToken(t *testing.T) {
 	var failure ConfigureFailure
 	if !errors.Is(err, errUnconfirmed) || !errors.As(err, &failure) || failure.Stage != getMeStage || failure.Class != "request_setup" {
 		t.Fatal("request setup error was not classified")
+	}
+}
+
+func TestBotAPIAmbiguousWriteKeepsSafeDiagnostics(t *testing.T) {
+	const private = "private response marker"
+	for _, test := range []struct {
+		name      string
+		transport roundTripFunc
+		want      writeFailure
+	}{
+		{"transport", func(*http.Request) (*http.Response, error) {
+			return nil, errors.New(private)
+		}, writeFailure{operation: "sendMessage", class: "transport"}},
+		{"timeout", func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("%s: %w", private, context.DeadlineExceeded)
+		}, writeFailure{operation: "sendMessage", class: "timeout"}},
+		{"broken body", func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(errors.New(private)))}, nil
+		}, writeFailure{operation: "sendMessage", class: "response_read", status: http.StatusOK}},
+		{"upstream status", func(*http.Request) (*http.Response, error) {
+			return botResponse(http.StatusBadGateway, map[string]any{"ok": false, "description": private})
+		}, writeFailure{operation: "sendMessage", class: "upstream_status", status: http.StatusBadGateway}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newClient(botToken)
+			api.http.Transport = test.transport
+			_, err := api.send(t.Context(), sendMessage{ChatID: testGroup, Text: private})
+			var failure writeFailure
+			if !errors.Is(err, errUnconfirmed) || !errors.As(err, &failure) || failure != test.want {
+				t.Fatalf("write failure = %+v, want %+v", failure, test.want)
+			}
+			diagnostic := err.Error()
+			if !strings.Contains(diagnostic, test.want.operation) || !strings.Contains(diagnostic, string(test.want.class)) ||
+				(test.want.status != 0 && !strings.Contains(diagnostic, fmt.Sprintf("HTTP %d", test.want.status))) ||
+				strings.Contains(diagnostic, botToken) || strings.Contains(diagnostic, private) {
+				t.Fatal("missing or unsafe Telegram write diagnosis")
+			}
+		})
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 type closeRequest struct {
 	ownerID, sessionID, terminalID, key string
 	force                               bool
+	authorize                           func(context.Context) error
 }
 
 // CloseTab accepts one durable close. Pending work survives transport loss.
@@ -21,7 +22,7 @@ func (s *Service) CloseTab(ctx context.Context, ownerID, terminalID, key string,
 	if record.EffectivePurpose() != PurposeWorkspace {
 		return Record{}, CloseOperation{}, ErrNotFound
 	}
-	op, err := s.closeWorkspace(ctx, closeRequest{ownerID, record.SessionID, terminalID, key, force})
+	op, err := s.closeWorkspace(ctx, closeRequest{ownerID: ownerID, sessionID: record.SessionID, terminalID: terminalID, key: key, force: force})
 	current, loadErr := s.Get(ctx, ownerID, terminalID)
 	if loadErr != nil && op.ID != "" && op.State != CloseFailed {
 		return record, op, err
@@ -30,6 +31,12 @@ func (s *Service) CloseTab(ctx context.Context, ownerID, terminalID, key string,
 }
 
 func (s *Service) CloseHeadless(ctx context.Context, ownerID, sessionID, key string) (CloseOperation, error) {
+	return s.CloseHeadlessAuthorized(ctx, ownerID, sessionID, key, nil)
+}
+
+// CloseHeadlessAuthorized rechecks a caller's revocable authority after
+// acquiring the same workspace gate used for accepting a chat link change.
+func (s *Service) CloseHeadlessAuthorized(ctx context.Context, ownerID, sessionID, key string, authorize func(context.Context) error) (CloseOperation, error) {
 	record, err := s.sessions.Get(ctx, ownerID, sessionID)
 	if err != nil {
 		return CloseOperation{}, err
@@ -37,7 +44,7 @@ func (s *Service) CloseHeadless(ctx context.Context, ownerID, sessionID, key str
 	if record.LaunchMode != session.LaunchHeadless {
 		return CloseOperation{}, ErrHeadlessCloseRequired
 	}
-	return s.closeWorkspace(ctx, closeRequest{ownerID: ownerID, sessionID: sessionID, key: key})
+	return s.closeWorkspace(ctx, closeRequest{ownerID: ownerID, sessionID: sessionID, key: key, authorize: authorize})
 }
 
 func (s *Service) closeWorkspace(ctx context.Context, request closeRequest) (CloseOperation, error) {
@@ -54,6 +61,11 @@ func (s *Service) closeWorkspace(ctx context.Context, request closeRequest) (Clo
 		return CloseOperation{}, err
 	}
 	defer release()
+	if request.authorize != nil {
+		if err := request.authorize(ctx); err != nil {
+			return CloseOperation{}, err
+		}
+	}
 	attempt, err := s.loadCloseAttempt(ctx, request)
 	if err != nil {
 		return CloseOperation{}, err
