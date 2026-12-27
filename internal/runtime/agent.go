@@ -28,6 +28,10 @@ const CapabilitySandboxMessengerV1 = "sandbox_messenger_v1"
 // its authenticated request on the execution's peer channel.
 const CapabilityChatFileExportV1 = "chat_file_export_v1"
 
+// CapabilityUserQuestionsV1 advertises that the peer channel and its MCP
+// server carry the question tools V1 defines.
+const CapabilityUserQuestionsV1 = "user_questions_v1"
+
 type ProcessProfile struct {
 	Version    int      `json:"version" bson:"version"`
 	ID         string   `json:"id" bson:"id"`

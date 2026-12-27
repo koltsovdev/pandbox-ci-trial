@@ -365,6 +365,12 @@ func classifyRetained(err error, service bool) (string, string) {
 		return RecoveryVolumeMismatch, "a volume of the sandbox is not the one it had; automatic recovery stopped"
 	case errors.Is(err, appRuntime.ErrSandboxIdentityMismatch):
 		return RecoveryIdentityMismatch, "a container of the sandbox does not match this sandbox; automatic recovery does not start it"
+	case errors.Is(err, appRuntime.ErrSandboxOutsidePool):
+		return RecoveryIdentityMismatch, "the sandbox was created outside the shared resource limit; it can be closed but is not started outside the limit"
+	case errors.Is(err, appRuntime.ErrResourcePoolBlocked):
+		// The pool waits for the owner to close the sandboxes it lists;
+		// a temporary refusal is retried like any other start failure.
+		return RecoveryStartFailed, "the shared sandbox resource limit waits for other sandboxes to be closed; automatic recovery does not start the sandbox outside it"
 	}
 	return "", ""
 }

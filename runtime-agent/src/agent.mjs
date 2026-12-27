@@ -1,6 +1,6 @@
 import {writeAgentGuides, guideFailureCode} from './agent-guide.mjs';
 import { openClaudeContextChannel } from './claude-context-channel.mjs';
-import { CHAT_FILE_REQUEST, openPeerChannel, PEER_KEY_PATTERN, peerSocketPath, SANDBOX_LIST, SANDBOX_SEND } from './peer-channel.mjs';
+import { CHAT_FILE_REQUEST, openPeerChannel, PEER_KEY_PATTERN, peerSocketPath, SANDBOX_LIST, SANDBOX_SEND, USER_QUESTION_ASK, USER_QUESTION_CLOSE } from './peer-channel.mjs';
 const LIVE_INPUT_MAX_BYTES = 256 * 1024;
 const LIVE_INPUT_TIMEOUT_MS = 10_000;
 const PEER_REPLY_TIMEOUT_MS = 30_000;
@@ -8,6 +8,7 @@ const PEER_REPLY_TIMEOUT_MS = 30_000;
 // server carry the messenger between sandboxes.
 const SANDBOX_MESSENGER_CAPABILITY = 'sandbox_messenger_v1';
 const CHAT_FILE_EXPORT_CAPABILITY = 'chat_file_export_v1';
+const USER_QUESTIONS_CAPABILITY = 'user_questions_v1';
 import { trustedClaudeEnvironment } from './claude-environment.mjs';
 import { transportMetrics } from './transport-metrics.mjs';
 import { createAPIRelay } from './api-relay.mjs';
@@ -15,7 +16,7 @@ import { startAPIHTTP } from './api-http.mjs';
 import { createMultiplexer, MAX_LOGICAL_CHANNELS } from './multiplex.mjs';
 import { agentObservationCurrent, createSandboxMetadata } from './sandbox-metadata.mjs';
 import {materializeEnvironmentContext,renderEnvironmentGuide} from './environment-context.mjs';
-import {DOWNLOAD_CACHE} from './project-preparation.mjs';
+import {DOWNLOAD_CACHE, PRIVATE_BROWSER_PATH} from './project-preparation.mjs';
 import {processProfileEnvironment} from './process-spec.mjs';
 import {failureDiagnostic,sanitizeFailure} from './failure-diagnostics.mjs';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -32,6 +33,7 @@ import headless from '@xterm/headless';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { decodeFrames, frameByteLength, MAX_FRAME_BYTES } from './framing.mjs';
 import { buildProcessSpec, createProcessSpecTransfer, loadProcessProfile, publicProcessProfile } from './process-spec.mjs';
+import { activateToolLaunch, ToolMountRejected } from './tool-launch.mjs';
 import { ClientWriter } from './client-writer.mjs';
 import { atomicJSON, readJSON } from './durable-store.mjs';
 import { cleanupTerminal } from './terminal-cleanup.mjs';
@@ -45,7 +47,7 @@ import { createTerminalEngine, defaultVTState, VT_PROFILE, XTERM_PATCH_VERSION }
 import { startClaudeObserverProcess } from './claude-observer-process.mjs';
 import { startCodexObserverProcess } from './codex-observer.mjs';
 import { createControlHelperBudget } from './bounded-control-helpers.mjs';
-import { DiagnosticJournal, uncoveredInterval } from './diagnostic-journal.mjs';
+import { DiagnosticJournal } from './diagnostic-journal.mjs';
 import { startExecutionDiagnostics } from './execution-diagnostics.mjs';
 import { diagnosticMetadata } from './diagnostic-metadata.mjs';
 import { startCodexAuthOwner } from './codex-auth-owner.mjs';
@@ -115,7 +117,8 @@ export async function startAgent(options = {}) {
   const socketPath = resolve(options.socketPath ?? process.env.PANDBOX_RUNTIME_SOCKET ?? join(stateDir, 'agent.sock'));
   const workspace = resolve(options.workspace ?? process.env.PANDBOX_RUNTIME_WORKSPACE ?? '/workspace/repo');
   const supervisorPath = resolve(options.supervisorPath ?? process.env.PANDBOX_SUPERVISOR ?? '/opt/pandbox/runtime/bin/pandbox-supervisor');
-  const processProfilePath = resolve(options.processProfilePath ?? process.env.PANDBOX_PROCESS_PROFILE ?? '/opt/pandbox/runtime/process-profile.json');
+  const baseProcessProfile = resolve(options.processProfilePath ?? process.env.PANDBOX_PROCESS_PROFILE ?? '/opt/pandbox/runtime/process-profile.json');
+  const processProfilePath = await activateToolLaunch(process.env.PANDBOX_TOOL_LAUNCH, baseProcessProfile);
   const cgroupProbePath = resolve(options.cgroupProbePath ?? process.env.PANDBOX_CGROUP_PROBE ?? '/opt/pandbox/runtime/bin/pandbox-cgroup-probe');
 	const fileHelperPath = resolve(options.fileHelperPath ?? process.env.PANDBOX_FILE_HELPER ?? '/opt/pandbox/runtime/bin/pandbox-runtime-bridge');
 	const processProfile = await loadProcessProfile(processProfilePath, options.processProfile);
@@ -187,7 +190,7 @@ export async function startAgent(options = {}) {
     session_id: options.sessionID ?? process.env.PANDBOX_SESSION_ID ?? '',
     role: options.role ?? process.env.PANDBOX_ROLE ?? 'workspace',
     incarnation: randomUUID(),
-    capabilities: [...CURRENT_CONTRACT.capabilities, ...(cgroupCapability ? ['cgroup_v2', 'cgroup_kill', 'atomic_cgroup_launch', 'container_init_reaping_v1'] : []), ...(codexAuthProjection ? ['codex_auth_projection_v1'] : []), ...(preparedCodexAuthContext ? [CODEX_AUTH_BOOTSTRAP_CAPABILITY] : []), SANDBOX_MESSENGER_CAPABILITY, CHAT_FILE_EXPORT_CAPABILITY],
+    capabilities: [...CURRENT_CONTRACT.capabilities, ...(cgroupCapability ? ['cgroup_v2', 'cgroup_kill', 'atomic_cgroup_launch', 'container_init_reaping_v1'] : []), ...(codexAuthProjection ? ['codex_auth_projection_v1'] : []), ...(preparedCodexAuthContext ? [CODEX_AUTH_BOOTSTRAP_CAPABILITY] : []), SANDBOX_MESSENGER_CAPABILITY, CHAT_FILE_EXPORT_CAPABILITY, USER_QUESTIONS_CAPABILITY],
     vt_profile: VT_PROFILE,
     process_profile: publicProcessProfile(processProfile),
 	...(preparedCodexAuthContext ? { codex_auth_owner: publicCodexAuthContext(preparedCodexAuthContext) } : {}),
@@ -231,6 +234,15 @@ export async function startAgent(options = {}) {
 		audit_events_dropped_total: 0,
 		audit_append_failures_total: 0,
 	};
+	const flushRetentionGap = async () => {
+		const flushed = await diagnosticJournal.flushRetentionGap(performance.now(), (loss, sequence) => ({
+			action: 'diagnostic_delivery_gap', runtime_incarnation: identity.incarnation, resource_type: 'runtime',
+			resource_id: identity.incarnation, reason: 'local_capacity', outcome: 'dropped',
+			occurred_at: new Date().toISOString(), sequence,
+			liveness: { authority: 'trusted_runtime', phase: 'retention', ...loss },
+		}));
+		if (flushed) auditState = { latest_sequence: diagnosticJournal.latest };
+	};
 	const recordAudit = (action, fields = {}) => {
 		if (!auditOpen) return Promise.resolve(null);
 		if (auditQueue.size + auditQueue.pending >= AUDIT_PENDING_LIMIT) {
@@ -260,12 +272,7 @@ export async function startAgent(options = {}) {
 		stagedSequence = event.sequence;
 		await diagnosticJournal.append(fields.reason==='periodic'?'periodic':'critical',Buffer.from(JSON.stringify(event)));
         auditState = {latest_sequence:diagnosticJournal.latest};
-        if(diagnosticJournal.dropped.length){
-         const ranges=diagnosticJournal.dropped.splice(0);
-         const gap={action:'diagnostic_delivery_gap',runtime_incarnation:identity.incarnation,resource_type:'runtime',resource_id:identity.incarnation,reason:'local_capacity',outcome:'dropped',occurred_at:new Date().toISOString(),sequence:diagnosticJournal.latest+1,liveness:{authority:'trusted_runtime',phase:'retention',dropped_count:ranges.length,source_sequence:ranges.reduce((n,x)=>Math.min(n,x.from),Infinity),source_offset:ranges.reduce((n,x)=>Math.max(n,x.through),0),...uncoveredInterval(ranges)}};
-         await diagnosticJournal.append('critical',Buffer.from(JSON.stringify(gap)));
-         auditState = {latest_sequence:diagnosticJournal.latest};
-        }
+		await flushRetentionGap();
 		return event;
 		}).catch(error => {
 			metricTotals.audit_append_failures_total++;
@@ -1650,9 +1657,9 @@ export async function startAgent(options = {}) {
   // Pair channel request: append it to the execution's own journal (ordered
   // with its output, replayable after a Manager reconnect) and wait for V1's
   // explicit decision. Requests past their deadline are ignored by V1. A
-  // send_to_peer is `peer.request`. Messenger and chat file requests use
+  // send_to_peer is `peer.request`. Messenger, chat file and question requests use
   // their own types so older Managers can ignore them safely.
-  async function publishPeerRequest(execution, { kind, sandbox, text, path }, append) {
+  async function publishPeerRequest(execution, { kind, sandbox, text, path, arguments: args }, append) {
     if (execution.output_complete) return { ok: false, code: 'peer_unavailable', message: 'The agent process has ended.' };
     // Without a journal V1 can never see the request.
     if (execution.output_unavailable) return { ok: false, code: 'peer_unavailable', message: 'The agent output journal is unavailable.' };
@@ -1662,6 +1669,7 @@ export async function startAgent(options = {}) {
     const request = { type: kind ?? 'peer.request', ...envelope };
     if (kind === CHAT_FILE_REQUEST) request.path = path;
     else if (kind === SANDBOX_SEND) Object.assign(request, { sandbox, text });
+    else if (kind === USER_QUESTION_ASK || kind === USER_QUESTION_CLOSE) request.arguments = args;
     else if (kind === undefined) request.text = text;
     const event = Buffer.from(JSON.stringify(request));
     if (event.length > 120 * 1024) return { ok: false, code: 'message_too_large', message: 'The message exceeds the pair transport limit.' };
@@ -2279,7 +2287,12 @@ export async function startAgent(options = {}) {
   if (message.type === 'environment.context') {
    if(!admissionOpen || identity.role!=='workspace')throw protocolError('admission_closed','Workspace admission is closed');
    const selected=message.context?.browser_path??'';
-   if(selected && !['/opt/pandbox/environment/browsers','/workspace/.pandbox-browsers'].includes(selected))throw protocolError('environment_context_invalid','Browser path is invalid');
+   // Project preparation reuses the browser from its frozen process profile,
+   // or installs the project's revision in its private workspace directory.
+   if(selected && selected!==processProfile.environment.PLAYWRIGHT_BROWSERS_PATH &&
+      selected!==PRIVATE_BROWSER_PATH && selected!=='/opt/pandbox/environment/browsers') {
+    throw protocolError('environment_context_invalid','Browser path is invalid');
+   }
    const result=await environmentContextQueue.add(()=>materializeEnvironmentContext(message.context,{identity,stateDir,publicDir:options.environmentContextDir??'/run/pandbox',writeGuide:writeEnvironmentGuide}));
    browserPath=selected;
    await recordAudit('environment_context_materialized',{revision:result.revision,outcome:'confirmed'});
@@ -2362,7 +2375,13 @@ export async function startAgent(options = {}) {
 		if (!admissionOpen && message.type === 'execution.start' && message.admission_operation_id !== admission.operation_id) throw protocolError('admission_closed','sandbox lifecycle admission is closed');
 		if (message.type === 'runtime.diagnostics') {
 			if (!Number.isSafeInteger(message.after_sequence) || message.after_sequence < 0) throw protocolError('invalid_cursor', 'diagnostic audit cursor is invalid');
-			await auditQueue.add(() => {});
+			await auditQueue.add(async () => {
+				try { await flushRetentionGap(); }
+				catch (error) {
+					metricTotals.audit_append_failures_total++;
+					options.logger?.warn?.('persist diagnostic retention gap', { error });
+				}
+			});
 			const earliest = diagnosticJournal.earliest;
 			const through = message.through_sequence === undefined ? auditState.latest_sequence : message.through_sequence;
 			if (!Number.isSafeInteger(through) || through < message.after_sequence || through > auditState.latest_sequence) throw protocolError('invalid_cursor', 'diagnostic audit traversal bound is invalid');
@@ -2733,8 +2752,11 @@ export async function startAgent(options = {}) {
     socket.on('data', decoder);
   });
   const executionKeepalive = setInterval(() => {
+    // The last sampled sandbox oom_kill count rides along when known; the
+    // Manager tells a working agent when it rises.
+    const kills = executionDiagnostics.sandboxOOMKills?.();
     for (const client of clients) for (const id of client.executionSubscriptions ?? []) {
-      send(client, {type:'execution.keepalive',execution_id:id,runtime_incarnation:identity.incarnation});
+      send(client, {type:'execution.keepalive',execution_id:id,runtime_incarnation:identity.incarnation,...(Number.isSafeInteger(kills) ? {sandbox_oom_kills:kills} : {})});
     }
   }, 10000);
   executionKeepalive.unref?.();
@@ -3116,7 +3138,11 @@ async function awaitSupervisorAcceptance(filename, timeout = 5_000, supervisorPr
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const agent = await startAgent();
+  const agent = await startAgent().catch(error => {
+    if (!(error instanceof ToolMountRejected)) throw error;
+    console.error(error.message);
+    process.exit(error.exitCode);
+  });
   const shutdown = async () => { await agent.close({ terminate: true }); process.exit(0); };
   process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
 }

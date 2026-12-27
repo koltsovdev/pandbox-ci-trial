@@ -2,14 +2,12 @@ package conversation
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/session"
 )
-
-// settingsTimeout bounds one read of the owner pair settings.
-const settingsTimeout = 5 * time.Second
 
 // runner owns one pair. Every state change runs on its goroutine, in the
 // order the commands arrive; readers and API calls only post commands.
@@ -21,9 +19,9 @@ type runner struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	live        [2]*liveAgent
-	settings    Settings
-	settingsAt  time.Time
+	live [2]*liveAgent
+	// admission measures the send command that runs now (admission_timing.go).
+	admission   *admissionTiming
 	provisionBy time.Time
 	// rateTimers wake a participant's pump when a partner message held by
 	// messages_per_minute may leave.
@@ -39,6 +37,11 @@ type runner struct {
 	messengerAttempt session.MessengerMode
 	// A confirmed sandbox fence remains valid if the projection save must retry.
 	messengerFence messengerFence
+	// codexTold is what the primary's Codex thread was last told about the
+	// messenger: by its start instructions or a notice (codex_notice.go).
+	// Memory only; nil until the next generation reads it from the stored
+	// start_tools of the process before it.
+	codexTold *bool
 	// halfStarts: a start the previous Manager did not finish, or one whose
 	// Create answer was lost, not resolved yet; localHalf: that start began
 	// in this Manager (its state and reason are its own).
@@ -186,6 +189,11 @@ type liveAgent struct {
 	// accepting: V1 stored the execution but the runtime has not confirmed
 	// its start (awaitAcceptance): nothing is written to it yet.
 	accepting bool
+	// A terminal frame is waiting for the asynchronous sandbox lookup.
+	checkingSandboxAtExit bool
+	// memoryNoticeAt is when this process's agent was last told of a
+	// memory kill in its sandbox.
+	memoryNoticeAt time.Time
 }
 
 func newLiveAgent(generation int) *liveAgent {
@@ -218,12 +226,14 @@ func (r *runner) confirm() {
 }
 
 // A stored status change invalidates the conversation list. Changes to the
-// working summary or its ordering timestamp only refresh the sidebar.
+// working summary, its ordering timestamp or the open questions only refresh
+// the sidebar.
 func (r *runner) confirmStored(stored Conversation) {
 	if r.confirmed.ID != "" {
 		if stored.Status != r.confirmed.Status {
 			r.service.notifyConversationChanged(stored)
-		} else if !stored.ActivityAt.Equal(r.confirmed.ActivityAt) || stored.WorkSummary() != r.confirmed.WorkSummary() {
+		} else if !stored.ActivityAt.Equal(r.confirmed.ActivityAt) || stored.WorkSummary() != r.confirmed.WorkSummary() ||
+			!slices.Equal(stored.OpenQuestions(), r.confirmed.OpenQuestions()) {
 			r.service.notifyConversationActivity(stored)
 		}
 	}
@@ -236,7 +246,7 @@ func (r *runner) snapshot() Conversation {
 	snapshot := r.confirmed.Clone()
 	snapshot.Unpublished = snapshot.EventSeq - min(r.storedSeq, snapshot.EventSeq)
 	if !snapshot.Status.Terminal() {
-		idle := r.currentSettings().IdleSeconds
+		idle := idleSeconds
 		snapshot.IdleSeconds = &idle
 	}
 	return snapshot
@@ -333,7 +343,7 @@ func (r *runner) run(recovered bool) {
 		select {
 		case fn := <-r.commands:
 			fn()
-			r.idleAtOnce()
+			r.afterTerminalInspection()
 		case <-poll.C:
 			if r.conv.Status == StatusProvisioning {
 				r.provision()
@@ -367,19 +377,4 @@ func (r *runner) unpersisted() bool {
 func (r *runner) settled() bool {
 	return r.fenced || (r.conv.Status.Terminal() && !r.unpersisted() && len(r.conv.Finished) == 0 && len(r.conv.FinishedOperations) == 0 &&
 		!r.conv.configurationOwed() && !r.conv.linksOwed())
-}
-
-func (r *runner) currentSettings() Settings {
-	if r.settingsAt.IsZero() || r.service.now().Sub(r.settingsAt) > settingsRefresh {
-		ctx, cancel := context.WithTimeout(r.ctx, settingsTimeout)
-		value, err := r.service.settings.LoadSettings(ctx, r.conv.OwnerID)
-		cancel()
-		if err == nil && value.Valid() {
-			r.settings = value
-		} else if !r.settings.Valid() {
-			r.settings = DefaultSettings()
-		}
-		r.settingsAt = r.service.now()
-	}
-	return r.settings
 }

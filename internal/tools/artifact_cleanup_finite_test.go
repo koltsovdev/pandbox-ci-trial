@@ -120,7 +120,7 @@ func TestCleanupBlocksOnceAfterRetryLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 3 {
-		_ = worker.BuildOne(context.Background())
+		_, _ = worker.cleanupOne(context.Background())
 	}
 	if cleaner.calls != 1 || repository.blocked != 1 || repository.deferred || !repository.artifact.CleanupBlocked || repository.artifact.CleanupPending {
 		t.Fatalf("cleanup was not terminal after one attempt: calls=%d blocked=%d deferred=%t artifact=%+v", cleaner.calls, repository.blocked, repository.deferred, repository.artifact)
@@ -154,7 +154,7 @@ func TestPendingCleanupDefersToQuietPeriodWithoutBlocking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = worker.BuildOne(context.Background())
+	_, _ = worker.cleanupOne(context.Background())
 	if repository.blocked != 0 || !repository.deferred || repository.deferredDelay < 59*time.Minute {
 		t.Fatalf("pending cleanup: blocked=%d deferred=%t delay=%s", repository.blocked, repository.deferred, repository.deferredDelay)
 	}

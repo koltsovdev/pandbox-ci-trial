@@ -3,9 +3,11 @@ package workspace
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/integrations"
 )
 
@@ -41,5 +43,30 @@ func TestClaudeConnectionFlowsThroughWorkspace(t *testing.T) {
 	empty, err := (ServiceSource{}).IntegrationStatus(t.Context(), "owner")
 	if err != nil || empty.Claude.State != "not_connected" {
 		t.Fatalf("missing service: %+v %v", empty, err)
+	}
+}
+
+func TestSubscriptionLimitsFlowThroughWorkspace(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	usage := func(percent int64) *agents.SubscriptionUsage {
+		return &agents.SubscriptionUsage{Plan: "pro", MeasuredAt: now, Windows: []agents.SubscriptionWindow{{Scope: "model", DurationMinutes: 10080, UsedPercent: percent, ResetsAt: now.Add(time.Hour), MeasuredAt: now}}}
+	}
+	source := ServiceSource{Integrations: &claudeStatusReader{status: integrations.Status{
+		Codex:  integrations.CodexConnectionStatus{State: "connected", SubscriptionLimits: usage(82)},
+		Claude: integrations.ClaudeConnectionStatus{State: "verified", SubscriptionLimits: usage(0)}}}}
+	projection, err := source.IntegrationStatus(t.Context(), "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(integrationMessageForDelivery(Message{Kind: "integrations", Data: &projection}, now).Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received integrations.Status
+	if err := json.Unmarshal(raw, &received); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(received.Codex.SubscriptionLimits, usage(82)) || !reflect.DeepEqual(received.Claude.SubscriptionLimits, usage(0)) {
+		t.Fatalf("usage lost in workspace: %s", raw)
 	}
 }

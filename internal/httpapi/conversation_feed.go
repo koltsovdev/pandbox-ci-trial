@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -104,6 +105,31 @@ func (api conversationAPI) history(w http.ResponseWriter, r *http.Request, owner
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+	if logger, _ := r.Context().Value(loggerContextKey{}).(*slog.Logger); logger != nil {
+		logger.LogAttrs(r.Context(), slog.LevelInfo, "Conversation history page", historyPageAttrs(r.PathValue("id"), before, after, page)...)
+	}
+}
+
+func historyPageAttrs(id string, before, after *uint64, page conversation.HistoryPage) []slog.Attr {
+	direction := "initial"
+	var b, a uint64
+	if before != nil {
+		direction, b = "older", *before
+	}
+	if after != nil {
+		direction, a = "newer", *after
+	}
+	// A floor above zero is the durable retention floor; no derived reason.
+	o := page.Observation
+	return []slog.Attr{
+		slog.String("event", "conversation_history_page"), slog.String("conversation_id", id),
+		slog.String("sandbox_id", o.SessionID), slog.String("session_id", o.SessionID),
+		slog.String("history_direction", direction), slog.Uint64("history_before", b), slog.Uint64("history_after", a),
+		slog.Uint64("history_floor", page.Floor),
+		slog.Bool("history_has_more", page.HasMore), slog.Int("history_events", len(page.Events)),
+		slog.Uint64("history_first_seq", o.FirstSeq), slog.Uint64("history_last_seq", o.LastSeq),
+		slog.Uint64("history_continuation_seq", o.ContinuationSeq), slog.String("history_continuation_kind", o.ContinuationKind),
+	}
 }
 
 func (api conversationAPI) historyFile(w http.ResponseWriter, r *http.Request, ownerID string) {

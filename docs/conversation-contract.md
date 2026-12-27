@@ -17,6 +17,16 @@ or `sessions:write`, as required by the endpoint. Handle errors by
   The result means the input was accepted. Wait for a delivery event or read the
   message outcome to learn whether it reached the agent. An `unknown` outcome
   may have reached the process. Retry the same key to read that outcome.
+- The first agent of a new sandbox can put questions to the user when the
+  create has `ask_questions: true`. This does not change later. With
+  `session_id` the field is refused. `GET /v1/questions` lists the questions, and
+  `POST /v1/conversations/{id}/questions/{number}/answer` answers one with
+  `choice` (the number of an option), `text` (an own answer, or a comment on
+  the choice), or both. The answer is admitted as a message to the agent: the
+  202 carries that message. A question that has an outcome already is
+  `409 question_closed`. Both endpoints need the owner's browser session.
+  A question has 3 to 5 options. A yes/no question has exactly two, labeled
+  `yes` and `no` in this order, so its `choice` is 1 for yes and 2 for no.
 - To send files with input, upload them to the conversation's sandbox first.
   Pass the uploaded names with `attachments`. The participant receives their
   sandbox paths. Editing a message keeps its existing attachments.
@@ -28,6 +38,28 @@ or `sessions:write`, as required by the endpoint. Handle errors by
   resource and rejects a different request with the same key. Create keys
   are scoped to the owner. Message and cancel keys share a space within the
   conversation.
+- A send can carry `client_ref`, a client's reference for one logical send:
+  16 to 64 characters from `A-Z a-z 0-9 _ -`. Absent, `null` and `""` all mean
+  none. Generate it and the `Idempotency-Key` as two independent random values
+  (for example two UUIDs), and freeze both with the request: a retry repeats
+  the same body. A reference equal to the key is `400 invalid_request`; a
+  missing key is `400 idempotency_key_required` first. The reference is part of
+  the request, so the same key with another reference, or none after one, is
+  `409 idempotency_conflict`, and that error carries no message and no
+  reference.
+- The reference comes back unchanged as `client_ref` on the message (the 202,
+  GET, PATCH, DELETE and the error envelopes that carry the message) and on its
+  `user.input` event, in `/history` pages and on the event stream. It is
+  immutable: an edit, a delivery, a cancel and the archived outcome keep it. A
+  client matches it only against its own unconfirmed rows in one conversation,
+  in either order of the 202 and the event. It is a correlation hint, not an
+  identity: the server neither enforces nor promises uniqueness, never merges
+  two messages by it, and `message_id` stays the row's key. Two messages with
+  one reference are a client error. A replay of the request makes no second
+  event, so no second Telegram or Mattermost quote; neither messenger ever
+  shows the reference, and logs never carry it. Messages sent without one
+  (older ones, messenger input, partner and sandbox messages) have no
+  `client_ref`; clients must cope with its absence.
 
 ## Snapshot and cursor
 
@@ -89,7 +121,7 @@ Fields may be absent when they do not apply or are unknown.
 | `agent.turn` | `phase`, `kind`, `started_at`, `message_ids`. Completion can include `status`, `model`, `effort`, `service_tier`, `completed_at`, `duration_ms`, `usage`, `usage_incomplete`, `output_gap`, `failure`, and `reason`. |
 | `agent.text` | `text` is a complete text item. |
 | `agent.tool` | `tool_id`, `phase`, `name`, `input`, `output`, `is_error`, `exit_code`, `started_at`, `completed_at`, and `duration_ms`. |
-| `agent.file.export` | `export_id`, `name` (safe basename) and `size` in bytes. A file was queued for the linked chat. This event confirms admission to the queue. |
+| `agent.file.export` | `export_id`, `name` (safe basename) and `size` in bytes. The web conversation offers the file for download while the sandbox is running. If a connected chat can receive files, the file is also queued for it, and the web download works only while the same sandbox runtime still holds the same bytes. Otherwise Pandbox saves a copy in the sandbox, and later changes of the original file or a restart of the container do not affect the download. This event confirms admission, not delivery to the chat. |
 | `agent.context` | `model`, `used`, `window`, `threshold`, `percentage_base`, `limit`, and `percentage`. |
 | `agent.compact` | `occurrence_id`, `trigger`, `threshold`, `before_tokens`, and `after_tokens`. |
 | `agent.background` | `task_id`, `phase`, and `description`. |
@@ -98,13 +130,14 @@ Fields may be absent when they do not apply or are unknown.
 | `agent.notice`, `agent.notice.delivered` | `message_id`, `to`, and, on the initial notice, `reason` and `text`. |
 | `agent.process` | `reason` for a confirmed participant process start. |
 | `agent.subagent` | Identifiers and status of subagent work, including `kind`, `phase`, `tool_id`, `name`, `status`, `tool`, `parent_tool_use_id`, `agent_id`, `task_id`, `thread_id`, and `reason`. |
-| `user.input` | `message_id`, `to`, `text`, `delivery`, and optional `attachments` with `file` and `path`. |
+| `user.input` | `message_id`, `to`, `text`, `delivery`, optional `attachments` with `file` and `path`, `from_web: true` for an input admitted from a browser principal, `client_ref` when the send had one, and `question_id` when the input answers a question of the agent. |
 | `message`, `message.refused` | Participant-to-participant messages. Accepted messages include `message_id`, `from`, `to`, `from_agent`, `to_agent`, and `text`. A refusal includes `from`, `to`, `code`, and `reason`. |
 | `message.sending`, `message.delivered` | `message_id`, `to`, and the `generation` being written or the confirmed `turn_id`, respectively. |
 | `message.dropped`, `message.unknown`, `message.requeued` | `message_id`, `to`, and `reason`. Requeued input was not delivered and returns to accepted. |
 | `message.edited` | `message_id`, `revision`, `text`, and any retained `attachments`. |
 | `sandbox.message` | `message_id`, `direction`, `from`, `to`, `text`, and `admission` for sent messages. Endpoints identify the sandbox, session and conversation. |
 | `sandbox.message.refused` | `sandbox`, `code`, `reason`, and, when the destination is known, `message_id` and `to`. |
+| `user.question` | `question_id`, `phase` and `question`. Phase `asked` adds `context`, `problem`, `options` with `label`, `pros`, `cons` and `effort_hours`, `recommended` (the number of an option, from 1), `reason`, `blocks_task` and optional `details`. Phase `answered` adds `message_id` and `choice` with `choice_label`, `answer` (the user's own text or comment), or both. Phase `withdrawn` adds `close_reason`: the agent closed the question. Phase `room_closed`: the conversation ended first. Only `answered` is a decision of the user. |
 | `operation.state` | `operation_id`, `kind`, `state`, `state_reason`, `target_turn_id`, and when known `message_id`, `answer`, and `target_end`. |
 
 Codex output events can include `data.author_selection` with the model
