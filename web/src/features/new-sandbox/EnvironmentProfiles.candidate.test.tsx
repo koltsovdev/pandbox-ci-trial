@@ -22,7 +22,7 @@ const profile = (candidate: EnvironmentProfile['candidate']): EnvironmentProfile
 async function edit(p: EnvironmentProfile) {
   vi.spyOn(api,'environmentProfiles').mockResolvedValue({profiles:[p], server_time: new Date().toISOString()})
   render(<MantineProvider><EnvironmentProfiles opened selectedID="profile-a" onSelect={()=>{}} /></MantineProvider>)
-  fireEvent.click(await screen.findByRole('button',{name:/^Edit$/}))
+  fireEvent.click(await screen.findByRole('button',{name:`Edit profile ${p.name}`}))
 }
 
 it('opens the pending candidate and reports that it is being verified', async () => {
@@ -40,7 +40,7 @@ it('saving the unchanged candidate sends no definition edit', async () => {
   const update = vi.spyOn(api,'updateEnvironmentProfile')
   await edit(profile({definition:pending,state:'verifying'}))
   fireEvent.click(screen.getByRole('button',{name:'Save changes'}))
-  expect(await screen.findByRole('button',{name:/^Edit$/})).toBeInTheDocument()
+  expect(await screen.findByRole('button',{name:'Edit profile Backend'})).toBeInTheDocument()
   expect(update).not.toHaveBeenCalled()
 })
 

@@ -374,7 +374,7 @@ test('the independent chat_files MCP group sends only a path through the authent
   const seen = [];
   const { path } = await channel(t, request => {
     seen.push(request);
-    return { ok: true, message_id: 'export-1' };
+    return { ok: true, message_id: 'export-1', ...(request.path === 'repo/web.png' ? { message: 'Web only.' } : {}) };
   });
   const tools = toolsOf({ PANDBOX_PEER_TOOLS: 'chat_files' });
   assert.deepEqual(tools, [CHAT_FILE_TOOL]);
@@ -386,6 +386,8 @@ test('the independent chat_files MCP group sends only a path through the authent
   await call({ path: 'repo/test results.txt' });
   assert.deepEqual(seen, [{ kind: 'chat.file.request', path: 'repo/test results.txt' }]);
   assert.equal(replies.pop().result.content[0].text, 'Accepted by V1 for delivery as export export-1.');
+  await call({ path: 'repo/web.png' });
+  assert.equal(replies.pop().result.content[0].text, 'Accepted by V1 for delivery as export export-1. Web only.');
   for (const args of [{ path: 'repo/file', session_id: 'other' }, { path: '../file' }, { path: 'repo//file' }, { path: '/workspace/file' }, { path: 9 }]) {
     await call(args);
     assert.equal(replies.pop().result.isError, true);
@@ -393,5 +395,5 @@ test('the independent chat_files MCP group sends only a path through the authent
   const rejected = await raw(path, { key, type: 'chat.file.request', path: 'repo/file', channel_id: 'other' });
   assert.equal(rejected.code, 'invalid_request');
   assert.equal((await sendFileToChat(path, 'b'.repeat(32), 'repo/file')).code, 'stale_process');
-  assert.equal(seen.length, 1);
+  assert.equal(seen.length, 2);
 });

@@ -29,13 +29,24 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 async function edit(onSelect = vi.fn()) {
   render(<MantineProvider><EnvironmentProfiles opened selectedID={custom.id} onSelect={onSelect} /></MantineProvider>);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: `Edit profile ${custom.name}` }));
   return onSelect;
 }
 async function confirm() {
   fireEvent.click(screen.getByRole("button", { name: "Delete this profile" }));
   fireEvent.click(await screen.findByRole("button", { name: "Delete profile" }));
 }
+it("returns to the same pencil without selecting its card", async () => {
+  const onSelect = vi.fn();
+  render(<MantineProvider><EnvironmentProfiles opened selectedID={fallback.id} onSelect={onSelect} /></MantineProvider>);
+  const pencil = await screen.findByRole("button", { name: `Edit profile ${custom.name}` });
+  fireEvent.click(pencil);
+  expect(screen.getByRole("textbox", { name: "Profile name" })).toHaveValue(custom.name);
+  fireEvent.click(screen.getByRole("button", { name: "Back to New sandbox" }));
+  expect(pencil).toHaveFocus();
+  expect(onSelect).not.toHaveBeenCalledWith(expect.objectContaining({ id: custom.id }));
+});
+
 it("confirms the saved identity, preserves the renamed draft on Cancel and Escape, and returns trigger focus", async () => {
   await edit();
   fireEvent.change(screen.getByRole("textbox", { name: "Profile name" }), { target: { value: "Unsaved name" } });

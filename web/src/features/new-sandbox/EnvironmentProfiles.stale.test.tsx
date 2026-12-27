@@ -40,7 +40,7 @@ it.each(['create', 'update'] as const)('a list started before %s cannot replace 
   }
   render(<MantineProvider><Parent /></MantineProvider>)
   await waitFor(() => expect(screen.getByTestId('selection')).toHaveTextContent(action === 'create' ? 'default:1' : 'profile-a:1'))
-  fireEvent.click(screen.getByRole('button', { name: action === 'create' ? '+ Create profile' : /^Edit$/ }))
+  fireEvent.click(screen.getByRole('button', { name: action === 'create' ? '+ Create profile' : `Edit profile ${original.name}` }))
   fireEvent.change(screen.getByRole('textbox', { name: 'Profile name' }), { target: { value: saved.name } })
   let releaseStale!: (value: { profiles: EnvironmentProfile[], server_time: string }) => void
   list.mockImplementationOnce(() => new Promise(resolve => { releaseStale = resolve }))

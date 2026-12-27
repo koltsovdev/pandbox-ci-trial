@@ -13,6 +13,7 @@ import {
   useCombobox,
 } from "@mantine/core";
 import { api, APIError, type Repository, type RepositorySource } from "../../api";
+import { technicalText } from "../../ui/Input";
 import {
   incompleteSourcesText,
   RepositorySourceIcon,
@@ -547,6 +548,7 @@ export function RepositoryPicker({
             </span>
           )}
           <input
+            {...technicalText}
             id="design-repository"
             aria-label="Search repositories"
             type="search"
@@ -704,6 +706,7 @@ export function RepositoryPicker({
       <Combobox store={store} onOptionSubmit={select}>
         <Combobox.Target>
           <Input
+            {...technicalText}
             autoFocus
             aria-label="Search repositories"
             placeholder={

@@ -47,8 +47,8 @@ export const SANDBOX_TOOL = Object.freeze({
 
 export const CHAT_FILE_TOOL = Object.freeze({
   name: 'send_file_to_chat',
-  description: 'Queue a workspace file as an attachment in the chat linked to this conversation. ' +
-    'Use this when the user asks you to send a file. An accepted request does not confirm delivery.',
+  description: 'Give the user a workspace file. It appears in the web conversation and is queued as an attachment for the connected chat, if there is one. ' +
+    'Use this when the user asks you to send or show a file. An accepted request does not confirm delivery to the chat.',
   inputSchema: {
     type: 'object',
     properties: { path: { type: 'string', description: 'A file path relative to /workspace, for example repo/report.pdf.' } },
@@ -130,7 +130,7 @@ export function createPeerServer({ key, socket, send = sendPeerMessage, list = l
         }
         if (!key || !socket) return result(id, text('send_file_to_chat refused: this agent has no Pandbox channel.', true));
         const reply = await sendFile(socket, key, args.path);
-        if (reply?.ok) return result(id, text(`Accepted by V1 for delivery${reply.message_id ? ` as export ${reply.message_id}` : ''}.`));
+        if (reply?.ok) return result(id, text(`Accepted by V1 for delivery${reply.message_id ? ` as export ${reply.message_id}` : ''}.${reply.message ? ` ${reply.message}` : ''}`));
         if (unanswered(reply) || reply?.code === 'unconfirmed') {
           return result(id, text('send_file_to_chat is unconfirmed. Do not send the file again unless a duplicate is acceptable.', true));
         }

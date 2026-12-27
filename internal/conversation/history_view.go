@@ -60,7 +60,7 @@ func (e Event) historyWire() WireEvent {
 	case EventMessageEdited:
 		fields = "message_id revision text"
 	case EventUserInput:
-		fields = "message_id to text delivery"
+		fields = "message_id to text delivery client_ref"
 	case EventAgentNotice, EventAgentNoticeDelivered:
 		fields = "message_id to reason text"
 	case EventOperationState:

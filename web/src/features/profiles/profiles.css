@@ -12,6 +12,7 @@
 .profiles-save-notice { margin: 0 0 .8rem; color: var(--color-success); font-size: .85rem; }
 
 .profiles-loading { margin: 0; padding: .85rem; font-size: .875rem; }
+.profiles-system { margin-bottom: 1.5rem; }
 .profiles-item + .profiles-item { border-top: 1px solid var(--color-divider); }
 .profile-list-row {
   display: grid;
@@ -73,6 +74,26 @@
 .profiles-item[data-update="blocked"] .profile-list-state { color: var(--color-warning); }
 .profile-update-summary {
   margin: 0 0 .2rem;
+  color: var(--color-secondary);
+  font-size: .8rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-service-notices {
+  margin: 0 0 .2rem;
+  padding: 0;
+  list-style: none;
+  font-size: .82rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.profile-service-notices li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 .75rem; }
+.profile-service-notices [data-tone="warning"] { color: var(--color-warning); }
+.profile-service-notices [data-tone="failed"] { color: var(--color-danger); }
+.profile-service-images {
+  margin: .5rem 0 0;
+  padding: 0;
+  list-style: none;
   color: var(--color-secondary);
   font-size: .8rem;
   font-variant-numeric: tabular-nums;
@@ -223,3 +244,16 @@
 }
 @keyframes profiles-spin { to { transform: rotate(1turn); } }
 @keyframes profiles-wait { to { background-position: 100% 0; } }
+
+.profile-system-mark {
+  padding: .1rem .34rem;
+  border-radius: .3rem;
+  background: var(--color-subtle);
+  color: var(--color-secondary);
+  font-size: .73rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.profile-list-heading .profile-system-mark { margin-bottom: .4rem; }
+.design-card-top .profile-system-mark { margin-inline-end: auto; }
+.design-create-based-on { align-self: flex-start; }

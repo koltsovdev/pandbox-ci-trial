@@ -4,10 +4,12 @@ import { Disclosure, DisclosureIndicator } from "./ui/Disclosure";
 import { SettingsGroup } from "./ui/SettingsGroup";
 import { SettingsRow } from "./ui/SettingsRow";
 import { Switch } from "./ui/Switch";
-import { AGENTS, AGENT_KINDS, isAgentKind, isAgentTab, launchLabel, canLaunchAgent } from "./agents";
-import { DeleteSandboxButton } from "./DeleteSandboxButton";
+import { AGENTS, AGENT_KINDS, isAgentKind, isAgentTab, canLaunchAgent } from "./agents";
+import { DeleteSandboxButton, DeleteSandboxMenuItem } from "./DeleteSandboxButton";
+import { aboutSandbox, AboutSandboxActions } from "./features/about-sandbox/AboutSandbox";
 import { useTabClose, useCloseQuestion } from "./useTabClose";
 import { TabCloseDialog } from "./TabCloseDialog";
+import { DeletionEntries } from "./features/sandbox/DeletionEntries";
 import { sandboxDeletionNotice } from "./features/sandbox/deletionNotice";
 import { APIConnectionsPanel } from "./features/api-connections/APIConnectionsPanel";
 import { ProfilesPanel } from "./features/profiles/ProfilesPanel";
@@ -30,8 +32,7 @@ import {
 } from "./connectionDiagnostics";
 import { ExecutionOutputStorage } from "./ExecutionOutputStorage";
 import { ConversationHistoryStorage } from "./ConversationHistoryStorage";
-import { PairSettingsForm } from "./PairSettings";
-import { apiSessionRename, apiSessionTitle, initialTabTitle } from "./sessionTitle";
+import { apiSessionTitle, canRenameAPISession, initialTabTitle } from "./sessionTitle";
 import { HeadlessSandboxView } from "./HeadlessSandboxView";
 import type { RuntimeSource } from "./headlessPresentation";
 import { isUnfinishedCreation, mergeSessionProjection, mergeSessionMetadata } from "./sessionProjection";
@@ -75,6 +76,7 @@ import { MantineProvider } from "@mantine/core";
 import {
   NewSandboxDialog,
   type SandboxSubmission,
+  type SandboxLaunchSelection,
 } from "./features/new-sandbox/NewSandboxDialog";
 import { CreationWorkspace } from "./features/new-sandbox/CreationWorkspace";
 import { anySourceConnected } from "./features/new-sandbox/RepositorySource";
@@ -98,8 +100,9 @@ import { TimeZoneSettings } from "./features/account/TimeZoneSettings";
 import { RecapDefaultsSettings } from "./features/account/RecapDefaultsSettings";
 import { ReleaseUpdateNotice, ReleaseUpdateSettings } from "./features/account/ReleaseUpdateControls";
 import { ReleaseUpdatesProvider } from "./features/account/ReleaseUpdatesProvider";
-import { SandboxLimitsSettings } from "./features/account/SandboxLimitsSettings";
-import { InlineTitleEditor, TitleRenameButton, useTitleRename, type RenameController } from "./ui/InlineTitleEditor";
+import { GitIdentitySettings } from "./features/account/GitIdentitySettings";
+import { useTitleRename, type RenameController } from "./ui/InlineTitleEditor";
+import { SessionTitleMenu } from "./ui/SessionTitleMenu";
 import { DateTime } from "./ui/DateTime";
 import { IconAlertCircleFilled } from "@tabler/icons-react";
 import { automaticNetworkDelay, WorkspaceCoordinator, type WorkspaceConnectionState, type WorkspaceProjection } from "./workspaceStream";
@@ -114,13 +117,18 @@ import {
 import { WorkspaceConnectionStatus, useWorkspaceConnectionBadge } from "./WorkspaceConnectionBadge";
 import { VoiceDock } from "./features/voice/VoicePanel";
 import { VoiceController, browserVoiceDependencies } from "./features/voice/voiceController";
+import { acceptCreation, advanceAcceptedCreation, observedCreation, requestCreation, resolveCreationRepository, terminalPreset } from "./features/new-sandbox/creation";
+import type { ConversationOutbox } from "./features/conversationHistory/outbox";
+import { interruptFeedOpen } from "./features/conversationHistory/feedOpenTiming";
+import { openFromResources, openFromSidebar } from "./sandboxOpening";
 import type { TerminalVoice } from "./Terminal";
+import { SandboxServices } from "./features/sandbox/SandboxServices";
 
 const Terminal = lazy(() =>
   import("./Terminal").then((module) => ({ default: module.Terminal })),
 );
-const StatisticsPanel = lazy(() =>
-  import("./features/statistics/StatisticsPanel").then(({ StatisticsPanel }) => ({ default: StatisticsPanel })),
+const ResourcesTab = lazy(() =>
+  import("./features/statistics/ResourcesTab").then(({ ResourcesTab }) => ({ default: ResourcesTab })),
 );
 const ProcessChart = lazy(() =>
   import("./ProcessChart").then((module) => ({ default: module.ProcessChart })),
@@ -129,7 +137,7 @@ const settingsTabs = [
   { id: "account", label: "Account" },
   { id: "profiles", label: "Profiles" },
   { id: "integrations", label: "Integrations" },
-  { id: "statistics", label: "Statistics" },
+  { id: "statistics", label: "Resources" },
 ] as const satisfies ReadonlyArray<{ id: SettingsSection; label: string }>;
 type SettingsTab = SettingsSection;
 const accountMFAWarning = "Two-factor authentication is not enabled";
@@ -373,8 +381,7 @@ function WorkspaceContent({
     github: false,
     codex_connection: { state: "not_connected", can_launch: false },
   });
-  // Voice state lives above the keyed Terminal so a transcript survives a
-  // tab switch; it is memory-only and bounded, never written to storage.
+  // Voice state is shared by the workspace views.
   const [voice] = useState(
     () =>
       new VoiceController(
@@ -383,12 +390,18 @@ function WorkspaceContent({
         ),
       ),
   );
+  const conversationOutboxes = useRef(new Map<string, ConversationOutbox>());
   useEffect(() => () => voice.dispose(), [voice]);
   // Sign-in or identity verification hides the workspace: voice stops too.
   const accessSuspended = useAccess().phase !== "ready";
   useEffect(() => {
     if (accessSuspended) voice.suspend();
+    else void voice.restore();
   }, [accessSuspended, voice]);
+  // A feed opening that waits for an access check is not measured.
+  useEffect(() => {
+    if (accessSuspended) interruptFeedOpen();
+  }, [accessSuspended]);
   // Voice belongs to live agent terminals only, wherever they are shown.
   const voiceFor = (tab?: TerminalResource): TerminalVoice | undefined =>
     tab && isAgentTab(tab)
@@ -407,7 +420,20 @@ function WorkspaceContent({
   const codexRestartOperation = useRef<CodexRestartOperation | null>(null);
   const integrationsFromWorkspace = useRef(false);
   const [tools, setTools] = useState<ToolCatalog[]>([]);
-  const [newSandbox, setNewSandbox] = useState(false);
+  const [newSandbox, setNewSandboxOpen] = useState(false);
+  // The profile New sandbox opens with when About sandbox asks for one.
+  const [newSandboxProfile, setNewSandboxProfile] = useState<string>();
+  const newSandboxRevision = useRef(0);
+  const setNewSandbox = useCallback((opened: boolean, profile?: string) => {
+    newSandboxRevision.current++;
+    setNewSandboxProfile(opened ? profile : undefined);
+    setNewSandboxOpen(opened);
+  }, []);
+  const [retryLaunch, setRetryLaunch] = useState<SandboxLaunchSelection>();
+  const openNewSandbox = () => {
+    setRetryLaunch(undefined);
+    setNewSandbox(true);
+  };
   const [openIn, setOpenTarget] = useState<Session | null>(null);
   const openTabAction = useRef(0);
   const setOpenIn = useCallback((target: Session | null) => {
@@ -426,6 +452,7 @@ function WorkspaceContent({
         (next.kind !== "settings" || next.section !== "profiles")) settingsDraftDirty.current = false;
       if (mode === "pop") {
         leaveCodexLoginForNavigation();
+        setRetryLaunch(undefined);
         setNewSandbox(false);
         setOpenIn(null);
         setCloseReport(null);
@@ -467,7 +494,8 @@ function WorkspaceContent({
   const creationRef = useRef(creation);
   creationRef.current = creation;
   const [localCreation, setLocalCreation] = useState(() =>
-    route.kind === "workspace" && creation ? { key: creation.key, revision: routeRevision } : null,
+    route.kind === "workspace" && creation
+      ? { key: creation.key, revision: routeRevision, dialogRevision: newSandboxRevision.current } : null,
   );
   const localCreationRef = useRef(localCreation);
   const activeCreation = localCreation?.revision === routeRevision && localCreation.key === creation?.key;
@@ -475,7 +503,7 @@ function WorkspaceContent({
   const selectedTab = activeCreation ? null : routedTab;
   const settings = route.kind === "settings" && !activeCreation ? route.section : null;
   const selectPendingCreation = (pending: PendingCreation) => {
-    const view = { key: pending.key, revision: currentRoute.current.revision };
+    const view = { key: pending.key, revision: currentRoute.current.revision, dialogRevision: newSandboxRevision.current };
     localCreationRef.current = view;
     setLocalCreation(view);
   };
@@ -489,10 +517,11 @@ function WorkspaceContent({
     setLocalCreation(null);
   };
   const advanceCreation = (key: string, sandboxId: string) => {
-    if (!ownsPendingCreation(key)) return;
-    clearPendingCreationView(key);
+    if (!ownsPendingCreation(key)) return false;
     const mode = currentRoute.current.route.kind === "workspace" ? "replace" : "push";
-    navigate({ kind: "sandbox", sandboxId }, mode);
+    if (!navigate({ kind: "sandbox", sandboxId }, mode)) return false;
+    clearPendingCreationView(key);
+    return true;
   };
   const selectSettings = (section: SettingsTab) => {
     if (!navigate({ kind: "settings", section })) return false;
@@ -808,6 +837,9 @@ function WorkspaceContent({
         const next: Record<string, TerminalResource[]> = {};
         const projectedTabs = { ...projection.terminals };
         if (addressed && !(addressed in projectedTabs)) projectedTabs[addressed] = [];
+        // A sandbox without streamed Tabs has no entry, but may own a kept row.
+        for (const session of projection.sessions)
+          if (pagedTabIDs.current[session.id]?.size) projectedTabs[session.id] ??= [];
         for (const [sessionID, incoming] of Object.entries(projectedTabs)) {
           if (sandboxTombstones.current.has(sessionID)) continue;
           const known = new Map(
@@ -871,11 +903,14 @@ function WorkspaceContent({
     },
     [owner.id],
   );
+  const acceptedCreationInInventory = !activeCreation && workspaceAuthoritative && Boolean(creation?.sessionId &&
+    sandboxes.some(sandbox => sandbox.id === creation.sessionId));
   useEffect(() => {
-    if (!accessSuspended && creation?.sessionId && activeCreation) advanceCreation(creation.key, creation.sessionId);
-  }, [creation?.key, creation?.sessionId, activeCreation, accessSuspended]);
+    if (accessSuspended || !creation || (!activeCreation && !acceptedCreationInInventory)) return;
+    advanceAcceptedCreation(creation, advanceCreation, retireCreation, acceptedCreationInInventory);
+  }, [creation?.key, creation?.sessionId, creation?.cancelRequested, activeCreation, accessSuspended, acceptedCreationInInventory]);
   useEffect(() => {
-    if (!creation || creation.sessionId) return;
+    if (!creation || creation.sessionId || creation.headless) return;
     const acceptedSession = sandboxes.find(
       (item) =>
         item.initial_terminal?.operation_id === creation.initialOperation ||
@@ -1106,6 +1141,7 @@ function WorkspaceContent({
   const beginCodexConnection = async (
     action: Exclude<CodexConnectionAction, null>,
     source: "settings" | "new-sandbox" | { sandbox: Session } = "settings",
+    launch?: SandboxLaunchSelection,
   ) => {
     if (action === "check") {
       diagnoseConnection("connection_check", {
@@ -1123,6 +1159,7 @@ function WorkspaceContent({
     }
     // The login view replaces Settings, which would drop an unsaved profile draft.
     if (!confirmSettingsDraftDiscard()) return;
+    if (source === "new-sandbox" && launch) setRetryLaunch(launch);
     enterCodexLogin(source);
     if (isActiveCodexLogin(codexLogin)) {
       return;
@@ -1784,7 +1821,7 @@ function WorkspaceContent({
   const applySessionMetadata = useCallback((saved: Session) => {
     setSandboxes(current => current.map(item => mergeSessionMetadata(item, saved)));
   }, []);
-  const sessionRename = useTitleRename("Session", async (id, title) => (await api.renameSession(id, title)).session,
+  const sessionRename = useTitleRename(async (id, title) => (await api.renameSession(id, title)).session,
     applySessionMetadata, owner.id);
   useEffect(() => {
     rename.cancel();
@@ -1953,10 +1990,14 @@ function WorkspaceContent({
       initialOperation: `initial-${key}`,
       initialTitle: initialTabTitle(submission.draft.launch, repository),
       draft: submission.draft,
+      ...(submission.headless ? { headless: submission.headless } : {}),
+      ...(submission.headless && submission.messenger ? { messenger: submission.messenger } : {}),
+      ...(submission.classic ? { classic: submission.classic } : {}),
       ...(selected ? { repositorySource: selected.source } : {}),
       state: "submitting",
     };
     publishCreation(pending);
+    setRetryLaunch(undefined);
     setNewSandbox(false);
     selectPendingCreation(pending);
   };
@@ -1964,6 +2005,23 @@ function WorkspaceContent({
     if (creation?.state !== "submitting" && creation?.state !== "checking") return;
     let disposed = false;
     let requestController: AbortController | null = null;
+    const accept = ({ sessionId, session }: Awaited<ReturnType<typeof requestCreation>>) => {
+      diagnoseConnection("creation_accepted", {
+        endpoint_category: "sandbox_creation",
+        operation_id: creation.initialOperation,
+        sandbox_id: sessionId,
+        outcome: "accepted",
+        acceptance_source: "http",
+      });
+      const latest = creationRef.current?.key === creation.key ? creationRef.current : creation;
+      const accepted = acceptCreation(latest, sessionId);
+      publishCreation(accepted);
+      advanceAcceptedCreation(accepted, advanceCreation, retireCreation);
+      if (session) setSandboxes(current => [
+        mergeSessionProjection(current.find(item => item.id === sessionId), session),
+        ...current.filter(item => item.id !== sessionId),
+      ]);
+    };
     const submit = async () => {
       let checking = creation.state === "checking";
       let retryAttempt = 0;
@@ -1987,112 +2045,36 @@ function WorkspaceContent({
           await new Promise((resolve) => window.setTimeout(resolve, delay));
           if (disposed) return;
         }
-        const draft = creation.draft;
-        const launch = terminalPreset(
-          draft.launch,
-          creation.initialTitle ??
-            launchLabel(draft.launch),
-        );
         try {
-          // A repository requires the capability of its own source. It is
-          // fixed in the pending creation, so every retry sends the same one.
-          let repositorySource =
-            creationRef.current?.key === creation.key
-              ? creationRef.current.repositorySource
-              : creation.repositorySource;
-          if (draft.repository && !repositorySource)
-            repositorySource = (await api.repository(draft.repository))
-              .repository.source;
+          const pending = creationRef.current?.key === creation.key ? creationRef.current : creation;
+          const repositorySource = await resolveCreationRepository(pending);
           if (disposed) return;
-          const capabilities = [
-            ...(draft.repository && repositorySource ? [repositorySource] : []),
-            ...(isAgentKind(draft.launch) ? [draft.launch] : []),
-          ];
           requestController = new AbortController();
           const requestTimeout = window.setTimeout(
             () => requestController?.abort("request_timeout"),
             10_000,
           );
-          let result: { session: Session };
+          let receipt: Awaited<ReturnType<typeof requestCreation>>;
           try {
             // Persist before dispatch: an absent reply is not a rejected creation.
             const latest = creationRef.current;
             if (!latest || latest.key !== creation.key) return;
-            publishCreation({
-              ...latest,
-              ...(repositorySource ? { repositorySource } : {}),
-              requestDispatched: true,
-            });
-            result = await api.createSession(
-              draft.repository || undefined,
-              capabilities,
-              draft.profile,
-              { ...launch, operation_id: creation.initialOperation },
-              creation.key,
-              requestController.signal,
-              draft.agentFullAccess,
-            );
+            const dispatched = { ...latest, repositorySource, requestDispatched: true };
+            publishCreation(dispatched);
+            receipt = await requestCreation(dispatched, requestController.signal);
           } finally {
             window.clearTimeout(requestTimeout);
             requestController = null;
           }
           if (disposed || retiredCreations.current.has(creation.key)) return;
-          diagnoseConnection("creation_accepted", {
-            endpoint_category: "sandbox_creation",
-            operation_id: creation.initialOperation,
-            sandbox_id: result.session.id,
-            outcome: "accepted",
-            acceptance_source: "http",
-          });
-          const accepted: PendingCreation = {
-            ...(creationRef.current?.key === creation.key
-              ? creationRef.current
-              : creation),
-            state: "accepted",
-            sessionId: result.session.id,
-          };
           saveAccepted(owner.id, creation.draft);
-          publishCreation(accepted);
-          advanceCreation(creation.key, result.session.id);
-          setSandboxes((current) => [
-            mergeSessionProjection(
-              current.find((item) => item.id === result.session.id),
-              result.session,
-            ),
-            ...current.filter((item) => item.id !== result.session.id),
-          ]);
+          accept(receipt);
           return;
         } catch (reason) {
           if (disposed || retiredCreations.current.has(creation.key)) return;
-          const observed =
-            reason instanceof APIError
-              ? (reason.body.session as Session | undefined)
-              : undefined;
-          if (observed?.id) {
-            diagnoseConnection("creation_accepted", {
-              endpoint_category: "sandbox_creation",
-              operation_id: creation.initialOperation,
-              sandbox_id: observed.id,
-              outcome: "accepted",
-              acceptance_source: "http",
-            });
-            const latest =
-              creationRef.current?.key === creation.key
-                ? creationRef.current
-                : creation;
-            publishCreation({
-              ...latest,
-              state: "accepted",
-              sessionId: observed.id,
-            });
-            advanceCreation(creation.key, observed.id);
-            setSandboxes((current) => [
-              mergeSessionProjection(
-                current.find((item) => item.id === observed.id),
-                observed,
-              ),
-              ...current.filter((item) => item.id !== observed.id),
-            ]);
+          const observed = observedCreation(creation, reason);
+          if (observed) {
+            accept(observed);
             return;
           }
           if (
@@ -2107,12 +2089,18 @@ function WorkspaceContent({
             }
             const returnToDraft = ownsPendingCreation(creation.key);
             const revision = currentRoute.current.revision;
+            const dialogRevision = localCreationRef.current?.dialogRevision;
             saveDraft(owner.id, creation.draft);
             savePending(owner.id, null);
             setCreation(null);
             clearPendingCreationView(creation.key);
             await refresh();
-            if (returnToDraft && isCurrentRoute(revision) && accessSnapshot().phase === "ready") setNewSandbox(true);
+            if (returnToDraft && newSandboxRevision.current === dialogRevision && isCurrentRoute(revision) && accessSnapshot().phase === "ready") {
+              const agent = creation.headless ?? creation.classic;
+              setRetryLaunch(agent ? {mode: creation.classic ? "classic" : "headless", agent,
+                ...(creation.messenger ? { messenger: creation.messenger } : {})} : undefined);
+              setNewSandbox(true);
+            }
             return;
           }
           if (
@@ -2477,8 +2465,22 @@ function WorkspaceContent({
     return true;
   };
   const modalOpen = newSandbox || Boolean(openIn) || Boolean(closeReport) || Boolean(tabCloseQuestion);
+  const openSandbox = (item: Session) => {
+    if (!navigate({ kind: "sandbox", sandboxId: item.id })) return false;
+    clearPendingCreationView();
+    leaveCodexLoginForNavigation();
+    if (creation?.sessionId === item.id && readyCreations.current.has(creation.key)) retireCreation(creation.key);
+    return true;
+  };
+  const aboutActions = {
+    openProfile: () => { selectSettings("profiles"); },
+    newSandboxWithProfile: (profile: string) => {
+      setRetryLaunch(undefined);
+      setNewSandbox(true, profile);
+    },
+  };
   return (
-    <>
+    <AboutSandboxActions.Provider value={aboutActions}>
       <WorkspaceConnectionStatus state={connectionBadge} />
       <WorkspaceSidebar
         owner={owner}
@@ -2498,8 +2500,6 @@ function WorkspaceContent({
         pageLoads={tabPageLoads}
         pageErrors={tabPageErrors}
         width={sidebarWidth}
-        rename={rename}
-        sessionRename={sessionRename}
         mobileOpen={mobileNavigationOpen}
         blocked={modalOpen}
         onWidth={onSidebarWidth}
@@ -2510,21 +2510,11 @@ function WorkspaceContent({
         }}
         onNew={() => {
           leaveCodexLoginForNavigation();
-          setNewSandbox(true);
+          openNewSandbox();
         }}
         onSettings={() => selectSettings("account")}
         onSelectCreation={selectCreation}
-        onSelectSandbox={(item) => {
-          if (!navigate({ kind: "sandbox", sandboxId: item.id })) return false;
-          clearPendingCreationView();
-          leaveCodexLoginForNavigation();
-          if (
-            creation?.sessionId === item.id &&
-            readyCreations.current.has(creation.key)
-          )
-            retireCreation(creation.key);
-          return true;
-        }}
+        onSelectSandbox={(item) => openFromSidebar(openSandbox, item, currentRoute.current.route)}
         onSelectTab={selectTab}
         onOpenTab={(item) => {
           leaveCodexLoginForNavigation();
@@ -2569,6 +2559,7 @@ function WorkspaceContent({
           />
         ) : settings ? (
           <Settings
+            openSandbox={(item) => openFromResources(openSandbox, item, () => workspaceRef.current?.focus())}
             sessions={sandboxes}
             tabs={tabs}
             workspaceCoordinator={workspaceCoordinator}
@@ -2588,6 +2579,7 @@ function WorkspaceContent({
         ) : sandbox?.incompatibility ? (
           <RetainedSandboxView
             sandbox={sandbox}
+            workspace={workspaceCoordinator}
             rename={sessionRename}
             repositories={knownRepositories}
             onDelete={() => void deleteSandbox(sandbox)}
@@ -2596,6 +2588,7 @@ function WorkspaceContent({
           <HeadlessSandboxView
             key={headless.id}
             sandbox={headless}
+            workspace={workspaceCoordinator}
             retained={retainedHeadless}
             historyId={route.kind === "sandbox" ? route.historyId : undefined}
             onReturnToConversation={() => navigate({ kind: "sandbox", sandboxId: headless.id })}
@@ -2604,6 +2597,8 @@ function WorkspaceContent({
             onHistoryAvailable={setHistorySandboxID}
             conversationListVersion={latestWorkspace.current?.conversationListVersions?.[headless.id]}
             workspaceGeneration={workspaceSnapshotGeneration.current}
+            outboxes={conversationOutboxes.current}
+            voice={{ controller: voice, openai: Boolean(integrations.openai), openIntegrations: () => selectSettings("integrations") }}
             rename={sessionRename}
             onRecapChanged={applySessionMetadata}
           />
@@ -2660,6 +2655,7 @@ function WorkspaceContent({
           <TabView
             tab={tab}
             sandbox={sandbox}
+            workspace={workspaceCoordinator}
             repositories={knownRepositories}
             now={agentNow}
             rename={rename}
@@ -2686,21 +2682,24 @@ function WorkspaceContent({
             onSelect={(id) => selectTab(sandbox.id, id)}
           />
         ) : (
-          <EmptyWorkspace onCreate={() => setNewSandbox(true)} />
+          <EmptyWorkspace onCreate={openNewSandbox} />
         )}
       </main>
       <NewSandboxDialog
         ownerID={owner.id}
         opened={newSandbox}
         integrations={integrations}
+        retryLaunch={retryLaunch}
+        profileID={newSandboxProfile}
         onCancel={() => {
           restoreAfterNewSandboxClose.current = true;
+          setRetryLaunch(undefined);
           setNewSandbox(false);
         }}
         onClosed={finishNewSandboxClose}
         onCreate={beginCreate}
-        onCodexAction={(action) =>
-          void beginCodexConnection(action, "new-sandbox")
+        onCodexAction={(action, launch) =>
+          void beginCodexConnection(action, "new-sandbox", launch)
         }
         onRepositoryResolved={(repository) =>
           setKnownRepositories((current) => [
@@ -2732,6 +2731,11 @@ function WorkspaceContent({
             const ownsDialog = openTabAction.current === action;
             if (ownsDialog) setOpenIn(null);
             if (!belongsToCurrentOwner || result.terminal.closed_at || terminalClosedIDs.current.has(result.terminal.id)) return;
+            // The stream may publish before it lists this accepted Tab. Keep the row
+            // so its mounted terminal and socket survive that publication.
+            const paged = pagedTabIDs.current[sessionID] ?? new Set<string>();
+            paged.add(result.terminal.id);
+            pagedTabIDs.current[sessionID] = paged;
             setTabs((current) => {
               if (terminalClosedIDs.current.has(result.terminal.id)) return current;
               const existing = current[sessionID] ?? [];
@@ -2810,17 +2814,19 @@ function WorkspaceContent({
         {error && <div className="toast"><ErrorText text={error} /></div>}
         <ThemeStatus />
       </div>
-    </>
+    </AboutSandboxActions.Provider>
   );
 }
 
 function RetainedSandboxView({
   sandbox,
+  workspace,
   repositories,
   rename,
   onDelete,
 }: {
   sandbox: Session;
+  workspace?: WorkspaceCoordinator;
   repositories: Repository[];
   rename: RenameController;
   onDelete: () => void;
@@ -2829,17 +2835,14 @@ function RetainedSandboxView({
   const deleting =
     sandbox.status === "deleting" || Boolean(sandbox.deletion_phase);
   const title = sandboxName(sandbox, repositories);
-  const { renamer, editor } = apiSessionRename(sandbox, rename, "header");
+  const renamer = canRenameAPISession(sandbox) ? rename : undefined;
   return (
     <div className="sandbox-overview">
       <header className="topbar">
         <div className="retained-session-title">
           <p className="eyebrow">Sandbox</p>
-          {editor ? <InlineTitleEditor controller={editor} className="header-title" /> :
-            sandbox.launch_mode === "headless" ? <div className="header-title-line">
-              <h1 dir="auto" title={title}>{title}</h1>
-              {renamer && <TitleRenameButton controller={renamer} target={{ id: sandbox.id, title }} surface="header" />}
-            </div> : <h1>{title}</h1>}
+          <SessionTitleMenu id={sandbox.id} title={title} rename={renamer} about={aboutSandbox(sandbox, workspace)}
+            deleteAction={close => <DeleteSandboxMenuItem sandbox={sandbox} onDelete={() => { close(); onDelete(); }} />} />
           {sandbox.launch_mode === "headless" && sandbox.title && sandbox.task_description &&
             <p className="session-recap" dir="auto">{sandbox.task_description}</p>}
         </div>
@@ -2847,7 +2850,6 @@ function RetainedSandboxView({
           <span className="pill">
             {deleting ? "Deleting…" : "Unavailable after update"}
           </span>
-          <DeleteSandboxButton sandbox={sandbox} onDelete={onDelete} />
         </div>
       </header>
       <DeletionStatus sandbox={sandbox} />
@@ -2888,6 +2890,7 @@ function RetainedSandboxView({
 function TabView({
   tab,
   sandbox,
+  workspace,
   repositories,
   now,
   rename,
@@ -2897,6 +2900,7 @@ function TabView({
 }: {
   tab: TerminalResource;
   sandbox?: Session;
+  workspace?: WorkspaceCoordinator;
   repositories: Repository[];
   now: number;
   rename: ReturnType<typeof useTerminalRename>;
@@ -2905,6 +2909,7 @@ function TabView({
   voice?: TerminalVoice;
 }) {
   const [error, setError] = useState("");
+  const sessionView = useRef<HTMLDivElement>(null);
   const closeKey = useRef(newIdentity());
   const onRuntimeChanged = useCallback(
     (value: TerminalResource) => onChanged(value, "runtime"),
@@ -2930,10 +2935,12 @@ function TabView({
         : "";
   const actionsId = `terminal-actions-${tab.id}`;
   return (
-    <div className="session-view terminal-session-view">
+    <div className="session-view terminal-session-view" ref={sessionView}>
       <TerminalHeader
+        key={tab.id}
         tab={tab}
         sandbox={sandbox}
+        workspace={workspace}
         repository={repository}
         now={now}
         rename={rename}
@@ -2954,6 +2961,7 @@ function TabView({
               onResource={onRuntimeChanged}
               ariaLabel={`${tab.title} terminal`}
               actionsTargetId={actionsId}
+              preserveFocusWithin={sessionView}
               voice={voice}
             />
           </Suspense>
@@ -2995,8 +3003,6 @@ export function SandboxView({
   const full =
     tabs.filter((tab) => tab.state !== "ended").length >= terminalLimit;
   const [pidHistory, setPIDHistory] = useState<PIDSample[]>([]);
-  const [serviceRetryError, setServiceRetryError] = useState("");
-  useEffect(() => setServiceRetryError(""), [sandbox.id]);
   const [pidHistoryState, setPIDHistoryState] = useState<
     "loading" | "ready" | "unavailable"
   >("loading");
@@ -3024,7 +3030,7 @@ export function SandboxView({
       Date.parse(previous.observed_at);
     if (
       latestPIDSample.runtime_incarnation !== previous.runtime_incarnation ||
-      elapsed > 15_000
+      elapsed > PID_SAMPLE_GAP_MS
     ) {
       if (!resyncAlreadyRequestsHistory) {
         setHistoryCatchupRevision((value) => value + 1);
@@ -3073,7 +3079,7 @@ export function SandboxView({
     currentPIDSample &&
       (confirmedUntil !== undefined
         ? performance.now() >= confirmedUntil
-        : pidAge > 15_000),
+        : pidAge > PID_SAMPLE_GAP_MS),
   );
   const chartData = pidChartData(pidHistory, pidNow);
   if (confirmedUntil !== undefined && !pidStale && currentPIDSample)
@@ -3141,44 +3147,7 @@ export function SandboxView({
         ) : (
           <p>No open tabs. The sandbox and its files remain available.</p>
         )}
-        {Boolean(sandbox.services?.length) && (
-          <section aria-label="Sandbox services">
-            <h2>Services</h2>
-            {sandbox.services!.map((service) => (
-              <p key={service.id}>
-                <strong>
-                  {service.id} {service.version}
-                </strong>{" "}
-                · {service.state}
-                <br />
-                <code>{service.connection}</code>
-                {service.state === "degraded" && (
-                  <>
-                    <br />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setServiceRetryError("");
-                        void api
-                          .retrySessionService(sandbox.id, service.id)
-                          .catch((error) =>
-                            setServiceRetryError(
-                              error instanceof Error
-                                ? error.message
-                                : "Service retry failed",
-                            ),
-                          );
-                      }}
-                    >
-                      Retry service
-                    </button>
-                  </>
-                )}
-              </p>
-            ))}
-            {serviceRetryError && <p role="alert">{serviceRetryError}</p>}
-          </section>
-        )}
+        <SandboxServices sandbox={sandbox} />
         <article className="process-card" aria-label="Sandbox processes">
           <div className="process-heading">
             <div>
@@ -3261,6 +3230,8 @@ export function mergePIDSamples(current: PIDSample[], incoming: PIDSample[]) {
 }
 
 const PID_HISTORY_WINDOW_MS = 3 * 60 * 60 * 1_000;
+// Allow 15 s of jitter around the Manager's 30 s diagnostic collection cadence.
+const PID_SAMPLE_GAP_MS = 45_000;
 
 async function loadPIDHistory(sandboxID: string, signal: AbortSignal) {
   let lastError: unknown;
@@ -3320,7 +3291,7 @@ export function pidChartData(samples: PIDSample[], now?: number) {
     if (
       previous &&
       (sample.runtime_incarnation !== previous.runtime_incarnation ||
-        observed - Date.parse(previous.observed_at) > 15_000)
+        observed - Date.parse(previous.observed_at) > PID_SAMPLE_GAP_MS)
     ) {
       result.push({
         time: (observed + Date.parse(previous.observed_at)) / 2,
@@ -3486,31 +3457,6 @@ function OpenTabDialog({
   );
 }
 
-function terminalPreset(preset: Preset, title: string): TerminalLaunch {
-  return isAgentKind(preset)
-    ? {
-        title,
-        launch_kind: preset,
-        argv: [
-          "/bin/bash",
-          "-ic",
-          `${AGENTS[preset].launcher}; exec /bin/bash -i`,
-        ],
-        working_dir: "/workspace/repo",
-        environment: [],
-        columns: 120,
-        rows: 32,
-      }
-    : {
-        title,
-        launch_kind: "terminal",
-        argv: ["/bin/bash", "--noprofile", "--norc", "-i"],
-        working_dir: "/workspace/repo",
-        environment: [],
-        columns: 120,
-        rows: 32,
-      };
-}
 function tabState(tab: TerminalResource) {
   return tab.state === "running"
     ? "Open"
@@ -3532,10 +3478,14 @@ function terminalEndReason(reason?: string, startFailureStage?: string) {
 function EmptyWorkspace({ onCreate }: { onCreate: () => void }) {
   return (
     <div className="empty-workspace">
-      <div className="empty-icon">›_</div>
-      <h1>Your workspace is ready</h1>
-      <p>Create a Sandbox and open independent Tabs inside it.</p>
-      <button onClick={onCreate}>Create first sandbox</button>
+      <div className="workspace-welcome">
+        <span className="brand-mark" aria-hidden="true" />
+        <div>
+          <h1>Your workspace is ready</h1>
+          <p>Create a sandbox to start an agent or open a terminal.</p>
+        </div>
+        <Button onClick={onCreate}>Create first sandbox</Button>
+      </div>
     </div>
   );
 }
@@ -3643,6 +3593,7 @@ function CodexLoginView({
 }
 
 function Settings({
+  openSandbox,
   sessions,
   tabs,
   workspaceCoordinator,
@@ -3657,6 +3608,7 @@ function Settings({
   onDisableMFA,
   onCodexAction,
 }: {
+  openSandbox: (session: Session) => boolean;
   sessions: Session[];
   tabs: Record<string, TerminalResource[]>;
   workspaceCoordinator?: WorkspaceCoordinator;
@@ -3742,8 +3694,8 @@ function Settings({
           ) : active === "profiles" ? (
             <ProfilesPanel onDirtyChange={onProfileDirty} />
           ) : active === "statistics" ? (
-            <Suspense fallback={<p role="status">Loading metrics…</p>}>
-              <StatisticsPanel sessions={sessions} tabs={tabs} workspace={workspaceCoordinator} />
+            <Suspense fallback={<p role="status">Loading resources…</p>}>
+              <ResourcesTab navigation={{ open: openSandbox }} sessions={sessions} tabs={tabs} workspace={workspaceCoordinator} />
             </Suspense>
           ) : (
             <AccountPanel
@@ -3808,7 +3760,7 @@ function AccountPanel({
   return (
     <div className="account-panel">
       <header className="account-identity">
-        <OwnerAvatar username={owner.username} />
+        <OwnerAvatar />
         <div><h2>{owner.username}</h2><p>Instance owner</p></div>
       </header>
       <ReleaseUpdateSettings />
@@ -3882,7 +3834,7 @@ function AccountPanel({
       <AppearanceSettings />
       <TimeZoneSettings />
       <RecapDefaultsSettings />
-      <SandboxLimitsSettings />
+      <GitIdentitySettings />
       <section aria-labelledby="account-preferences-title">
         <h3 id="account-preferences-title">Sandbox preferences</h3>
         <SettingsGroup>
@@ -3906,7 +3858,6 @@ function AccountPanel({
           {closePreferenceError && <p id="account-close-error" className="account-preference-error" role="alert">{closePreferenceError}</p>}
         </SettingsGroup>
       </section>
-      <PairSettingsForm />
       <section className="account-retention" aria-labelledby="account-retention-title">
         <h3 id="account-retention-title">Storage &amp; retention</h3>
         <SettingsGroup>
@@ -3936,7 +3887,7 @@ function CloseDialog({
     ...(report?.ignored_files ?? []),
   ];
   return (
-    <Dialog appearance="legacy" trapFocus={accessReady} title="Delete sandbox?" onCancel={onCancel}>
+    <Dialog appearance="legacy" className="deletion-dialog" size="48rem" trapFocus={accessReady} title="Delete sandbox?" onCancel={onCancel}>
       {!report && (
         <p>
           Unsaved work cannot be checked because the sandbox could not be
@@ -3947,13 +3898,8 @@ function CloseDialog({
         {sandboxDeletionNotice}
       </p>
       {unavailableRequest && <p>Diagnostic reference: {unavailableRequest}</p>}
-      {files.length > 0 && (
-        <div className="change-list">
-          {files.map((value) => (
-            <code key={value}>{value}</code>
-          ))}
-        </div>
-      )}
+      <DeletionEntries count={`Files and folders: ${files.length}`}
+        entries={files.map((value, index) => ({ key: `file-${index}`, content: <code>{value}</code> }))} />
       <p>
         {report?.active_terminal ? "Open Tabs will stop. " : ""}
         {report?.active_executions
