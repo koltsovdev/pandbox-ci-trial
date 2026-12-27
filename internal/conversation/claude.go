@@ -260,6 +260,9 @@ func parseClaude(line []byte) []observation {
 	if json.Unmarshal(line, &row) != nil {
 		return nil
 	}
+	if row.Type == claudeLimitRow {
+		return parseClaudeLimits(line)
+	}
 	if row.Type == "system" {
 		// A task row's usage is its own figures, kept as sent.
 		var raw struct {

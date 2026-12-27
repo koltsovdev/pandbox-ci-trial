@@ -50,7 +50,7 @@ func parseRoomCommand(m message, username string) roomCommand {
 		}
 		name = strings.TrimSuffix(name, "_peer")
 		role = conversation.Peer
-	case "status", "model", "messenger", "cancel", "close", "recap", "new", "fast", "peer":
+	case "status", "model", "messenger", "cancel", "close", "recap", "new", "fast", "peer", "connect", "disconnect":
 	default:
 		return roomCommand{}
 	}
@@ -85,13 +85,29 @@ func (w *worker) handleCommand(ctx context.Context, r *room, link Link, m messag
 	switch command.kind {
 	case "status":
 		w.status(ctx, r, link)
+	case "connect":
+		if w.service.deps.Connections != nil {
+			w.openConnect(ctx, r, m.From.ID)
+		}
+	case "disconnect":
+		if w.service.deps.Connections != nil {
+			if target, ok := w.commandLink(ctx, r, link, m, true); ok {
+				w.disconnectChat(ctx, r, m.From.ID, target)
+			}
+		}
 	case "new":
+		if w.replaceFinishedRoom(ctx, r, link, m) {
+			return true
+		}
 		if current, ok := w.getRoom(ctx, r, link); ok {
 			kind := "conversation"
 			if current.Paired() {
 				kind = "pair"
 			}
 			text := "A " + kind + " is running in this channel. Close it first with /close."
+			if current.Status.Terminal() {
+				text = "This conversation has ended. Send /disconnect before starting a new one."
+			}
 			if r.wizardBlockedID == current.ID && r.wizardBlocked != "" && r.wizardCard != nil {
 				w.show(ctx, r, link, text)
 			} else {
@@ -207,6 +223,8 @@ func (c roomCommand) retryShortcut() string {
 		return "/close"
 	case "recap":
 		return "/recap"
+	case "disconnect":
+		return "/disconnect"
 	default:
 		return ""
 	}

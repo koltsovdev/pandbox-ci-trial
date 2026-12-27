@@ -3,7 +3,6 @@ package mongodb
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -30,19 +29,6 @@ func preparationCatalogKey(config tools.ServiceConfig, selector string) tools.Co
 	return config.ComponentKey(kind, id)
 }
 
-func (s *Store) preparationInputCatalogs(ctx context.Context, profiles []environment.Profile, config tools.ServiceConfig) (map[string]tools.ComponentCatalog, error) {
-	ids := map[string]bool{}
-	for _, profile := range profiles {
-		if profile.Desired != nil {
-			continue
-		}
-		for selector := range preparationSelectors(profile) {
-			ids[preparationCatalogKey(config, selector).StorageID()] = true
-		}
-	}
-	return s.preparationCatalogs(ctx, ids)
-}
-
 func (s *Store) preparationCatalogs(ctx context.Context, ids map[string]bool) (map[string]tools.ComponentCatalog, error) {
 	keys := bson.A{}
 	for key := range ids {
@@ -61,17 +47,4 @@ func (s *Store) preparationCatalogs(ctx context.Context, ids map[string]bool) (m
 		result[record.ID] = record
 	}
 	return result, nil
-}
-
-func profilePreparationInputsReady(p environment.Profile, catalogs map[string]tools.ComponentCatalog, config tools.ServiceConfig, now time.Time) bool {
-	if p.Status == "failed" && !p.RetryRequested {
-		return false
-	}
-	for selector, choice := range preparationSelectors(p) {
-		key := preparationCatalogKey(config, selector).StorageID()
-		if _, _, err := tools.ResolveComponentSelector(catalogs[key], choice, now); err != nil {
-			return false
-		}
-	}
-	return true
 }

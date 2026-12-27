@@ -41,11 +41,11 @@ export function validChatFilePath(value) {
 
 // A list reply is structured and bounded: at most this many sandboxes, each
 // field cut like every reply string.
-export const PEER_MAX_SANDBOXES = 32;
+export const PEER_MAX_SANDBOXES = 100;
 const SANDBOX_FIELDS = ['sandbox', 'agent', 'cli_version', 'model', 'repository', 'activity'];
 const SANDBOX_FIELD_CHARS = 200;
 const REPLY_CHARS = 8192;
-const LIST_REPLY_CHARS = 64 * 1024;
+const LIST_REPLY_CHARS = 256 * 1024;
 
 // parseRequest returns what accept gets for a well-formed request: {text}
 // for the pair's send (unchanged), {kind, ...} for a messenger request.

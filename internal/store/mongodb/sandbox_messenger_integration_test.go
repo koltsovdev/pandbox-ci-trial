@@ -3,6 +3,7 @@
 package mongodb
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -57,7 +58,7 @@ func TestSandboxMessengerDataPersists(t *testing.T) {
 	}
 
 	t.Run("conditional position update preserves legacy encoding", func(t *testing.T) {
-		all, project := session.MessengerAll, session.MessengerProject
+		all, project, off := session.MessengerAll, session.MessengerProject, session.MessengerOff
 		sandbox, err := store.SessionByID(ctx, "with")
 		if err != nil {
 			t.Fatal(err)
@@ -75,6 +76,13 @@ func TestSandboxMessengerDataPersists(t *testing.T) {
 			{"owner", all, project, false},
 			{"owner", project, project, true},
 			{"owner", project, all, true},
+			// Off is switched on and off live; it has no fence of its own.
+			{"owner", project, off, false},
+			{"owner", all, off, true},
+			{"owner", all, off, false},
+			{"owner", off, project, true},
+			{"owner", project, off, true},
+			{"owner", off, all, true},
 		} {
 			got, err := store.CompareAndSetSessionMessenger(ctx, attempt.owner, "with", attempt.from, attempt.to, revision, now)
 			if err != nil || got != attempt.changed {
@@ -93,7 +101,8 @@ func TestSandboxMessengerDataPersists(t *testing.T) {
 				revision++
 				doc := raw(SessionsCollection, "with")
 				if attempt.to == project && (doc["messenger"] != nil || doc["messenger_scope"] != "project") ||
-					attempt.to == all && (doc["messenger"] != true || doc["messenger_scope"] != nil) {
+					attempt.to == all && (doc["messenger"] != true || doc["messenger_scope"] != nil) ||
+					attempt.to == off && (doc["messenger"] != nil || doc["messenger_scope"] != nil) {
 					t.Fatalf("stored fields after switching to %s: %v %v", attempt.to, doc["messenger"], doc["messenger_scope"])
 				}
 				record, err := store.SessionByID(ctx, "with")
@@ -101,6 +110,9 @@ func TestSandboxMessengerDataPersists(t *testing.T) {
 					t.Fatalf("sandbox was not updated by fields: %+v %v", record, err)
 				}
 			}
+		}
+		if changed, err := store.CompareAndSetSessionMessenger(ctx, "owner", "with", off, off, revision, now); changed || !errors.Is(err, session.ErrInvalidInput) {
+			t.Fatalf("off to off = %v %v", changed, err)
 		}
 	})
 

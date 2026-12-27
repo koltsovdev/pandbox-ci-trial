@@ -46,7 +46,7 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 	if !ok {
 		t.Fatal("Mattermost sandbox fixture needs the production conversation service")
 	}
-	defer conversations.SetChatFileExports(nil, nil, nil)
+	defer conversations.SetChatFileExports(nil, nil)
 	closer, ok := deps.Closer.(*terminal.Service)
 	if !ok {
 		t.Fatal("Mattermost sandbox fixture needs the production close service")
@@ -287,7 +287,7 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 		adapter := deps
 		adapter.Conversations = mattermostReplayEvents{Conversations: deps.Conversations, liveState: liveState, attachmentPath: attachmentPath}
 		s := mattermost.New(adapter)
-		conversations.SetChatFileExports(sessions, s.ResolveChatFileTarget, s.CanOfferChatFileTool)
+		conversations.SetChatFileExports(sessions, s.ResolveChatFileTarget)
 		cfg.Mattermost = s
 		handler, err := NewHandler(cfg)
 		if err != nil {
