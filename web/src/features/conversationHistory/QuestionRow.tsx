@@ -1,0 +1,83 @@
+import type { ReactNode } from "react";
+import { Button } from "../../ui/Button";
+import { DateTime } from "../../ui/DateTime";
+import { decisionName } from "../questions/mergeDecision";
+import { chosenOption, QuestionOutcome, UnsentAnswer } from "../questions/QuestionOutcome";
+import { keyOf, questionKey, useQuestions, type AnswerError } from "../questions/questionsContext";
+import { Card } from "./HistoryCard";
+import { numberField, questionNumber, textField, type HistoryRow } from "./rows";
+
+function useCardRow(row: HistoryRow) {
+  const questions = useQuestions();
+  const last = row.updates.at(-1) ?? row.event;
+  const target = { conversation: row.event.conversation_id, number: questionNumber(row.event.data) ?? 0 };
+  const key = questionKey(target);
+  return { ...questions, last, target, key, away: questions.away.has(key), error: questions.errors.get(key),
+    time: <DateTime value={last.at} style="time" showZone={false} seconds={false} /> };
+}
+
+const notSent = ({ unconfirmed }: AnswerError) => unconfirmed ? "may not have been sent" : "was not sent";
+const inactive = <p className="question-note">This chat does not take messages now.</p>;
+
+/** A question in the feed: its state, and the way to its card on the Questions page. */
+export function QuestionRow({ row, active }: { row: HistoryRow; active: boolean }) {
+  return textField(row.event.data, "merge_url") ? <MergeRow row={row} active={active} /> : <AskedRow row={row} active={active} />;
+}
+
+function AskedRow({ row, active }: { row: HistoryRow; active: boolean }) {
+  const { last, target, away, error, time, show } = useCardRow(row);
+  const { event } = row;
+  const phase = textField(last.data, "phase") ?? "asked";
+  const open = phase === "asked";
+  const status = !open ? <>{phase === "answered" ? "Answered" : "Closed"} {time}</>
+    : away ? "Sending your answer…" : error ? `Your answer ${notSent(error)}` : "Open";
+  return <Card title="Question" status={status}>
+    <div className="question-row">
+      <p className="question-text" dir="auto">{textField(event.data, "question")}</p>
+      {open && active && !away && <Button appearance="compact" onClick={() => show(target.number)}>Answer</Button>}
+    </div>
+    {open ? !active && inactive : <>
+      <QuestionOutcome outcome={{
+        state: phase, choice: numberField(last.data, "choice"), choice_label: textField(last.data, "choice_label"),
+        answer: textField(last.data, "answer"), close_reason: textField(last.data, "close_reason"),
+      }} />
+      {!away && <UnsentAnswer target={target} name={choice => chosenOption(Array.isArray(event.data?.options)
+        ? event.data.options.map(option => ({ label: textField(option, "label") ?? "" })) : [], choice)} />}
+    </>}
+  </Card>;
+}
+
+/** What each phase of a merge request means for the user. */
+const mergePhases: Record<string, string> = {
+  checks: "Checks are running",
+  open: "Ready to merge",
+  merged: "Merged",
+  closed: "Closed",
+  returned: "Returned to the agent",
+  failed: "Pipeline failed",
+  draft: "Back to draft",
+  lost: "Pandbox cannot read it",
+  withdrawn: "Closed by the agent",
+  room_closed: "Closed with its chat",
+};
+
+function MergeRow({ row, active }: { row: HistoryRow; active: boolean }) {
+  const { last, target, key, away, error, missed, time, show } = useCardRow(row);
+  const phase = textField(last.data, "phase") ?? "";
+  const open = phase === "open";
+  const waits = open || phase === "checks";
+  const name = mergePhases[phase] ?? phase;
+  const status: ReactNode = !waits ? <>{name} {time}</>
+    : open && away ? "Sending your decision…" : open && error ? `Your decision ${notSent(error)}` : name;
+  const comment = textField(last.data, "answer") ?? textField(last.data, "close_reason");
+  return <Card title="Merge request" status={status}>
+    <div className="question-row">
+      {/* The title is known once GitLab was read. */}
+      <a className="question-text" dir="auto" href={textField(last.data, "merge_url")} target="_blank" rel="noreferrer">{textField(last.data, "question")}</a>
+      {open && active && !away && <Button appearance="compact" onClick={() => show(target.number)}>Decide</Button>}
+    </div>
+    {waits && !active && inactive}
+    {comment && <p className="question-comment" dir="auto">{comment}</p>}
+    {missed.some(question => keyOf(question) === key) && <UnsentAnswer target={target} name={choice => choice ? decisionName(choice) : undefined} />}
+  </Card>;
+}

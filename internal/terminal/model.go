@@ -132,6 +132,11 @@ type AgentMetadata struct {
 	ObservedAt        *time.Time `bson:"observed_at,omitempty" json:"observed_at,omitempty"`
 }
 
+func (metadata AgentMetadata) ConfirmedBinding() bool {
+	return metadata.ObservedAt != nil && metadata.Binding != "" && metadata.BindingState == "bound" &&
+		metadata.ObserverState == "available" && metadata.AuthError == ""
+}
+
 // MarshalJSON keeps the runtime-only root thread identity out of public API
 // responses while allowing the same type to decode authenticated runtime data.
 func (metadata AgentMetadata) MarshalJSON() ([]byte, error) {
@@ -212,6 +217,8 @@ type Record struct {
 	EndReason            EndReason      `bson:"end_reason,omitempty" json:"end_reason,omitempty"`
 	CreatedAt            time.Time      `bson:"created_at" json:"created_at"`
 	StartedAt            *time.Time     `bson:"started_at,omitempty" json:"started_at,omitempty"`
+	FirstAgentBoundAt    *time.Time     `bson:"first_agent_bound_at,omitempty" json:"-"`
+	InitialModelRecorded bool           `bson:"initial_model_recorded,omitempty" json:"-"`
 	StopRequestedAt      *time.Time     `bson:"stop_requested_at,omitempty" json:"stop_requested_at,omitempty"`
 	EndedAt              *time.Time     `bson:"ended_at,omitempty" json:"ended_at,omitempty"`
 	ClosedAt             *time.Time     `bson:"closed_at,omitempty" json:"closed_at,omitempty"`

@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/observability"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +97,10 @@ func TestBrowserDiagnosticsProductionHandlerToGELF(t *testing.T) {
 	var exported bytes.Buffer
 	for _, fields := range []map[string]any{
 		{"event": "auth_transition", "auth_transition_id": float64(7), "auth_generation": float64(3), "auth_challenge_id": float64(2), "auth_decision": "deferred"},
+		{"event": "history_settled", "sandbox_id": "cccccccccccccccccccccccc", "conversation_id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+			"history_posts": float64(3), "history_pages": float64(1), "history_older": false, "history_fills": false,
+			"history_before": float64(12), "history_floor": float64(11), "history_button": false,
+			"history_first_continuation": true, "history_reason": "no_older"},
 		{"event": "action_request", "outcome": "sent"},
 		{"event": "creation_accepted", "outcome": "accepted", "acceptance_source": "workspace", "sandbox_id": "cccccccccccccccccccccccc"},
 		{"event": "action_result", "outcome": "canceled", "cancellation_reason": "workspace_accepted"},
@@ -188,6 +195,117 @@ func TestBrowserDiagnosticsProductionHandlerToGELF(t *testing.T) {
 		}
 	}
 }
+
+// A feed history counter outside 0 through 2^53-1 is logged as 0 and never
+// rejects its batch: the connection event sent with it is still logged.
+func TestBrowserHistoryCountersOutOfRangeKeepTheBatch(t *testing.T) {
+	var logs bytes.Buffer
+	service, _ := auth.NewService(browserDiagnosticRepository{})
+	cfg := readyHandlerConfig(NewReadiness(), "")
+	cfg.Auth = service
+	cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	cfg.PublicOrigin = "http://example.com"
+	handler, err := NewHandler(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"events":[{"event":"connection_expired","browser_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","history_pages":5},` +
+		`{"event":"history_settled","browser_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","history_pages":-1,` +
+		`"history_posts":9007199254740992,"history_before":9007199254740991,"history_floor":0}]}`
+	request := httptest.NewRequest("POST", "http://example.com/api/v1/diagnostics/codex-connection", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Origin", "http://example.com")
+	request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "cookie"})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("status=%d %s", response.Code, response.Body.String())
+	}
+	records := map[string]map[string]any{}
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) == nil && record["event"] == "codex_browser_observation" {
+			event, _ := record["client_event"].(string)
+			records[event] = record
+		}
+	}
+	connection, history := records["connection_expired"], records["history_settled"]
+	if connection == nil || history == nil {
+		t.Fatalf("lost an event of the batch: %v", records)
+	}
+	if _, ok := connection["history_pages"]; ok {
+		t.Errorf("a connection event logged feed history: %v", connection)
+	}
+	for key, want := range map[string]float64{"history_pages": 0, "history_posts": 0, "history_before": 1<<53 - 1, "history_floor": 0} {
+		if history[key] != want {
+			t.Errorf("%s=%v, want %v", key, history[key], want)
+		}
+	}
+}
+
+type recordedFeedOpens struct{ batches []feedopen.Batch }
+
+func (r *recordedFeedOpens) Record(batch feedopen.Batch) { r.batches = append(r.batches, batch) }
+
+// Feed opening timing is off without a sink: auth/me does not offer it and
+// every sample is discarded. With a sink only the checked samples of the
+// traffic record reach it. Neither way logs them or costs the batch its
+// connection events.
+func TestBrowserFeedOpensReachOnlyAConfiguredSink(t *testing.T) {
+	for _, sink := range []*recordedFeedOpens{nil, {}} {
+		var logs bytes.Buffer
+		service, _ := auth.NewService(browserDiagnosticRepository{})
+		cfg := readyHandlerConfig(NewReadiness(), "")
+		cfg.Auth = service
+		cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		cfg.PublicOrigin = "http://example.com"
+		if sink != nil {
+			cfg.FeedOpens = sink
+		}
+		handler, err := NewHandler(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := func(method, path, body string) *httptest.ResponseRecorder {
+			request := httptest.NewRequest(method, "http://example.com"+path, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Origin", "http://example.com")
+			request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "cookie"})
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			return response
+		}
+		me := send("GET", "/api/v1/auth/me", "")
+		var reply map[string]any
+		_ = json.Unmarshal(me.Body.Bytes(), &reply)
+		if _, offered := reply["diagnostics"]; me.Code != http.StatusOK || offered != (sink != nil) ||
+			(sink != nil && !reflect.DeepEqual(reply["diagnostics"], map[string]any{"feed_open_timing": true})) {
+			t.Fatalf("sink=%v auth/me=%d %s", sink != nil, me.Code, me.Body.String())
+		}
+		body := `{"events":[{"event":"connection_expired","browser_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",` +
+			`"feed_opens":[{"entry":"sidebar","outcome":"shown","elapsed_ms":5}]},` +
+			`{"event":"browser_traffic_stats","browser_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","traffic":{"visible_ms":1},` +
+			`"feed_opens_completed":3,"feed_opens_dropped":1.5,"feed_opens":[` +
+			`{"entry":"sidebar","outcome":"shown","elapsed_ms":900,"history_ms":600},` +
+			`{"entry":"sidebar","outcome":"shown","elapsed_ms":-5},"PRIVATE_SAMPLE"]}]}`
+		if response := send("POST", "/api/v1/diagnostics/codex-connection", body); response.Code != http.StatusNoContent {
+			t.Fatalf("sink=%v status=%d %s", sink != nil, response.Code, response.Body.String())
+		}
+		if !strings.Contains(logs.String(), `"client_event":"connection_expired"`) ||
+			strings.Contains(logs.String(), "feed_") || strings.Contains(logs.String(), "PRIVATE") {
+			t.Fatalf("sink=%v logs=%s", sink != nil, logs.String())
+		}
+		if sink == nil {
+			continue
+		}
+		want := []feedopen.Batch{{Completed: 3, Samples: []feedopen.Sample{
+			{Outcome: "shown", ElapsedMS: 900, ConversationMS: -1, HistoryRequestMS: -1, HistoryMS: 600}}}}
+		if !reflect.DeepEqual(sink.batches, want) {
+			t.Fatalf("batches=%+v", sink.batches)
+		}
+	}
+}
+
 func TestWorkspaceDiagnosticMetadataPreservesPayload(t *testing.T) {
 	payload := []byte(`{"type":"resource.upsert","kind":"integrations","sequence":7,"cursor":"cursor","data":{"codex_connection":{"state":"unavailable","revision":99,"runtime_revision":88,"credential_revision":1}}}`)
 	out := observeWorkspaceFrame(httptest.NewRequest("GET", "/v1/workspace/stream", nil), payload, "aaaaaaaaaaaaaaaaaaaaaaaa", "owner")

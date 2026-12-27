@@ -30,6 +30,13 @@ func (f *roomCloseFixture) PendingTabCloses(_ context.Context, filter terminal.C
 	return f.pending, nil
 }
 
+func (f *roomCloseFixture) CloseHeadlessAuthorized(ctx context.Context, owner, session, key string, authorize func(context.Context) error) (terminal.CloseOperation, error) {
+	if err := authorize(ctx); err != nil {
+		return terminal.CloseOperation{}, err
+	}
+	return f.CloseHeadless(ctx, owner, session, key)
+}
+
 func (f *roomCloseFixture) CloseHeadless(_ context.Context, owner, session, key string) (terminal.CloseOperation, error) {
 	f.starts++
 	if owner != f.initial.OwnerID || session != f.initial.SessionID || key == "" {

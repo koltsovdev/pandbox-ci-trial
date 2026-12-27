@@ -1,16 +1,22 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MantineProvider } from '@mantine/core';
+import { act, cleanup, fireEvent, render as renderPlain, screen, waitFor } from '@testing-library/react';
+import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './api';
 import { HeadlessSandboxView } from './HeadlessSandboxView';
 import type { ConversationSummary } from './features/conversationHistory/types';
 import { apiSessionTitle, initialTabTitle } from './sessionTitle';
 import type { Session } from './api';
+import { harness as voiceHarness } from './features/voice/voice.test.fixtures';
+
+const render = (view: ReactElement) => renderPlain(view, { wrapper: MantineProvider });
 
 afterEach(cleanup);
 // Tests render before the V1 catalog arrives unless they provide one.
 beforeEach(() => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   vi.spyOn(api, 'agents').mockReturnValue(new Promise(() => {}));
   vi.spyOn(api, 'sessionConversations').mockReturnValue(new Promise(() => {}));
 });
@@ -20,7 +26,16 @@ afterEach(() => {
 });
 
 const now = Date.parse('2026-10-08T12:00:00Z');
-const sandbox: Session = { id: 'api', status: 'ready', launch_mode: 'headless', ready_for_work: true, runtime_reachable: true, active_executions: 1, capabilities: [], created_at: '2026-10-08', repository_path: 'group/task-tracker', agent_selection: { kind: 'codex', model: 'gpt-6-sol', effort: 'high' }, display_identity: { name: 'Titan', background: '#ca0', foreground: '#111', color_key: 'amber', palette_version: 1 } };
+const sandbox: Session = { id: 'api', status: 'ready', launch_mode: 'headless', session_integration: 'api', ready_for_work: true, runtime_reachable: true, active_executions: 1, capabilities: [], created_at: '2026-10-08', repository_path: 'group/task-tracker', agent_selection: { kind: 'codex', model: 'gpt-6-sol', effort: 'high' }, display_identity: { name: 'Titan', background: '#ca0', foreground: '#111', color_key: 'amber', palette_version: 1 } };
+
+it('keeps a web headless sandbox neutral without a messenger', async () => {
+  await import('./features/conversationHistory/ConversationFeed');
+  vi.mocked(api.sessionConversations).mockResolvedValue({ current: null, conversations: [] });
+  render(<HeadlessSandboxView sandbox={{ ...sandbox, session_integration: 'none', agent_selection: undefined }} onDelete={vi.fn()} />);
+  expect(await screen.findByText('This sandbox has no saved conversations.')).toBeVisible();
+  expect(screen.getByRole('heading', { name: 'Sandbox' })).toBeVisible();
+  expect(screen.queryByText('API', { exact: true })).not.toBeInTheDocument();
+});
 
 describe('launch conversation history', () => {
   const older: ConversationSummary = { id: 'older', status: 'stopped', created_at: '2026-10-07' };
@@ -79,10 +94,11 @@ describe('launch conversation history', () => {
     expect(history).toHaveBeenCalledExactlyOnceWith(older.id, undefined, expect.any(AbortSignal));
     expect(snapshot).toHaveBeenCalledExactlyOnceWith(older.id, expect.any(AbortSignal));
     expect(stream).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Filter feed' }));
-    expect(await screen.findByRole('checkbox', { name: 'Peer · Codex' })).toBeVisible();
-    expect(screen.queryByRole('region', { name: 'Context usage' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /recap|delete sandbox/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('heading', { level: 1 }).querySelector('button')!);
+    expect(await screen.findByRole('menuitemcheckbox', { name: 'Peer · Codex' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Agents' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitemcheckbox', { name: 'Recap' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Delete sandbox' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Back to conversation' }));
     expect(onReturnToConversation).toHaveBeenCalledOnce();
   });
@@ -95,6 +111,75 @@ describe('launch conversation history', () => {
     expect(history).not.toHaveBeenCalled();
     expect(snapshot).not.toHaveBeenCalled();
     expect(stream).not.toHaveBeenCalled();
+  });
+
+  it.each(['service-controlled', 'retained', 'archive', 'stopped'] as const)('keeps %s conversations read-only', async kind => {
+    const { snapshot } = mockHistory(current);
+    snapshot.mockResolvedValue({ conversation: {
+      id: kind === 'archive' ? older.id : current.id, session_id: sandbox.id, state_seq: 0,
+      status: kind === 'stopped' ? 'stopped' : 'active', service_controlled: kind === 'service-controlled',
+      participants: [{ role: 'primary', generation: 1, agent: { kind: 'codex', model: 'fixture' } }],
+    } });
+    render(<HeadlessSandboxView sandbox={sandbox} onDelete={vi.fn()} retained={kind === 'retained'}
+      historyId={kind === 'archive' ? older.id : undefined} />);
+    await screen.findByRole('region', { name: 'Conversation events' });
+    await waitFor(() => expect(snapshot).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
+  });
+
+  it.each([['stopped', 'Stopped'], ['failed', 'Failed'], ['retained', 'Sandbox unavailable']] as const)('shows the agents of a %s conversation beside its state', async (kind, state) => {
+    const { snapshot } = mockHistory(current);
+    snapshot.mockResolvedValue({ conversation: {
+      id: current.id, session_id: sandbox.id, state_seq: 0, status: kind === 'retained' ? 'active' : kind,
+      participants: [
+        { role: 'primary', generation: 1, agent: { kind: 'codex', model: 'GPT-6.2 Sol', effort: 'High' }, context: { used: 65_600, window: 200_000 } },
+        { role: 'peer', generation: 1, agent: { kind: 'claude', model: 'Opus 5.6', effort: 'High' } },
+      ],
+    } });
+    const dismiss = vi.fn();
+    render(<HeadlessSandboxView sandbox={sandbox} onDelete={vi.fn()} retained={kind === 'retained'} onDismiss={dismiss} />);
+    expect(await screen.findByText('Peer')).toBeVisible();
+    expect(screen.getByLabelText('Agents')).toHaveTextContent('PrimaryGPT-6.2 Sol· High66k / 200kPeerOpus 5.6· High');
+    expect(screen.getByText(state, { exact: true })).toBeVisible();
+    if (kind === 'retained') fireEvent.click(screen.getByText('Dismiss history'));
+    else expect(screen.queryByText('Dismiss history')).not.toBeInTheDocument();
+    expect(dismiss).toHaveBeenCalledTimes(kind === 'retained' ? 1 : 0);
+  });
+
+  it('inserts a multiline transcript as editable text and waits for Send', async () => {
+    const { snapshot } = mockHistory(current);
+    snapshot.mockResolvedValue({ conversation: { id: current.id, session_id: sandbox.id, state_seq: 0, status: 'active',
+      participants: [{ role: 'primary', generation: 1, agent: { kind: 'codex' } }] } });
+    const send = vi.spyOn(api, 'sendConversationMessage').mockResolvedValue({ message: { id: 'admitted', state: 'accepted' } });
+    const voice = voiceHarness();
+    const media = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: voice.getUserMedia } });
+    vi.stubGlobal('MediaRecorder', { isTypeSupported: () => true });
+    vi.stubGlobal('isSecureContext', true);
+    try {
+      render(<HeadlessSandboxView sandbox={sandbox} onDelete={vi.fn()} voice={{ controller: voice.controller, openai: true }} />);
+      await screen.findByRole('region', { name: 'Conversation events' });
+      const draft = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message' });
+      fireEvent.change(draft, { target: { value: 'Existing draft' } });
+      draft.setSelectionRange(0, 0);
+      fireEvent.click(await screen.findByRole('button', { name: 'Click to record' }));
+      voice.grant();
+      await voice.flush();
+      fireEvent.click(screen.getByRole('button', { name: 'Transcribe' }));
+      await voice.flush();
+      const input = screen.getByRole('textbox', { name: 'Message' });
+      expect(input).toHaveValue('Existing draft\nhello\nworld');
+      expect(send).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: 'hello\nedited' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+      await waitFor(() => expect(input).toHaveValue(''));
+      expect(send).toHaveBeenCalledExactlyOnceWith(current.id, 'hello\nedited', expect.any(String), expect.any(String), expect.any(AbortSignal));
+    } finally {
+      act(() => voice.controller.dispose());
+      if (media) Object.defineProperty(navigator, 'mediaDevices', media);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+    }
   });
 });
 
@@ -110,8 +195,7 @@ it('uses the ordinary header with selected metadata and an optional confirmed de
   expect(screen.queryByText('API', { exact: true })).not.toBeInTheDocument();
   expect(await screen.findByText('API', { exact: true })).toBeInTheDocument();
   expect(screen.getByText('Titan')).toHaveClass('header-sandbox-badge');
-  expect(screen.getByText('Model: gpt-6-sol')).toBeInTheDocument();
-  expect(screen.getByText('Effort: high')).toBeInTheDocument();
+  expect(screen.getByRole('region', { name: 'Agents' })).toHaveTextContent('gpt-6-sol· high');
   expect(screen.queryByRole('img', { name: /Working|Idle/ })).not.toBeInTheDocument();
   expect(screen.queryByText('Sandbox details')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /Rename|Close tab|Open terminal/i })).not.toBeInTheDocument();
@@ -121,11 +205,11 @@ it('uses the ordinary header with selected metadata and an optional confirmed de
 it('names the selection with V1 catalog labels and keeps values V1 no longer lists', async () => {
   vi.spyOn(api, 'agents').mockResolvedValue({ agents: { codex: { can_launch: true, reason: '', label: 'Codex', models: [{ id: 'gpt-6-sol', label: 'GPT-6 Sol', supports_effort: true }], efforts: [{ id: 'high', label: 'High' }] } } });
   render(<HeadlessSandboxView sandbox={sandbox} onDelete={vi.fn()} />);
-  expect(await screen.findByText('Model: GPT-6 Sol')).toBeInTheDocument();
-  expect(screen.getByText('Effort: High')).toBeInTheDocument();
+  expect(await screen.findByText('GPT-6 Sol')).toBeInTheDocument();
+  expect(screen.getByRole('region', { name: 'Agents' })).toHaveTextContent('GPT-6 Sol· High');
   cleanup();
   render(<HeadlessSandboxView sandbox={{ ...sandbox, agent_selection: { kind: 'codex', model: 'gpt-retired', effort: 'high' } }} onDelete={vi.fn()} />);
-  expect(await screen.findByText('Model: gpt-retired')).toBeInTheDocument();
+  expect(await screen.findByText('gpt-retired')).toBeInTheDocument();
 });
 
 it('has a neutral missing-data fallback without original bot metadata', () => {
@@ -133,8 +217,7 @@ it('has a neutral missing-data fallback without original bot metadata', () => {
   expect(apiSessionTitle({ ...sandbox, repository_path: undefined })).toBe('API session');
   render(<HeadlessSandboxView sandbox={{ ...sandbox, repository_path: undefined, agent_selection: undefined }} onDelete={vi.fn()} />);
   expect(screen.getByRole('heading', { name: 'API session' })).toBeInTheDocument();
-  expect(screen.getByText('Model: Model unavailable')).toBeInTheDocument();
-  expect(screen.getByText('Effort: Effort unavailable')).toBeInTheDocument();
+  expect(screen.getByRole('region', { name: 'Agents' })).toHaveTextContent(/^Model unavailable$/);
 });
 
 it('renders the recap under the header and keeps an explicit task as the heading', () => {
@@ -144,7 +227,8 @@ it('renders the recap under the header and keeps an explicit task as the heading
   rerender(<HeadlessSandboxView sandbox={{ ...sandbox, task_description: task, recap: { summary: 'Old recap', updated_at: new Date(now).toISOString() } }} onDelete={vi.fn()} />);
   const heading = screen.getByRole('heading', { name: task });
   expect(heading.closest('header')).toBeInTheDocument();
-  expect(screen.getAllByText(task)).toEqual([heading]);
+  expect(screen.getAllByText(task)).toHaveLength(1);
+  expect(heading).toContainElement(screen.getByText(task));
   expect(screen.queryByText('Old recap')).not.toBeInTheDocument();
 });
 
@@ -155,18 +239,20 @@ it('uses the headless recap action with the existing compare-and-swap', async ()
   const onRecapChanged = vi.fn();
   const view = (value: Session) => <HeadlessSandboxView sandbox={value} onDelete={vi.fn()} onRecapChanged={onRecapChanged} />;
   const { rerender } = render(view(initial));
-  const toggle = screen.getByRole('button', { name: 'Enable recap' });
+  fireEvent.click(screen.getByRole('heading', { level: 1 }).querySelector('button')!);
+  const toggle = screen.getByRole('menuitemcheckbox', { name: 'Recap' });
+  expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
   await waitFor(() => expect(onRecapChanged).toHaveBeenCalledWith(confirmed));
   expect(patch).toHaveBeenCalledWith(sandbox.id, 4, true);
   const recap = { summary: 'Persisted recap', updated_at: new Date(now).toISOString() };
   rerender(view({ ...confirmed, recap }));
-  expect(screen.getByRole('button', { name: 'Disable recap' })).toBe(toggle);
+  expect(toggle).toBeChecked();
   expect(screen.getByText(recap.summary)).toBeVisible();
   rerender(view({ ...initial, recap }));
   expect(screen.queryByText(recap.summary)).not.toBeInTheDocument();
   rerender(view({ ...initial, task_description: 'Update the sign-in flow' }));
-  expect(screen.queryByRole('button', { name: 'Enable recap' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('menuitemcheckbox', { name: 'Recap' })).not.toBeInTheDocument();
 });
 
 it("uses the custom name and keeps the original task available with recap disabled for the task", () => {
@@ -176,5 +262,6 @@ it("uses the custom name and keeps the original task available with recap disabl
   expect(screen.getByRole("heading", { name: "Release checks" })).toBeVisible();
   expect(screen.getByText(task)).toBeVisible();
   expect(screen.getByText(task)).not.toHaveAttribute("aria-hidden");
-  expect(screen.queryByRole("button", { name: /recap/i })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Release checks" }));
+  expect(screen.queryByRole("menuitemcheckbox", { name: "Recap" })).not.toBeInTheDocument();
 });

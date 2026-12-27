@@ -114,7 +114,7 @@ func (r *runner) requestTerminalInspection(role Role, explicit bool) {
 		t.rpc = 0
 		r.terminalsUnusable(t)
 	}
-	needed := r.sending(role) != nil || (!r.unconfirmedInput(role) && (explicit || now.Sub(r.conv.ActivityAt) >= r.currentSettings().idle()))
+	needed := r.sending(role) != nil || (!r.unconfirmedInput(role) && (explicit || now.Sub(r.conv.ActivityAt) >= idleTimeout))
 	if !needed || !r.quietBesideTerminals(role) || (t.clear && t.clearAt == live.activity) || now.Before(t.nextAt) || !a.ConversationStarted {
 		return
 	}

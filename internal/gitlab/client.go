@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -11,10 +12,13 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/apiconnections"
 )
 
 var (
@@ -22,6 +26,8 @@ var (
 	ErrResourceNotFound      = errors.New("GitLab resource was not found")
 	ErrProjectNotCloneable   = errors.New("GitLab project has no cloneable default branch")
 	ErrInvalidRequest        = errors.New("GitLab request was rejected")
+	// ErrChanged: the resource is not what the request expected.
+	ErrChanged = errors.New("GitLab resource has changed")
 )
 
 const requestTimeout = 15 * time.Second
@@ -33,6 +39,17 @@ type repositoryRequest struct {
 	hasSearch     bool
 	page, perPage int
 }
+
+// apiCall is one request to GitLab. path is escaped; body is sent as JSON.
+type apiCall struct {
+	method, path string
+	query        url.Values
+	body         any
+	// redirect takes the address GitLab sends to instead of an answer.
+	// Without it a redirect is an error.
+	redirect *string
+}
+
 type safeError struct {
 	message string
 	cause   error
@@ -58,6 +75,7 @@ type TokenSource interface {
 type Client struct {
 	baseURL  *url.URL
 	http     *http.Client
+	storage  *http.Client // follows a link of GitLab to another server
 	tokens   TokenSource
 	projects projectReads
 	cooldown repositoryCooldown
@@ -80,12 +98,14 @@ func NewClient(rawURL string, tokens TokenSource) (*Client, error) {
 	if tokens == nil {
 		return nil, errors.New("GitLab token source is required")
 	}
-	return &Client{baseURL: parsed, http: &http.Client{
-		Timeout: requestTimeout,
-		// Never forward PRIVATE-TOKEN through redirects. GitLab base URL
-		// changes must be configured explicitly by the owner.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, tokens: tokens}, nil
+	// Never forward PRIVATE-TOKEN through redirects. GitLab base URL
+	// changes must be configured explicitly by the owner.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = apiconnections.DestinationPolicy{}.DialContext
+	return &Client{baseURL: parsed, tokens: tokens,
+		http:    &http.Client{Timeout: requestTimeout, CheckRedirect: stay},
+		storage: &http.Client{Timeout: requestTimeout, CheckRedirect: stay, Transport: transport}}, nil
 }
 
 func (c *Client) ListProjects(ctx context.Context, ownerID string) ([]Project, error) {
@@ -178,27 +198,26 @@ func (c *Client) fetchProject(ctx context.Context, token string, projectID int64
 	return project, nil
 }
 
+type accessToken struct {
+	Active  bool     `json:"active"`
+	Revoked bool     `json:"revoked"`
+	Scopes  []string `json:"scopes"`
+}
+
 func (c *Client) ValidateToken(ctx context.Context, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" || strings.ContainsAny(token, "\r\n \t") {
 		return errors.New("GitLab token is invalid")
 	}
-	var accessToken struct {
-		Active  bool     `json:"active"`
-		Revoked bool     `json:"revoked"`
-		Scopes  []string `json:"scopes"`
-	}
+	var accessToken accessToken
 	if _, err := c.getWithToken(ctx, token, "/api/v4/personal_access_tokens/self", nil, &accessToken); err != nil {
 		return err
 	}
 	if !accessToken.Active || accessToken.Revoked {
 		return errors.New("GitLab token is not active")
 	}
-	scopes := make(map[string]bool, len(accessToken.Scopes))
-	for _, scope := range accessToken.Scopes {
-		scopes[scope] = true
-	}
-	if !scopes["api"] && (!scopes["read_api"] || !scopes["write_repository"]) {
+	has := func(scope string) bool { return slices.Contains(accessToken.Scopes, scope) }
+	if !has("api") && (!has("read_api") || !has("write_repository")) {
 		return errors.New("GitLab token requires read_api and write_repository scopes")
 	}
 	return nil
@@ -232,7 +251,11 @@ func (c *Client) repositoryToken(ctx context.Context, ownerID string, requestInf
 	return token, nil
 }
 
-func (c *Client) getRepository(ctx context.Context, token, path string, query url.Values, destination any, requestInfo repositoryRequest) (next string, resultErr error) {
+func (c *Client) getRepository(ctx context.Context, token, path string, query url.Values, destination any, requestInfo repositoryRequest) (string, error) {
+	return c.callRepository(ctx, token, apiCall{method: http.MethodGet, path: path, query: query}, destination, requestInfo)
+}
+
+func (c *Client) callRepository(ctx context.Context, token string, call apiCall, destination any, requestInfo repositoryRequest) (next string, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -259,21 +282,37 @@ func (c *Client) getRepository(ctx context.Context, token, path string, query ur
 			observer(event)
 		}
 	}()
-	return c.getWithTokenObserved(ctx, token, path, query, destination, timing, &status)
+	return c.callObserved(ctx, token, call, destination, timing, &status)
 }
 
 func (c *Client) getWithToken(ctx context.Context, token, path string, query url.Values, destination any) (string, error) {
-	return c.getWithTokenObserved(ctx, token, path, query, destination, nil, nil)
+	return c.callObserved(ctx, token, apiCall{method: http.MethodGet, path: path, query: query}, destination, nil, nil)
 }
 
-func (c *Client) getWithTokenObserved(ctx context.Context, token, path string, query url.Values, destination any, timing *traceTiming, upstreamStatus *int) (string, error) {
-	endpoint := c.baseURL.ResolveReference(&url.URL{Path: path})
-	if query != nil {
-		endpoint.RawQuery = query.Encode()
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+// callObserved sends one request. A nil destination ignores the answer.
+func (c *Client) callObserved(ctx context.Context, token string, call apiCall, destination any, timing *traceTiming, upstreamStatus *int) (string, error) {
+	path, err := url.Parse(call.path)
 	if err != nil {
 		return "", err
+	}
+	endpoint := c.baseURL.ResolveReference(path)
+	if call.query != nil {
+		endpoint.RawQuery = call.query.Encode()
+	}
+	var body io.Reader
+	if call.body != nil {
+		encoded, err := json.Marshal(call.body)
+		if err != nil {
+			return "", err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(ctx, call.method, endpoint.String(), body)
+	if err != nil {
+		return "", err
+	}
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("PRIVATE-TOKEN", token)
 	request.Header.Set("Accept", "application/json")
@@ -360,19 +399,27 @@ func (c *Client) getWithTokenObserved(ctx context.Context, token, path string, q
 	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if location := response.Header.Get("Location"); call.redirect != nil && response.StatusCode/100 == 3 && location != "" {
+			*call.redirect = location
+			return "", nil
+		}
 		switch response.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "", fmt.Errorf("%w: status %d", ErrAuthorizationRejected, response.StatusCode)
 		case http.StatusNotFound:
 			return "", fmt.Errorf("%w: status %d", ErrResourceNotFound, response.StatusCode)
-		case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusConflict, http.StatusUnprocessableEntity:
+		case http.StatusConflict:
+			return "", fmt.Errorf("%w: status %d", ErrChanged, response.StatusCode)
+		case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
 			return "", fmt.Errorf("%w: status %d", ErrInvalidRequest, response.StatusCode)
 		default:
 			return "", fmt.Errorf("GitLab returned status %d", response.StatusCode)
 		}
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 4<<20))
-	if err := decoder.Decode(destination); err != nil {
+	answer := io.LimitReader(response.Body, 4<<20)
+	if destination == nil {
+		_, _ = io.Copy(io.Discard, answer)
+	} else if err := json.NewDecoder(answer).Decode(destination); err != nil {
 		return "", fmt.Errorf("decode GitLab response: %w", err)
 	}
 	if timing != nil {
