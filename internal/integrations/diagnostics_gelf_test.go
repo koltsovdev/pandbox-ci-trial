@@ -179,7 +179,8 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 			t.Fatalf("%s=%v want=%v", key, first[key], want)
 		}
 	}
-	if first["_build_commit"] == nil || first["_cause_1_error_type"] == nil {
+	causes := diagnosticCauses(t, first)
+	if first["_build_commit"] == nil || len(causes) < 2 || causes[1]["error_type"] == nil {
 		t.Fatal("build/cause metadata lost")
 	}
 	// Identical reads are coalesced, even with different elapsed durations.
@@ -227,6 +228,16 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 		t.Fatal("secret reached local logs")
 	}
 	t.Logf("actual Docker HTTP %v/%v -> %v/%v -> %v", first["_failure_operation"], first["_docker_http_status"], changed["_failure_operation"], changed["_failure_reason"], recovered["_state"])
+}
+
+func diagnosticCauses(t *testing.T, event map[string]any) []map[string]any {
+	t.Helper()
+	var chain struct{ Causes []map[string]any }
+	packed, _ := event["_cause_chain"].(string)
+	if err := json.Unmarshal([]byte(packed), &chain); err != nil {
+		t.Fatalf("invalid GELF cause_chain: %v", err)
+	}
+	return chain.Causes
 }
 
 func TestOwnerFailureCoalescingIgnoresOnlyVolatileMetadata(t *testing.T) {

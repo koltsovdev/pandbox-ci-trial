@@ -1,6 +1,21 @@
 package runtimeagent
 
-import _ "embed"
+import (
+	_ "embed"
+	"encoding/json"
+)
+
+//go:embed src/periodic-snapshot-limit.json
+var periodicSnapshotLimit []byte
+
+// PeriodicSnapshotBytes is the raw JSON budget shared with the runtime agent.
+var PeriodicSnapshotBytes = func() int {
+	var bytes int
+	if err := json.Unmarshal(periodicSnapshotLimit, &bytes); err != nil || bytes <= 0 {
+		panic("invalid periodic snapshot limit")
+	}
+	return bytes
+}()
 
 // FailureDiagnostics is the same metadata-only boundary used by runtime and
 // archive/build probes. Do not maintain a second subprocess error parser.
@@ -25,6 +40,9 @@ var ClaudeProviderFixture []byte
 
 //go:embed src/claude-probe-process.mjs
 var ClaudeProbeProcess []byte
+
+//go:embed src/claude-probe-cleanup.mjs
+var ClaudeProbeCleanup []byte
 
 //go:embed src/claude-tui-probe.mjs
 var ClaudeTUIProbe []byte

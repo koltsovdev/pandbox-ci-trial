@@ -105,7 +105,16 @@ func TestStartIsRecordedOnceTheRuntimeConfirmsIt(t *testing.T) {
 			}
 			h.restart()
 			if !admitBeforeRestart {
+				// The new Manager recovers first, while the execution is
+				// still dispatching (a runner command runs only after
+				// recovery); the runtime then admits it, and housekeeping,
+				// the path that looks again, observes the acceptance.
+				h.onRunner(func(*runner) {})
+				if n := len(h.processEvents(Primary, 2)); n != 0 {
+					t.Fatalf("%d start records while the execution was still dispatching", n)
+				}
 				h.executions.admit(pending.ExecutionID)
+				h.housekeep(1)
 			}
 			h.eventually("start recorded", func() bool { return len(h.processEvents(Primary, 2)) == 1 })
 			h.restart()

@@ -37,6 +37,7 @@ describe("conversation feed anchors", () => {
     const [partial] = projectFeed(first.events, first.anchors);
     expect(partial).toMatchObject({ seq: 1, continuation: true, outcome: done, tools: [{ continuation: true }] });
     const second = mergePage(first, page([anchor, start]), true);
+    expect([first.pages, second.pages]).toEqual([1, 2]);
     expect(second.anchors).toEqual([]);
     const [full] = projectFeed(second.events, second.anchors);
     expect(full).toMatchObject({ seq: 1, key: partial.key, continuation: false, event: anchor, outcome: done });
@@ -51,6 +52,8 @@ describe("conversation feed anchors", () => {
     const second = mergePage(first, page([uncertain]), false);
     expect(second.events[1]).toEqual(complete);
     const pruned = mergePage(second, page([], { floor: 2 }), false);
+    // Live and empty catch-up pages are not history pages.
+    expect([first.pages, second.pages, pruned.pages]).toEqual([1, 1, 1]);
     expect(pruned.anchors).toEqual([]);
     expect(pruned.events.map(event => event.seq)).toEqual([3, 4]);
     expect(projectFeed(pruned.events).map(post => [post.seq, post.continuation])).toEqual([[3, true], [4, true]]);
@@ -131,6 +134,7 @@ describe("conversation feed anchors", () => {
     expect(filterFeed(posts, new Set(["tools"])).map(post => [post.seq, post.tools.length, post.outcome?.seq])).toEqual([
       [1, 0, undefined], [4, 0, 7],
     ]);
+    expect(filterFeed(posts, new Set(["primary"]))).toEqual([]);
   });
 
   it("keeps interruption on the anchor selected by the history API", () => {
@@ -187,7 +191,9 @@ describe("conversation feed anchors", () => {
     const input = event(3, "user.input", { text: "Try again", to: "primary" }, { role: undefined });
     const outcomes = ["failed", "lost", "unknown"].map((status, index) =>
       event(index + 4, "agent.turn", { status, phase: "completed" }, place(index + 4, "standalone", "root")));
-    expect(projectFeed([anchor, input, ...outcomes]).map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    const posts = projectFeed([anchor, input, ...outcomes]);
+    expect(posts.map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    expect(filterFeed(posts, new Set(["input"])).map(post => post.event)).toEqual([anchor, ...outcomes]);
   });
 
   it("preserves visible replies in their original card when the root source is hidden", () => {
@@ -212,7 +218,7 @@ describe("conversation feed anchors", () => {
     expect(posts[0].updates).toEqual([delivered]);
   });
 
-  it("filters peer messages and refusals separately from agent text and sandbox messages", () => {
+  it("filters peer and sandbox messages together while preserving agent text", () => {
     const message = event(3, "message", { message_id: "m", from: "primary", to: "peer", text: "Please review." });
     const dropped = event(4, "message.dropped", { message_id: "m", reason: "unavailable" });
     const reply = event(5, "message", { from: "peer", to: "primary", text: "Reviewed." }, { role: "peer" });
@@ -223,7 +229,7 @@ describe("conversation feed anchors", () => {
     const visible = filterFeed(posts, new Set(["primary", "peer"]));
     expect(visible.map(post => post.event.seq)).toEqual([3, 5, 6, 7]);
     expect(visible[0].updates).toEqual([dropped]);
-    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1, 7]);
+    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1]);
   });
 });
 

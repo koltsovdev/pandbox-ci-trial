@@ -65,22 +65,28 @@ func Run(ctx context.Context, request Request) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	command := exec.CommandContext(ctx, "git", "clone", "--branch", request.Branch, "--single-branch", "--", request.CloneURL, staging)
+	// Every branch is fetched with the standard refspec, so other branches
+	// can be checked out and fetched in a handed-over workspace.
+	command := exec.CommandContext(ctx, "git", "clone", "--branch", request.Branch, "--", request.CloneURL, staging)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	if err := command.Run(); err != nil {
-		return fmt.Errorf("clone repository: %w", err)
+		return &initError{cloneFailed, fmt.Errorf("clone repository: %w", err)}
 	}
 	commitBytes, err := exec.CommandContext(ctx, "git", "-C", staging, "rev-parse", "HEAD").Output()
 	if err != nil {
-		return fmt.Errorf("resolve checkout commit: %w", err)
+		return &initError{checkoutFailed, fmt.Errorf("resolve checkout commit: %w", err)}
 	}
 	originBytes, err := exec.CommandContext(ctx, "git", "-C", staging, "remote", "get-url", "origin").Output()
 	if err != nil || strings.TrimSpace(string(originBytes)) != request.CloneURL {
-		return errors.New("cloned repository origin does not match request")
+		return &initError{checkoutFailed, errors.New("cloned repository origin does not match request")}
 	}
 	receipt := Receipt{Version: 1, OperationID: request.OperationID, SpecFingerprint: request.SpecFingerprint, CloneURL: request.CloneURL, Branch: request.Branch, Commit: strings.TrimSpace(string(commitBytes))}
+	return saveAndPublish(staging, final, receipt)
+}
+
+func saveAndPublish(staging, final string, receipt Receipt) error {
 	if err := writeReceipt(filepath.Join(staging, ReceiptPath), receipt); err != nil {
-		return err
+		return &initError{receiptFailed, err}
 	}
 	return publish(staging, final)
 }
@@ -153,15 +159,22 @@ func writeReceipt(path string, value Receipt) error {
 func validateCheckout(ctx context.Context, directory string, receipt Receipt) error {
 	commit, err := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "HEAD").Output()
 	if err != nil || strings.TrimSpace(string(commit)) != receipt.Commit {
-		return errors.New("workspace checkout does not match its receipt")
+		return &initError{checkoutFailed, errors.New("workspace checkout does not match its receipt")}
 	}
 	origin, err := exec.CommandContext(ctx, "git", "-C", directory, "remote", "get-url", "origin").Output()
 	if err != nil || strings.TrimSpace(string(origin)) != receipt.CloneURL {
-		return errors.New("workspace origin does not match its receipt")
+		return &initError{checkoutFailed, errors.New("workspace origin does not match its receipt")}
 	}
 	return nil
 }
 func publish(staging, final string) error {
+	if err := publishCheckout(staging, final); err != nil {
+		return &initError{publishFailed, err}
+	}
+	return nil
+}
+
+func publishCheckout(staging, final string) error {
 	if err := ensureEmptyOrMissing(final); err != nil {
 		return err
 	}

@@ -14,6 +14,14 @@ type chatFileReader interface {
 	ReadWorkspaceFile(ctx context.Context, ownerID, sessionID, incarnation, relative string, limit int64) ([]byte, error)
 }
 
+// chatFileStore reads workspace files. It also keeps the copies of exports
+// that only the web conversation offers.
+type chatFileStore interface {
+	chatFileReader
+	UploadFile(ctx context.Context, ownerID, sessionID, name string, content []byte) (string, error)
+	ReadFile(ctx context.Context, ownerID, sessionID, name string) ([]byte, error)
+}
+
 // processTools is frozen with the generation's Create key. Codex uses the
 // same groups again when the execution's handshake opens its thread.
 type processTools struct {
@@ -41,21 +49,28 @@ func (r *runner) startTools(role Role) processTools {
 	return processTools{Messenger: messenger}
 }
 
+// chatFileTools reports whether the next process of role gets the file tool.
+// Only a definite answer of the runtime hides it: a failure to ask must not
+// cost the process its tool, because every request is checked again.
 func (r *runner) chatFileTools(role Role) bool {
 	if role != Primary {
 		return false
 	}
 	r.service.mu.Lock()
-	reader, available := r.service.chatFiles, r.service.chatFileAvailable
+	files := r.service.chatFiles
 	r.service.mu.Unlock()
-	if reader == nil || available == nil || !available(r.conv.OwnerID) {
+	if files == nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, lookupTimeout)
 	defer cancel()
 	active, err := r.service.executions.RuntimeHas(ctx, r.conv.OwnerID, r.conv.SessionID, appRuntime.CapabilityChatFileExportV1)
-	if err != nil && !errors.Is(err, execution.ErrUnsupportedRuntime) {
-		r.service.logger.Warn("conversation could not verify the chat file runtime capability", "conversation_id", r.conv.ID, "error", err)
+	if errors.Is(err, execution.ErrUnsupportedRuntime) {
+		return false
 	}
-	return err == nil && active
+	if err != nil {
+		r.service.logger.Warn("conversation could not verify the chat file runtime capability", "conversation_id", r.conv.ID, "error", err)
+		return true
+	}
+	return active
 }
