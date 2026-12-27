@@ -22,11 +22,13 @@ import (
 
 	"github.com/containerd/errdefs"
 	containertypes "github.com/moby/moby/api/types/container"
+	mounttypes "github.com/moby/moby/api/types/mount"
 	networktypes "github.com/moby/moby/api/types/network"
 	systemtypes "github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
 
 	"github.com/koltsovdev/pandbox/internal/observability"
+	"github.com/koltsovdev/pandbox/internal/resourcegroup"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -64,6 +66,40 @@ func TestCapabilityDeniedDespiteHealthyPing(t *testing.T) {
 	}
 	if appRuntime.ProvisioningReason(err) != "permission_denied" {
 		t.Fatal("provider body leaked into reason")
+	}
+}
+
+type missingKillEngine struct{ *subnetProbeEngine }
+
+func (e missingKillEngine) ExecInspect(context.Context, string, client.ExecInspectOptions) (client.ExecInspectResult, error) {
+	return client.ExecInspectResult{ExitCode: resourcegroup.ProbeKillMissing}, nil
+}
+
+func TestCapabilityProbeReportsMissingKernelKill(t *testing.T) {
+	engine := missingKillEngine{&subnetProbeEngine{networks: make(map[string]networktypes.Inspect)}}
+	r := &Runtime{engine: engine, installationID: "probe-install"}
+	err := r.VerifyCapabilities(t.Context(), "fixture")
+	if !errors.Is(err, resourcegroup.ErrKillMissing) || appRuntime.ProvisioningReason(err) != "cgroup_kill_missing" ||
+		!appRuntime.PermanentProvisioningError(err) || !errors.Is(r.CheckAllocation(), appRuntime.ErrRuntimeCapabilityUnavailable) {
+		t.Fatalf("probe returned %v, allocation %v", err, r.CheckAllocation())
+	}
+}
+
+// The capability probe keeps the HostConfig it had before the pool path
+// probe began to share its sandbox profile.
+func TestCapabilityProbeHostConfigIsTheSandboxProfile(t *testing.T) {
+	engine := &subnetProbeEngine{info: systemtypes.Info{ServerVersion: "29.4.0"}, networks: make(map[string]networktypes.Inspect)}
+	runtime := &Runtime{engine: engine, installationID: "probe-install"}
+	if err := runtime.VerifyCapabilities(t.Context(), "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	name := engine.createdName
+	pids, init := int64(-1), true
+	want := containertypes.HostConfig{Init: &init, NetworkMode: containertypes.NetworkMode(name), ReadonlyRootfs: true, CapDrop: []string{"ALL"}, CapAdd: []string{"SETUID", "SETGID"},
+		CgroupnsMode: containertypes.CgroupnsModePrivate, SecurityOpt: []string{"no-new-privileges:true", "writable-cgroups:true"}, Resources: containertypes.Resources{PidsLimit: &pids},
+		Tmpfs: map[string]string{"/tmp": "rw,noexec,nosuid,size=256m"}, Mounts: []mounttypes.Mount{{Type: mounttypes.TypeVolume, Source: name, Target: "/probe"}}}
+	if !strings.HasPrefix(name, "pandbox-probe-install-probe-") || !reflect.DeepEqual(engine.createdHost, want) {
+		t.Fatalf("capability probe host config = %+v, want %+v", engine.createdHost, want)
 	}
 }
 
@@ -290,6 +326,8 @@ type subnetProbeEngine struct {
 	cleanupReadDelay     time.Duration
 	conflictReadDelay    time.Duration
 	container            client.ContainerCreateOptions
+	createdName          string
+	createdHost          containertypes.HostConfig
 	containerDelay       time.Duration
 	containerCreates     int
 	containerCreateErr   error
@@ -469,6 +507,7 @@ func (e *subnetProbeEngine) ContainerCreate(ctx context.Context, options client.
 		return client.ContainerCreateResult{}, errors.New("probe container has no network")
 	}
 	e.container = options
+	e.createdName, e.createdHost = options.Name, *options.HostConfig
 	return client.ContainerCreateResult{ID: options.Name}, nil
 }
 

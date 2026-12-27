@@ -38,6 +38,7 @@ services:
     volumes:
       - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/diagnostics:/var/lib/pandbox/diagnostics
       - pandbox-probe-ipc:/var/lib/pandbox/ipc
+      - ${PANDBOX_STATE_DIR:?set PANDBOX_STATE_DIR}/metrics:/run/pandbox-metrics:ro
     ports:
       - "${PANDBOX_BIND_ADDRESS:-127.0.0.1}:${PANDBOX_PORT:-8080}:8080"
     secrets:

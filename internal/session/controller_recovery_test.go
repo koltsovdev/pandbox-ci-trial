@@ -1457,3 +1457,19 @@ func TestEarlierFailureWithAStoppedContainerBeginsRecoveryAtOnce(t *testing.T) {
 		t.Fatalf("not recovered: %+v", got.Lifecycle.Recovery)
 	}
 }
+
+func TestClassifyRetainedStopsOnBlockedResourcePool(t *testing.T) {
+	blocked := &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomeNotDispatched, Reason: "resource_pool_parent_stopped", Cause: appRuntime.ErrResourcePoolBlocked}
+	for _, service := range []bool{false, true} {
+		if reason, message := classifyRetained(fmt.Errorf("start retained workspace: %w", blocked), service); reason != RecoveryStartFailed || !strings.Contains(message, "resource limit") {
+			t.Fatalf("service=%v: %q %q", service, reason, message)
+		}
+	}
+	outside := &appRuntime.ProvisioningFault{Outcome: appRuntime.OutcomeRejected, Reason: "resource_pool_sandbox_outside_pool", Cause: appRuntime.ErrSandboxOutsidePool}
+	if reason, _ := classifyRetained(outside, false); reason != RecoveryIdentityMismatch {
+		t.Fatalf("sandbox outside the pool: %q", reason)
+	}
+	if reason, _ := classifyRetained(errors.New("temporary"), false); reason != "" {
+		t.Fatalf("temporary error stopped recovery: %q", reason)
+	}
+}

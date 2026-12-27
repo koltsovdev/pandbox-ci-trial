@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/anchorplacement"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -19,7 +20,7 @@ func TestConversationHistoryPagingUsesPublishedEvents(t *testing.T) {
 	ctx := t.Context()
 	repo := newMemoryRepository()
 	service := &Service{repository: repo}
-	repo.pairs["history"] = Conversation{ID: "history", OwnerID: "owner", EventSeq: 104}
+	repo.pairs["history"] = Conversation{ID: "history", OwnerID: "owner", SessionID: "sandbox-1", EventSeq: 104}
 	for seq := uint64(1); seq <= 100; seq++ {
 		repo.events["history"] = append(repo.events["history"], Event{
 			ConversationID: "history", Type: EventAgentText, Seq: seq, Data: map[string]any{"text": "stored"},
@@ -29,9 +30,18 @@ func TestConversationHistoryPagingUsesPublishedEvents(t *testing.T) {
 	if err != nil || latest.PublishedThrough != 100 || latest.NextBefore != 61 || !latest.HasMore || len(latest.Events) != HistoryPageLimit {
 		t.Fatalf("latest page: events=%d, before=%d, through=%d, more=%v, err=%v", len(latest.Events), latest.NextBefore, latest.PublishedThrough, latest.HasMore, err)
 	}
+	if o := latest.Observation; o.SessionID != "sandbox-1" || o.FirstSeq != 61 || o.LastSeq != 100 {
+		t.Fatalf("initial page observation: %+v", o)
+	}
+	if encoded, err := json.Marshal(latest); err != nil || strings.Contains(string(encoded), "sandbox-1") {
+		t.Fatalf("private diagnostic metadata in public page, err=%v", err)
+	}
 	older, err := service.History(ctx, "owner", "history", HistoryQuery{Before: &latest.NextBefore})
 	if err != nil || older.NextBefore != 21 || !older.HasMore || !strings.Contains(string(older.Events[39]), `"seq":60`) {
 		t.Fatalf("older page: %+v %v", older, err)
+	}
+	if o := older.Observation; o.FirstSeq != 21 || o.LastSeq != 60 {
+		t.Fatalf("backward page observation: %+v", o)
 	}
 	repo.floors = map[string]uint64{"history": 99}
 	newer, err := service.History(ctx, "owner", "history", HistoryQuery{After: &older.NextBefore})
@@ -144,7 +154,7 @@ func TestHistoryFileVerifiesRetainedExportAndCurrentBytes(t *testing.T) {
 	repo.pairs["history"] = Conversation{ID: "history", OwnerID: "owner", SessionID: "sandbox"}
 	content := "test"
 	digest := sha256.Sum256([]byte(content))
-	ref := &FileExportRef{SessionID: "sandbox", RelativePath: "private/report.txt", RuntimeIncarnation: "live", SHA256: hex.EncodeToString(digest[:])}
+	ref := &FileExportRef{Provider: "mattermost", Instance: "instance", ChannelID: "channel", LinkGeneration: "link", SessionID: "sandbox", RelativePath: "private/report.txt", RuntimeIncarnation: "live", SHA256: hex.EncodeToString(digest[:])}
 	repo.events["history"] = []Event{{ConversationID: "history", Seq: 3, Type: EventAgentFileExport,
 		Data: map[string]any{"name": "report.txt", "size": int32(4)}, FileExport: ref}}
 	service := &Service{repository: repo, chatFileSlots: make(chan struct{}, 1)}
@@ -170,5 +180,23 @@ func TestHistoryFileVerifiesRetainedExportAndCurrentBytes(t *testing.T) {
 	repo.floors = map[string]uint64{"history": 3}
 	if _, _, err := service.HistoryFile(ctx, "owner", "history", 3); !errors.Is(err, ErrNotFound) || reads != 2 {
 		t.Fatalf("expired export: %v, reads=%d", err, reads)
+	}
+}
+
+// Pages arrive newest first when reading backwards, so the range and the
+// newest continuation must not depend on the order of events.
+func TestHistoryObservationRecordsRangeAndNewestContinuation(t *testing.T) {
+	var o HistoryObservation
+	o.add(12, anchorplacement.HistoryPlacement{Part: anchorplacement.Continuation, ChildPart: anchorplacement.TextPart})
+	o.add(10, anchorplacement.HistoryPlacement{Part: anchorplacement.Continuation, ChildPart: anchorplacement.ToolResult})
+	o.add(14, anchorplacement.HistoryPlacement{Part: anchorplacement.Root})
+	o.add(11, anchorplacement.HistoryPlacement{Part: anchorplacement.TextPart})
+	if o.FirstSeq != 10 || o.LastSeq != 14 || o.ContinuationSeq != 12 || o.ContinuationKind != string(anchorplacement.TextPart) {
+		t.Fatalf("observation: %+v", o)
+	}
+	var plain HistoryObservation
+	plain.add(5, anchorplacement.HistoryPlacement{Part: anchorplacement.Root})
+	if plain.ContinuationSeq != 0 || plain.ContinuationKind != "" || plain.FirstSeq != 5 || plain.LastSeq != 5 {
+		t.Fatalf("page without continuation: %+v", plain)
 	}
 }

@@ -16,6 +16,29 @@ describe('new sandbox browser preferences', () => {
     expect(loadPending('owner')).toEqual(pending);
   });
 
+  it('keeps the messenger of a pending conversation create for its retry', () => {
+    const draft: SandboxDraft = {...terminalDraft('42'), launch: 'codex'};
+    const pending: PendingCreation = {owner: 'owner', key: 'key', initialOperation: 'initial', state: 'checking', draft,
+      headless: {kind: 'codex', model: 'model', effort: 'low'}, messenger: 'project', requestDispatched: true};
+    savePending('owner', pending);
+    expect(loadPending('owner')).toEqual(pending);
+    savePending('owner', {...pending, messenger: 'everyone' as PendingCreation['messenger']});
+    expect(loadPending('owner')).toBeNull();
+  });
+
+  it('keeps the peer of a pending pair, whose agent may differ from the draft', () => {
+    const draft: SandboxDraft = {...terminalDraft('42'), launch: 'claude'};
+    const pending: PendingCreation = {owner: 'owner', key: 'key', initialOperation: 'initial', state: 'checking', draft,
+      headless: {kind: 'claude', model: 'opus', effort: 'high'}, peer: {kind: 'codex', model: 'sol', effort: 'medium'}, requestDispatched: true};
+    savePending('owner', pending);
+    expect(loadPending('owner')).toEqual(pending);
+    // A solo retry of the same key would be another request.
+    savePending('owner', {...pending, peer: {kind: 'codex', model: '', effort: 'medium'}});
+    expect(loadPending('owner')).toBeNull();
+    savePending('owner', {...pending, headless: undefined});
+    expect(loadPending('owner')).toBeNull();
+  });
+
   it('keeps drafts owner scoped without inventing a successful repository history', () => {
     for (let index = 0; index < 7; index++) saveAccepted('owner-a', terminalDraft(String(index)))
     saveAccepted('owner-a', terminalDraft('4'))
