@@ -14,6 +14,7 @@ const (
 	deliveryRefused
 	deliveryConfirmed
 	deliveryIgnored
+	deliverySkipped
 	deliveryDeferred
 )
 
@@ -34,7 +35,8 @@ func (r eventResult) outcome() deliveryOutcome {
 }
 
 func (r eventResult) settled() bool {
-	return r.outcome() == deliveryConfirmed || r.outcome() == deliveryIgnored
+	outcome := r.outcome()
+	return outcome == deliveryConfirmed || outcome == deliveryIgnored || outcome == deliverySkipped
 }
 
 const (

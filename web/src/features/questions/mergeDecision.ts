@@ -1,0 +1,72 @@
+import { APIError, type MergeAction, type MergeQuestion, type PipelineJob, type Question } from "../../api";
+import { answerProblem } from "./answers";
+import type { QuestionAnswer } from "./questionsContext";
+
+export type OpenCard = Question | MergeQuestion;
+export const isMerge = (card: OpenCard): card is MergeQuestion => "merge" in card;
+
+/** A decision travels like an answer to a question: `choice` is its place
+ * here, and a text without a choice returns the merge request. */
+const actions: readonly { action: MergeAction; name: string }[] = [
+  { action: "return", name: "Return" },
+  { action: "close", name: "Close" },
+  { action: "merge", name: "Merge" },
+  { action: "merge_delete_branch", name: "Merge & delete branch" },
+];
+export const closeChoice = 1;
+export const mergeChoice = 2;
+export const mergeAndDeleteChoice = 3;
+
+export const decisionName = (choice: number) => actions[choice]?.name;
+export const mergeAction = (choice: number) => actions[choice].action;
+
+/** What is about to happen, while it can still be undone. */
+export function decisionLabel({ merge, sandbox }: MergeQuestion, { choice, text }: QuestionAnswer) {
+  const name = `!${merge.iid}`;
+  switch (mergeAction(choice)) {
+    case "close": return `Closing ${name}`;
+    case "merge": return `Merging ${name} and keeping the branch`;
+    case "merge_delete_branch": return `Merging ${name} and deleting the branch`;
+    default: return `Returning ${name} to ${sandbox?.name ?? "the agent"}: ${text}`;
+  }
+}
+
+export function decisionProblem(reason: unknown) {
+  if (reason instanceof APIError) switch (reason.code) {
+    case "question_closed": return "This merge request is no longer waiting for you. Nothing was done.";
+    case "merge_request_changed": return "The merge request changed or its pipeline runs again. Nothing was done.";
+    case "decision_in_progress": return "Another decision about this merge request is being carried out. Nothing more was done.";
+    case "merge_refused": return `${reason.message}.`;
+    case "gitlab_forbidden": return "GitLab does not let the connected token do this. Nothing was done.";
+    case "gitlab_limited": return "GitLab is limiting requests right now. Try again in a minute.";
+  }
+  return answerProblem(reason, "The decision could not be sent.");
+}
+
+export type JobKind = "passed" | "failed" | "optional" | "manual" | "other";
+export function jobKind({ status, optional }: PipelineJob): JobKind {
+  if (status === "failed") return optional ? "optional" : "failed";
+  return status === "success" ? "passed" : status === "manual" ? "manual" : "other";
+}
+
+/** "45 s" or "6:14". */
+export function jobTime(seconds: number) {
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+const sectionNames = ["Problem", "Impact", "Evidence", "Correction"];
+const sectionStart = new RegExp(`^(${sectionNames.join("|")}):\\s*(.*)$`);
+const priority = /^P\d\s*[·:–-]\s*/;
+
+/** A finding is one text: its title, then any of the named sections. */
+export function readFinding(description: string) {
+  const [title = "", ...lines] = description.trim().split(/\r?\n/);
+  const sections: { name?: string; text: string }[] = [];
+  for (const line of lines) {
+    const start = sectionStart.exec(line);
+    if (start) sections.push({ name: start[1], text: start[2] });
+    else if (sections.length) sections[sections.length - 1].text += `\n${line}`;
+    else if (line.trim()) sections.push({ text: line });
+  }
+  return { title: title.replace(priority, ""), sections: sections.map(section => ({ ...section, text: section.text.trim() })).filter(section => section.text) };
+}

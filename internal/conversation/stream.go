@@ -25,6 +25,9 @@ func (r *runner) read(ctx context.Context, role Role, generation int, executionI
 	// applies the next read to the journal's end, so the idle check after
 	// that command sees it ended, or when the reader returns.
 	var release func()
+	// oomKills is the last sandbox oom_kill count this reader saw: only a
+	// rise between two readings is a kill, never the first or a reset.
+	var oomKills *uint64
 	defer func() {
 		if release != nil {
 			release()
@@ -68,6 +71,13 @@ func (r *runner) read(ctx context.Context, role Role, generation int, executionI
 					// What waited behind it is known once the journal is read
 					// to its end again: from here, quietly.
 					return errReread
+				}
+			case frame.Keepalive != nil:
+				var killed bool
+				if killed, oomKills = oomKilled(oomKills, frame.Keepalive.SandboxOOMKills); killed {
+					r.post(ctx, func() {
+						r.withReader(role, generation, executionID, func() { r.memoryKilled(role) })
+					})
 				}
 			case frame.Gap != nil:
 				// Applied before the next frame, like output: a reconnect then
@@ -165,6 +175,17 @@ func (r *runner) read(ctx context.Context, role Role, generation int, executionI
 func (r *runner) currentReader(role Role, generation int, executionID string) (*Participant, *liveAgent, bool) {
 	a, live, current := r.current(role, generation)
 	return a, live, current && executionID != "" && a.ExecutionID == executionID && !a.ProcessEnded
+}
+
+// oomKilled reports whether the sandbox oom_kill count rose since the
+// previous reading, and the reading to keep. A missing reading keeps the
+// previous one; the first reading and a lower one (a new runtime) only set it.
+func oomKilled(previous, next *uint64) (bool, *uint64) {
+	if next == nil {
+		return false, previous
+	}
+	reading := *next
+	return previous != nil && reading > *previous, &reading
 }
 
 func (r *runner) withReader(role Role, generation int, executionID string, apply func()) {

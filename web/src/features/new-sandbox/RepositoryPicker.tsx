@@ -13,6 +13,7 @@ import {
   useCombobox,
 } from "@mantine/core";
 import { api, APIError, type Repository, type RepositorySource } from "../../api";
+import { technicalText } from "../../ui/Input";
 import {
   incompleteSourcesText,
   RepositorySourceIcon,
@@ -547,6 +548,7 @@ export function RepositoryPicker({
             </span>
           )}
           <input
+            {...technicalText}
             id="design-repository"
             aria-label="Search repositories"
             type="search"
@@ -684,13 +686,11 @@ export function RepositoryPicker({
             </button>
           )}
         </div>
-        <p className="design-hint" data-repository-hint>
+        {!(value && selected) && <p className="design-hint" data-repository-hint>
           {value
-            ? selected
-              ? "A copy of this repository will be added to your workspace."
-              : `Repository ${value} is unavailable`
+            ? `Repository ${value} is unavailable`
             : "Optional. Leave empty for a blank workspace."}
-        </p>
+        </p>}
         {selectedLookupFailed && (
           <button type="button" className="design-link" onClick={retrySelected}>
             Retry lookup
@@ -704,6 +704,7 @@ export function RepositoryPicker({
       <Combobox store={store} onOptionSubmit={select}>
         <Combobox.Target>
           <Input
+            {...technicalText}
             autoFocus
             aria-label="Search repositories"
             placeholder={

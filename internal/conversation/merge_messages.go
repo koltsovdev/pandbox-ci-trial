@@ -1,0 +1,73 @@
+package conversation
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/koltsovdev/pandbox/internal/gitlab"
+)
+
+// tellMergeRequest admits a message to the agent and, in the same save, what
+// settle changes. key names the outcome: repeating it after an unconfirmed
+// save never tells it twice.
+func (r *runner) tellMergeRequest(request MergeRequest, key string, choice *MergeChoice, outcome string, settle func()) error {
+	key = mergeMessageKey(request.Number, key)
+	return r.admitMergeMessage(request, choice, outcome, key, mergeMessageFingerprint(key), settle)
+}
+
+func mergeMessageKey(number int64, outcome string) string {
+	return fmt.Sprintf("merge:%d:%s", number, outcome)
+}
+
+func mergeMessageFingerprint(key string) string {
+	return messageFingerprint(Primary, "merge", key, nil)
+}
+
+// admitMergeMessage writes to the agent. The text does not quote the title of
+// the merge request: anybody could have written it, and it would stand under
+// the user's name.
+func (r *runner) admitMergeMessage(request MergeRequest, choice *MergeChoice, outcome, key, fingerprint string, settle func()) error {
+	label := "Update from Pandbox, not from the user:"
+	if choice != nil {
+		label = questionAnswerLabel
+	}
+	_, err := r.sendWithAdmission(SendRequest{To: Primary, Text: fmt.Sprintf("%s\n#%d MR !%d → %s", label, request.Number, request.IID, outcome),
+		Delivery: DeliverySteer, FromWeb: choice != nil, IdempotencyKey: key, question: request.Number}, fingerprint,
+		func(payload MessagePayload) (Message, error) {
+			// As for an answer: the message would fail at once.
+			if r.admissionRecoveryRequired(Primary) {
+				return Message{}, ErrUnavailable
+			}
+			return r.admitWith(payload, settle)
+		})
+	return err
+}
+
+// pipelineReport is the result of a finished pipeline for the agent.
+func pipelineReport(pipeline gitlab.Pipeline) string {
+	text := fmt.Sprintf("#%d %s", pipeline.ID, map[string]string{gitlab.StatusSuccess: "passed", gitlab.StatusFailed: "failed", gitlab.StatusCanceled: "was canceled",
+		gitlab.StatusSkipped: "was skipped", gitlab.StatusManual: "finished with manual jobs left"}[pipeline.Status])
+	if pipeline.Duration > 0 {
+		text += fmt.Sprintf(" after %d min", max(1, int(pipeline.Duration.Round(time.Minute)/time.Minute)))
+	}
+	text += "."
+	list := func(title string, names []string) {
+		if len(names) != 0 {
+			text += " " + title + ": " + strings.Join(names, ", ") + "."
+		}
+	}
+	for _, group := range []struct{ status, title string }{{gitlab.StatusSuccess, "Stages passed"}, {gitlab.StatusFailed, "Stages failed"},
+		{gitlab.StatusManual, "Manual stages"}, {gitlab.StatusSkipped, "Stages not run"}} {
+		var names []string
+		for _, stage := range pipeline.Stages {
+			if stage.Status == group.status {
+				names = append(names, stage.Name)
+			}
+		}
+		list(group.title, names)
+	}
+	list("Failed jobs", pipeline.FailedJobs)
+	list("Failed optional jobs", pipeline.OptionalFailedJobs)
+	return text + " " + pipeline.URL
+}
