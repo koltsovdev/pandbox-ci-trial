@@ -1,0 +1,177 @@
+package conversation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/gitlab"
+)
+
+const (
+	// mergeWatchPeriod is how often V1 reads the watched merge requests.
+	mergeWatchPeriod  = time.Minute
+	mergeWatchTimeout = 45 * time.Second
+	mergeReadGiveUp   = 30 * time.Minute
+	// mergeReadLimit: a watch ends after so many failed reads in a row.
+	// They are counted, not timed: the computer may have slept meanwhile.
+	// A pause GitLab asks for ends on its own and is not counted.
+	mergeReadLimit = int(mergeReadGiveUp / mergeWatchPeriod)
+)
+
+// SetMergeRequests enables request_merge and starts the watch; it is called
+// before recovery.
+func (s *Service) SetMergeRequests(api MergeRequests) {
+	s.mergeRequests = api
+	s.wg.Add(1)
+	go s.watchMergeRequests()
+}
+
+// wakeMergeWatch asks for a read before the next one is due.
+func (s *Service) wakeMergeWatch() {
+	select {
+	case s.mergeWake <- struct{}{}:
+	default: // one is due already
+	}
+}
+
+func (s *Service) watchMergeRequests() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(mergeWatchPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.mergeWake:
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, mergeWatchTimeout)
+		s.readMergeRequests(ctx)
+		cancel()
+	}
+}
+
+type watchedMerge struct {
+	runner  *runner
+	owner   string
+	request MergeRequest
+}
+
+// readMergeRequests reads every watched merge request once, those of one
+// owner together with that owner's token. It asks GitLab nothing while there
+// are none.
+func (s *Service) readMergeRequests(ctx context.Context) {
+	for owner, watched := range s.watchedByOwner(ctx) {
+		s.readOwnerMergeRequests(ctx, owner, watched)
+	}
+}
+
+func (s *Service) watchedByOwner(ctx context.Context) map[string][]watchedMerge {
+	s.mu.Lock()
+	runners := slices.Collect(maps.Values(s.runners))
+	s.mu.Unlock()
+	owners := map[string][]watchedMerge{}
+	for _, r := range runners {
+		found := make(chan []watchedMerge, 1)
+		if !r.postWait(ctx, func() {
+			var watched []watchedMerge
+			for _, request := range r.conv.MergeRequests {
+				watched = append(watched, watchedMerge{r, r.conv.OwnerID, request})
+			}
+			found <- watched
+		}) {
+			continue
+		}
+		for _, watched := range <-found {
+			owners[watched.owner] = append(owners[watched.owner], watched)
+		}
+	}
+	return owners
+}
+
+func (s *Service) readOwnerMergeRequests(ctx context.Context, owner string, watched []watchedMerge) {
+	queries := make([]gitlab.MergeRequestQuery, 0, len(watched))
+	unknown := false
+	for _, one := range watched {
+		queries = append(queries, one.request.query())
+		unknown = unknown || one.request.Stage != MergeMerged && !one.request.CanDecide
+	}
+	answers, err := s.mergeRequests.ReadMergeRequests(ctx, owner, queries)
+	lost := errors.Is(err, credentials.ErrNotFound) || errors.Is(err, gitlab.ErrAuthorizationRejected)
+	if err != nil && !lost {
+		s.missOwnerMergeRequests(watched, err)
+		return
+	}
+	var permission *bool
+	if !lost && unknown {
+		permission = s.readMergePermission(ctx, owner)
+	}
+	for index, one := range watched {
+		var answer *gitlab.MergeRequestAnswer
+		if !lost {
+			answer = &answers[index]
+		}
+		// The scope lookup may have used up the pass after GitLab answered.
+		one.runner.postWait(s.ctx, func() { one.runner.observeMergeRequest(one.request, answer, permission) })
+	}
+}
+
+func (s *Service) readMergePermission(ctx context.Context, owner string) *bool {
+	allowed, err := s.mergeRequests.CanDecide(ctx, owner)
+	if errors.Is(err, gitlab.ErrAuthorizationRejected) {
+		return new(false)
+	}
+	if err != nil {
+		s.logger.Warn("GitLab token scopes could not be read; keeping previous permissions", "error", err)
+		return nil
+	}
+	return &allowed
+}
+
+func (s *Service) missOwnerMergeRequests(watched []watchedMerge, err error) {
+	s.logger.Warn("merge requests could not be read; retrying", "count", len(watched), "error", err)
+	if errors.Is(err, gitlab.ErrRateLimited) {
+		return
+	}
+	for _, one := range watched {
+		// The time of this pass may be up: GitLab did not answer.
+		one.runner.postWait(s.ctx, func() { one.runner.missMergeRequest(one.request) })
+	}
+}
+
+// missMergeRequest counts a read that failed, and gives the watch up when too
+// many did: the agent must not wait for news that never come.
+func (r *runner) missMergeRequest(asked MergeRequest) {
+	r.settleMergeRequest(asked, func(request MergeRequest) error {
+		if r.mergeReadsFailed == nil {
+			r.mergeReadsFailed = map[int64]int{}
+		}
+		r.mergeReadsFailed[request.Number]++
+		if r.mergeReadsFailed[request.Number] < mergeReadLimit {
+			return nil
+		}
+		return r.endMergeRequest(request, mergeLost, fmt.Sprintf("Pandbox stopped watching it after %d failed attempts to read it in GitLab. Tell the user, or call %s again later.",
+			mergeReadLimit, requestMergeTool))
+	})
+}
+
+// settleMergeRequest applies the result of a read of asked. A message that
+// cannot be admitted now leaves everything as it was, and the next read
+// repeats it.
+func (r *runner) settleMergeRequest(asked MergeRequest, apply func(MergeRequest) error) {
+	current := r.conv.mergeRequest(asked.Number)
+	if current == nil || current.query() != asked.query() && current.Stage == MergeMerged || r.closing() || r.conv.Status != StatusActive || r.confirmMemory() != nil {
+		return
+	}
+	if err := apply(*current); err != nil {
+		r.service.logger.Warn("conversation could not take the outcome of a merge request; retrying", "conversation_id", r.conv.ID, "question", current.Number, "error", err)
+	}
+	if r.dirty {
+		r.save()
+	}
+}

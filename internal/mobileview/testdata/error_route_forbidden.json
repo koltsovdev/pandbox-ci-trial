@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "mobile_route_forbidden",
+      "message": "This action is not available from the mobile app"
+    }
+  },
+  "status": 403
+}
