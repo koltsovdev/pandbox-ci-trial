@@ -9,9 +9,11 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/credentials"
@@ -189,43 +191,45 @@ func TestRecoveryRetainsLogicalConnectionAndHomeAcrossLostRepliesAndRestart(t *t
 	for _, contract := range []string{"", "explicit-old-contract"} {
 		for _, loss := range []string{"none", "create", "start"} {
 			t.Run(contract+"/"+loss, func(t *testing.T) {
-				s, r, old := newRecoveryFixture(t, contract)
-				r.lostCreate = loss == "create"
-				r.lostStart = loss == "start"
-				// Durable adoption and immutable spec precede physical stop.
-				for range 3 {
-					if err := s.reconcileCodexConnection(t.Context()); err != nil {
-						t.Fatal(err)
+				synctest.Test(t, func(t *testing.T) {
+					s, r, old := newRecoveryFixture(t, contract)
+					r.lostCreate = loss == "create"
+					r.lostStart = loss == "start"
+					// Durable adoption and immutable spec precede physical stop.
+					for range 3 {
+						if err := s.reconcileCodexConnection(t.Context()); err != nil {
+							t.Fatal(err)
+						}
 					}
-				}
-				stored, _ := s.connections.load(t.Context(), "owner")
-				if stored.Metadata.PrivateHome == nil || r.stopped || stored.Metadata.Step != stepEnsureContainer {
-					t.Fatalf("preparation order=%+v", stored.Metadata)
-				}
-				// A new manager replays the same stored operation, without another login.
-				s.managerGeneration = 2
-				got := advanceRecovery(t, s)
-				if got.Generation != old.Generation || got.ContainerID == old.ContainerID || got.Acceptance != codexAcceptanceAccepted || got.PrivateHome.Volume != r.home.Volume || got.Health == nil || got.Health.Status.State != "connected" || r.disposed {
-					t.Fatalf("recovery=%+v", got)
-				}
-				r.mu.Lock()
-				writers := 0
-				for _, v := range r.containers {
-					if v.Running {
-						writers++
+					stored, _ := s.connections.load(t.Context(), "owner")
+					if stored.Metadata.PrivateHome == nil || r.stopped || stored.Metadata.Step != stepEnsureContainer {
+						t.Fatalf("preparation order=%+v", stored.Metadata)
 					}
-				}
-				r.mu.Unlock()
-				if writers != 1 {
-					t.Fatal("writer count", writers)
-				}
-				// Old CAS, generation-only revocation and stale close work have no authority.
-				stale := stored
-				stale.Metadata.Phase = connectionClosing
-				stale.Metadata.Step = stepClearProjection
-				if err := s.reconcileCodexClosing(t.Context(), "owner", stale); !errors.Is(err, errCodexLifecycleChanged) {
-					t.Fatal("stale cleanup accepted", err)
-				}
+					// A new manager replays the same stored operation, without another login.
+					s.managerGeneration = 2
+					got := advanceRecovery(t, s)
+					if got.Generation != old.Generation || got.ContainerID == old.ContainerID || got.Acceptance != codexAcceptanceAccepted || got.PrivateHome.Volume != r.home.Volume || got.Health == nil || got.Health.Status.State != "connected" || r.disposed {
+						t.Fatalf("recovery=%+v", got)
+					}
+					r.mu.Lock()
+					writers := 0
+					for _, v := range r.containers {
+						if v.Running {
+							writers++
+						}
+					}
+					r.mu.Unlock()
+					if writers != 1 {
+						t.Fatal("writer count", writers)
+					}
+					// Old CAS, generation-only revocation and stale close work have no authority.
+					stale := stored
+					stale.Metadata.Phase = connectionClosing
+					stale.Metadata.Step = stepClearProjection
+					if err := s.reconcileCodexClosing(t.Context(), "owner", stale); !errors.Is(err, errCodexLifecycleChanged) {
+						t.Fatal("stale cleanup accepted", err)
+					}
+				})
 			})
 		}
 	}
@@ -492,6 +496,29 @@ func TestRecoveryReplaysEveryProvisioningCheckpointAfterLostWriteAndManagerResta
 	for _, step := range []codexConnectionStep{stepResolveSpec, stepEnsureContainer, stepEnsureTools, stepObserveTools, stepRecordTools, stepCleanupTools, stepEnsureStart, stepVerifyRuntime, stepVerifyAndAccept} {
 		t.Run(string(step), func(t *testing.T) {
 			s, _, old := newRecoveryFixture(t, "")
+			legacyInstaller := slices.Contains([]codexConnectionStep{stepEnsureTools, stepObserveTools, stepRecordTools, stepCleanupTools}, step)
+			if legacyInstaller {
+				// An earlier Manager can have frozen an image-bound candidate.
+				// New candidates use mounted units and skip these steps.
+				for range 2 {
+					if err := s.reconcileCodexConnection(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				previous, err := s.connections.load(t.Context(), "owner")
+				if err != nil || previous.Metadata.Step != stepResolveSpec {
+					t.Fatalf("prepare the legacy recovery candidate: %+v, %v", previous.Metadata, err)
+				}
+				next := previous.Metadata
+				base, ref := fixtureLegacyCodexBinding()
+				next.Image, next.LocalImage = base.ImageID, base
+				next.ToolImage, next.ToolLocalImage, next.ToolArtifact = ref.LocalImage.ImageID, ref.LocalImage, &ref
+				next.SpecFingerprint, next.Step = strings.Repeat("e", 64), stepEnsureContainer
+				next.AgentEnvironment = []string{"PANDBOX_RUNTIME_CODEX_AUTH_GENERATION=" + next.Generation}
+				if _, outcome, err := s.connections.replace(t.Context(), "owner", previous, next); outcome != credentials.WriteApplied || err != nil {
+					t.Fatalf("freeze the legacy recovery binding: %v, %v", outcome, err)
+				}
+			}
 			stored, err := s.connections.load(t.Context(), "owner")
 			if err != nil {
 				t.Fatal(err)

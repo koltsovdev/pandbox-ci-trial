@@ -1,0 +1,8 @@
+{
+  "type": "source.health",
+  "sequence": 12,
+  "kind": "profiles",
+  "data": {
+    "status": "healthy"
+  }
+}

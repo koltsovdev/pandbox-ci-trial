@@ -288,6 +288,7 @@ func pendingPeerCancellation(t *testing.T, noCapacity bool) (*harness, *lockedBu
 		a := h.storedParticipant(Peer)
 		return a.ExecutionID != "" && a.Wait != nil && a.Wait.Cause == waitUnresolved
 	})
+	h.onRunner(func(*runner) {}) // Wait for attach and the initial acceptance check after the save.
 	return h, logs, streams, h.storedParticipant(Peer)
 }
 

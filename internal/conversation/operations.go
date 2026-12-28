@@ -25,6 +25,7 @@ const (
 // the save that accepts it: it reserves the idempotency key, in the key
 // space messages share, and keeps what a repeat is compared with.
 type OperationCommand struct {
+	QuestionNumber int64     `bson:"question_number,omitempty"`
 	ConversationID string    `bson:"conversation_id"`
 	OperationID    string    `bson:"operation_id"`
 	Kind           string    `bson:"op_kind"`
@@ -102,16 +103,17 @@ type OperationTurnEnd struct {
 // and the end it waits for are stored apart, each by the save of the output
 // that carried it, so either order survives a Manager restart.
 type Operation struct {
-	ConversationID string     `bson:"conversation_id" json:"-"`
-	ID             string     `bson:"operation_id" json:"id"`
-	Kind           string     `bson:"op_kind" json:"kind"`
-	Role           Role       `bson:"participant" json:"participant"`
-	State          string     `bson:"state" json:"state"`
-	StateReason    *string    `bson:"state_reason,omitempty" json:"state_reason"`
-	TargetTurnID   *string    `bson:"target_turn_id,omitempty" json:"target_turn_id"`
-	RequestedAt    time.Time  `bson:"requested_at" json:"requested_at"`
-	SentAt         *time.Time `bson:"sent_at,omitempty" json:"sent_at,omitempty"`
-	CompletedAt    *time.Time `bson:"completed_at,omitempty" json:"completed_at"`
+	QuestionAction *QuestionAction `bson:"question_action,omitempty" json:"-"`
+	ConversationID string          `bson:"conversation_id" json:"-"`
+	ID             string          `bson:"operation_id" json:"id"`
+	Kind           string          `bson:"op_kind" json:"kind"`
+	Role           Role            `bson:"participant" json:"participant"`
+	State          string          `bson:"state" json:"state"`
+	StateReason    *string         `bson:"state_reason,omitempty" json:"state_reason"`
+	TargetTurnID   *string         `bson:"target_turn_id,omitempty" json:"target_turn_id"`
+	RequestedAt    time.Time       `bson:"requested_at" json:"requested_at"`
+	SentAt         *time.Time      `bson:"sent_at,omitempty" json:"sent_at,omitempty"`
+	CompletedAt    *time.Time      `bson:"completed_at,omitempty" json:"completed_at"`
 	// Generation is the process the target turn ran in.
 	Generation int               `bson:"generation,omitempty" json:"-"`
 	Request    *OperationRequest `bson:"request,omitempty" json:"-"`

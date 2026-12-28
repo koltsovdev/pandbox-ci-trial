@@ -31,6 +31,12 @@ export function peerSocketPath(key, directory = PEER_CHANNEL_DIRECTORY) {
 export const SANDBOX_LIST = 'sandbox.list';
 export const SANDBOX_SEND = 'sandbox.send';
 export const CHAT_FILE_REQUEST = 'chat.file.request';
+// The question tools. V1 defines their fields and checks the arguments,
+// so the channel carries them as they are.
+export const USER_QUESTION_ASK = 'user.question.ask';
+export const USER_QUESTION_CLOSE = 'user.question.close';
+export const USER_MERGE_REQUEST = 'user.merge.request';
+export const USER_REQUESTS = Object.freeze([USER_QUESTION_ASK, USER_QUESTION_CLOSE, USER_MERGE_REQUEST]);
 const MAX_CHAT_FILE_PATH_BYTES = 4096;
 
 export function validChatFilePath(value) {
@@ -41,11 +47,11 @@ export function validChatFilePath(value) {
 
 // A list reply is structured and bounded: at most this many sandboxes, each
 // field cut like every reply string.
-export const PEER_MAX_SANDBOXES = 32;
+export const PEER_MAX_SANDBOXES = 100;
 const SANDBOX_FIELDS = ['sandbox', 'agent', 'cli_version', 'model', 'repository', 'activity'];
 const SANDBOX_FIELD_CHARS = 200;
 const REPLY_CHARS = 8192;
-const LIST_REPLY_CHARS = 64 * 1024;
+const LIST_REPLY_CHARS = 256 * 1024;
 
 // parseRequest returns what accept gets for a well-formed request: {text}
 // for the pair's send (unchanged), {kind, ...} for a messenger request.
@@ -61,6 +67,11 @@ function parseRequest(request) {
   if (request.type === CHAT_FILE_REQUEST) {
     return validChatFilePath(request.path) && only(['type', 'key', 'path'])
       ? { kind: CHAT_FILE_REQUEST, path: request.path } : null;
+  }
+  if (USER_REQUESTS.includes(request.type)) {
+    const args = request.arguments;
+    return args && typeof args === 'object' && !Array.isArray(args) && only(['type', 'key', 'arguments'])
+      ? { kind: request.type, arguments: args } : null;
   }
   return null;
 }
@@ -188,6 +199,10 @@ export function sendToSandbox(path, key, sandbox, text, timeoutMs = 45_000) {
 
 export function sendFileToChat(socket, key, path, timeoutMs = 45_000) {
   return callPeerChannel(socket, { type: CHAT_FILE_REQUEST, key, path }, timeoutMs);
+}
+
+export function sendUserQuestion(path, key, type, args, timeoutMs = 45_000) {
+  return callPeerChannel(path, { type, key, arguments: args }, timeoutMs);
 }
 
 function callPeerChannel(path, request, timeoutMs, replyChars = REPLY_CHARS) {

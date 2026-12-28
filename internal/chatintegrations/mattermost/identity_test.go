@@ -478,11 +478,11 @@ func TestMattermostRepairsFirstWorkingPostWhenServerStripsIdentity(t *testing.T)
 			}
 			if tc.editStatus == http.StatusForbidden {
 				var warning struct {
-					Level  string
-					Status int
+					Level      string
+					HTTPStatus int `json:"http_status"`
 				}
 				if err := json.Unmarshal(logs.Bytes(), &warning); err != nil || warning.Level != "WARN" ||
-					warning.Status != tc.editStatus || strings.Contains(logs.String(), privateDetail) {
+					warning.HTTPStatus != tc.editStatus || strings.Contains(logs.String(), privateDetail) {
 					t.Fatalf("missing or unsafe repair warning: %s", logs.String())
 				}
 			}

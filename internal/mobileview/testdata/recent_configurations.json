@@ -1,0 +1,82 @@
+{
+  "configurations": [
+    {
+      "profile_id": "profile-1a2b",
+      "agent_full_access": false,
+      "repository_id": "gitlab:1234",
+      "participants": [
+        {
+          "role": "primary",
+          "agent": {
+            "kind": "codex",
+            "model": "gpt-5.5-codex",
+            "effort": "high",
+            "service_tier": "fast"
+          }
+        },
+        {
+          "role": "peer",
+          "agent": {
+            "kind": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "high"
+          }
+        }
+      ],
+      "succeeded_at": "2026-12-02T12:20:00Z",
+      "repeat": {
+        "allowed": false,
+        "reason_code": "messenger_option_forbidden"
+      }
+    },
+    {
+      "profile_id": "profile-old",
+      "agent_full_access": false,
+      "participants": [
+        {
+          "role": "primary",
+          "agent": {
+            "kind": "codex",
+            "model": "gpt-5.5-codex",
+            "effort": "high",
+            "service_tier": "fast"
+          }
+        }
+      ],
+      "succeeded_at": "2026-12-02T12:15:00Z",
+      "repeat": {
+        "allowed": false,
+        "reason_code": "profile_unavailable"
+      }
+    },
+    {
+      "profile_id": "profile-1a2b",
+      "agent_full_access": true,
+      "repository_id": "gitlab:1234",
+      "participants": [
+        {
+          "role": "primary",
+          "agent": {
+            "kind": "codex",
+            "model": "gpt-5.5-codex",
+            "effort": "high",
+            "service_tier": "fast"
+          }
+        }
+      ],
+      "succeeded_at": "2026-12-02T12:10:00Z",
+      "repeat": {
+        "allowed": true,
+        "profile_revision": 3
+      }
+    }
+  ],
+  "models": [
+    {
+      "kind": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "succeeded_at": "2026-12-02T12:20:00Z"
+    }
+  ]
+}
