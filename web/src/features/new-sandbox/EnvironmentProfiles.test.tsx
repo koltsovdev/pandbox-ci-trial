@@ -18,6 +18,7 @@ import {
   type EnvironmentProfile,
 } from "../../api";
 import { EnvironmentProfiles } from "./EnvironmentProfiles";
+import { loadedEnvironmentAction } from "./wizard.test-utils";
 import { EnvironmentSummary } from "./ProfileEditor";
 const resolution = {
   workspace_image: "image",
@@ -89,9 +90,7 @@ async function openGo() {
       <EnvironmentProfiles opened selectedID="default" onSelect={() => {}} />
     </MantineProvider>,
   );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "+ Create profile" }),
-  );
+  await loadedEnvironmentAction("+ Create profile");
   fireEvent.change(screen.getByRole("textbox", { name: "Profile name" }), {
     target: { value: "Go workspace" },
   });
@@ -224,9 +223,7 @@ it("loads descriptions for saved catalog components when reopening their setting
       <EnvironmentProfiles opened selectedID="custom" onSelect={() => {}} />
     </MantineProvider>,
   );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Edit" }),
-  );
+  await loadedEnvironmentAction(`Edit profile ${saved.name}`);
   fireEvent.click(screen.getByRole("button", { name: "Settings for gofumpt" }));
   expect(await screen.findByText("Go source formatter")).toBeVisible();
   expect(catalog).toHaveBeenCalledWith("gofumpt", 1, expect.any(AbortSignal));

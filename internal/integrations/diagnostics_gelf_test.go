@@ -24,14 +24,45 @@ import (
 	"github.com/koltsovdev/pandbox/internal/runtimewire"
 )
 
-func receiveDiagnosticEvent(t *testing.T, receiver *net.UDPConn, name, stage string) map[string]any {
+func diagnosticLogger(t *testing.T, deployment string) (*slog.Logger, *net.UDPConn) {
 	t.Helper()
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { receiver.Close() })
+	var local bytes.Buffer
+	logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Address: receiver.LocalAddr().String(), Component: "manager", DeploymentID: deployment}, &local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// The sender can still log a write failure until Close returns.
+		exporter.Close()
+		logs := local.String()
+		if strings.Contains(logs, "PRIVATE_CANARY") {
+			t.Error("secret reached local logs")
+		}
+		if t.Failed() {
+			// Report only fixed exporter signals. Never print the log itself.
+			for _, reason := range []string{"queue_full", "connection_unavailable", "write_failed"} {
+				t.Logf("local exporter %s=%t", reason, strings.Contains(logs, `"reason_code":"`+reason+`"`))
+			}
+		}
+	})
+	return logger, receiver
+}
+
+func receiveDiagnosticEvent(t *testing.T, receiver *net.UDPConn, name, stage, step string) map[string]any {
+	t.Helper()
+	if err := receiver.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 65536)
 	for range 20 {
-		_ = receiver.SetReadDeadline(time.Now().Add(3 * time.Second))
-		packet := make([]byte, 65536)
 		n, _, err := receiver.ReadFromUDP(packet)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("waiting for %s stage=%q step=%s: %v", name, stage, step, err)
 		}
 		raw := packet[:n]
 		if bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
@@ -56,9 +87,10 @@ func receiveDiagnosticEvent(t *testing.T, receiver *net.UDPConn, name, stage str
 			return event
 		}
 	}
-	t.Fatal("owner observation missing")
+	t.Fatalf("missing %s stage=%q step=%s after 20 packets", name, stage, step)
 	return nil
 }
+
 func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	// Only the Docker API boundary is injected. The production Docker client,
 	// Inspect/OpenAgent, owner read, sanitizer, queue and GELF writer all run.
@@ -138,17 +170,7 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	t.Setenv("DOCKER_API_VERSION", "1.55")
 	t.Setenv("DOCKER_TLS_VERIFY", "")
 	t.Setenv("DOCKER_CERT_PATH", "")
-	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer receiver.Close()
-	var local bytes.Buffer
-	logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Address: receiver.LocalAddr().String(), Component: "manager", DeploymentID: "diagnostic-fixture"}, &local)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exporter.Close()
+	logger, receiver := diagnosticLogger(t, "diagnostic-fixture")
 	realRuntime, err := dockerRuntime.Open("test-installation", logger)
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +180,7 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	if _, err := realRuntime.Inspect(context.Background(), "owner-container"); err == nil {
 		t.Fatal("expected inspection failure")
 	}
-	responseEvent := receiveDiagnosticEvent(t, receiver, "docker_operation_failed", "")
+	responseEvent := receiveDiagnosticEvent(t, receiver, "docker_operation_failed", "", "inspect")
 	if responseEvent["_http_status"] != float64(503) {
 		t.Fatal("unrelated Docker logging changed")
 	}
@@ -173,13 +195,14 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	if status.State != "unavailable" {
 		t.Fatal("authorization behavior changed")
 	}
-	first := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete")
+	first := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete", "first read")
 	for key, want := range map[string]any{"_failure_operation": "docker_container_inspect", "_failure_reason": "container_inspect_failed", "_docker_error_class": "unavailable", "_docker_http_status": float64(503), "_connection_generation": metadata.Generation, "_container_id": metadata.ContainerID, "_manager_generation": float64(17), "_operation_id": metadata.OperationID, "_http_request_id": "", "_suppressed_count": float64(0)} {
 		if first[key] != want {
 			t.Fatalf("%s=%v want=%v", key, first[key], want)
 		}
 	}
-	if first["_build_commit"] == nil || first["_cause_1_error_type"] == nil {
+	causes := diagnosticCauses(t, first)
+	if first["_build_commit"] == nil || len(causes) < 2 || causes[1]["error_type"] == nil {
 		t.Fatal("build/cause metadata lost")
 	}
 	// Identical reads are coalesced, even with different elapsed durations.
@@ -188,14 +211,14 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	}
 	mode.Store(1)
 	service.requestCodexOwnerStatus(context.Background(), metadata, false)
-	changed := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete")
+	changed := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete", "installation mismatch")
 	if changed["_failure_operation"] != "container_installation_validation" || changed["_failure_reason"] != "installation_mismatch" || changed["_suppressed_count"] != float64(3) {
 		t.Fatalf("distinct failure was suppressed: %v", changed)
 	}
 	// A failed attachment must not inherit ExecCreate's successful HTTP 201.
 	mode.Store(2)
 	service.requestCodexOwnerStatus(context.Background(), metadata, false)
-	attachment := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete")
+	attachment := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete", "attachment")
 	if attachment["_failure_operation"] != "docker_exec_attach" || attachment["_docker_http_status"] != nil {
 		t.Fatalf("attachment transport failure inherited an unrelated HTTP response: %v", attachment)
 	}
@@ -205,11 +228,11 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	if status := service.requestCodexOwnerStatus(t.Context(), metadata, false); status.Reason != "owner_unavailable" {
 		t.Fatalf("retry failure changed status: %+v", status)
 	}
-	pinned := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "bridge_open_pinned")
+	pinned := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "bridge_open_pinned", "pinned hello")
 	if pinned["_failure_operation"] != "runtime_hello_identity" || pinned["_hello_incarnation_mismatch"] != true || pinned["_hello_session_mismatch"] != false || pinned["_failure_class"] != "owner_identity_mismatch" {
 		t.Fatalf("pinned hello evidence missing: %v", pinned)
 	}
-	retry := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete")
+	retry := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete", "retry")
 	if retry["_failure_operation"] != "docker_exec_attach" || retry["_failure_class"] != "runtime_transport_closed" {
 		t.Fatalf("retry transport failure classification was lost: %v", retry)
 	}
@@ -219,14 +242,21 @@ func TestOwnerReadRealDockerClientToProductionGELF(t *testing.T) {
 	if got := service.requestCodexOwnerStatus(context.Background(), metadata, false); got.State != "connected" {
 		t.Fatalf("recovery state=%s", got.State)
 	}
-	recovered := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete")
+	recovered := receiveDiagnosticEvent(t, receiver, "codex_owner_read", "complete", "recovered")
 	if recovered["_state"] != "connected" || recovered["_failure_operation"] != nil || recovered["_previous_observation"] == "" {
 		t.Fatalf("recovery not exported: %v", recovered)
 	}
-	if strings.Contains(local.String(), "PRIVATE_CANARY") {
-		t.Fatal("secret reached local logs")
-	}
 	t.Logf("actual Docker HTTP %v/%v -> %v/%v -> %v", first["_failure_operation"], first["_docker_http_status"], changed["_failure_operation"], changed["_failure_reason"], recovered["_state"])
+}
+
+func diagnosticCauses(t *testing.T, event map[string]any) []map[string]any {
+	t.Helper()
+	var chain struct{ Causes []map[string]any }
+	packed, _ := event["_cause_chain"].(string)
+	if err := json.Unmarshal([]byte(packed), &chain); err != nil {
+		t.Fatalf("invalid GELF cause_chain: %v", err)
+	}
+	return chain.Causes
 }
 
 func TestOwnerFailureCoalescingIgnoresOnlyVolatileMetadata(t *testing.T) {
@@ -243,17 +273,7 @@ func TestOwnerFailureCoalescingIgnoresOnlyVolatileMetadata(t *testing.T) {
 }
 
 func TestRecoveryFailureAndCompletionSurviveProductionGELF(t *testing.T) {
-	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer receiver.Close()
-	var local bytes.Buffer
-	logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Address: receiver.LocalAddr().String(), Component: "manager", DeploymentID: "recovery-fixture"}, &local)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exporter.Close()
+	logger, receiver := diagnosticLogger(t, "recovery-fixture")
 	s, _, _ := newRecoveryFixture(t, "")
 	s.logger = logger
 	if err := s.reconcileCodexConnection(t.Context()); err != nil {
@@ -265,7 +285,7 @@ func TestRecoveryFailureAndCompletionSurviveProductionGELF(t *testing.T) {
 		if err := s.recoveryFailure(t.Context(), "owner", stored, "predecessor_stop_unconfirmed", failure); err != nil {
 			t.Fatal(err)
 		}
-		event := receiveDiagnosticEvent(t, receiver, "codex_owner_recovery", "")
+		event := receiveDiagnosticEvent(t, receiver, "codex_owner_recovery", "", step)
 		if event["_failure_operation"] != step || event["_failure_reason"] != "docker_transport_unavailable" || event["_docker_http_status"] != float64(503) || event["_connection_generation"] != stored.Metadata.Generation || event["_operation_id"] != stored.Metadata.OperationID || event["_predecessor_container_id"] != "old-owner" {
 			t.Fatal("recovery evidence lost", event)
 		}
@@ -275,11 +295,8 @@ func TestRecoveryFailureAndCompletionSurviveProductionGELF(t *testing.T) {
 		}
 	}
 	s.connectionObservation(t.Context(), "owner:recovery", "codex_owner_recovery", "activated", []slog.Attr{slog.String("outcome", "activated"), slog.String("connection_generation", stored.Metadata.Generation)}, nil)
-	event := receiveDiagnosticEvent(t, receiver, "codex_owner_recovery", "")
+	event := receiveDiagnosticEvent(t, receiver, "codex_owner_recovery", "", "activated")
 	if event["_outcome"] != "activated" || event["_suppressed_count"].(float64) < 1 {
 		t.Fatal("recovery did not end suppression", event)
-	}
-	if strings.Contains(local.String(), "PRIVATE_CANARY") {
-		t.Fatal("credential leaked into production local handler")
 	}
 }

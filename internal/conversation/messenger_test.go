@@ -198,7 +198,7 @@ func TestSandboxMessageIsListedAdmittedLabelledAndAnswered(t *testing.T) {
 	// The idle recipient is resumed by the message and gets it labelled.
 	b.deliveredCount(1)
 	process := b.executions.process(b.stored().View(Primary).ExecutionID)
-	label := "Сообщение от Claude из песочницы io:"
+	label := "Message from Claude in sandbox io:"
 	if texts := claudeInputs(t, process); len(texts) != 1 || texts[0] != label+"\nThe migration is merged; rebase your branch." {
 		t.Fatalf("recipient input = %q", texts)
 	}
@@ -240,7 +240,7 @@ func TestSandboxMessageIsListedAdmittedLabelledAndAnswered(t *testing.T) {
 		t.Fatalf("answer = %+v", answer)
 	}
 	a.deliveredCount(1)
-	if texts := claudeInputs(t, a.executions.process(a.stored().View(Primary).ExecutionID)); !slices.Contains(texts, "Сообщение от Claude из песочницы europa:\nRebased.") {
+	if texts := claudeInputs(t, a.executions.process(a.stored().View(Primary).ExecutionID)); !slices.Contains(texts, "Message from Claude in sandbox europa:\nRebased.") {
 		t.Fatalf("sender input = %q", texts)
 	}
 }
@@ -717,7 +717,7 @@ func TestCodexPrimaryUsesTheMessenger(t *testing.T) {
 
 	// The first message starts a turn with the labelled text, once.
 	soloID := solo.stored().View(Primary).ExecutionID
-	label := "Сообщение от Claude из песочницы " + claude.name() + ":\n"
+	label := "Message from Claude in sandbox " + claude.name() + ":\n"
 	if reply := claude.sendTo("q1", solo.name(), "first"); !reply.OK {
 		t.Fatalf("send to a Codex primary = %+v", reply)
 	}
@@ -764,7 +764,7 @@ func TestCodexPrimaryUsesTheMessenger(t *testing.T) {
 		t.Fatalf("answer of the Codex primary = %+v", reply)
 	}
 	claude.deliveredCount(1)
-	if got := claudeInputs(t, claude.executions.process(claude.stored().View(Primary).ExecutionID)); !slices.Equal(got, []string{"Сообщение от Codex из песочницы " + solo.name() + ":\nanswer"}) {
+	if got := claudeInputs(t, claude.executions.process(claude.stored().View(Primary).ExecutionID)); !slices.Equal(got, []string{"Message from Codex in sandbox " + solo.name() + ":\nanswer"}) {
 		t.Fatalf("Claude got %q", got)
 	}
 	// The Codex primary of a pair lists and sends too; its Claude peer does not.
@@ -1118,10 +1118,10 @@ func TestCrossingSandboxSendsDoNotWaitForEachOther(t *testing.T) {
 	}
 	b.deliveredCount(1)
 	a.deliveredCount(2) // the user's message and B's
-	if texts := claudeInputs(t, a.executions.process(aID)); !slices.Contains(texts, "Сообщение от Claude из песочницы europa:\nfrom europa") {
+	if texts := claudeInputs(t, a.executions.process(aID)); !slices.Contains(texts, "Message from Claude in sandbox europa:\nfrom europa") {
 		t.Fatalf("A inputs = %q", texts)
 	}
-	if texts := claudeInputs(t, b.executions.process(bID)); !slices.Contains(texts, "Сообщение от Claude из песочницы io:\nfrom io") {
+	if texts := claudeInputs(t, b.executions.process(bID)); !slices.Contains(texts, "Message from Claude in sandbox io:\nfrom io") {
 		t.Fatalf("B inputs = %q", texts)
 	}
 }
@@ -1186,34 +1186,34 @@ func TestFiveSendersToOneRecipient(t *testing.T) {
 		if admitted[id] == "" {
 			t.Fatalf("message %s was not admitted by a reply", id)
 		}
-		texts = append(texts, fmt.Sprintf("Сообщение от Claude из песочницы %s:\nfrom %s", admitted[id], admitted[id]))
+		texts = append(texts, fmt.Sprintf("Message from Claude in sandbox %s:\nfrom %s", admitted[id], admitted[id]))
 	}
 	if got := claudeInputs(t, recipient.executions.process(recipient.stored().View(Primary).ExecutionID)); !slices.Equal(got, texts) {
 		t.Fatalf("recipient inputs = %q, want %q", got, texts)
 	}
 
-	// Capacity used up: the recipient takes no input (its primary is held
-	// starting) and queue_limit is 3. Five more arrive at once: three are
-	// admitted, two are refused with the limit's name, none is lost.
-	busy := rs.room("busy", true) // the seventh sandbox
-	busy.setSettings(func(s *Settings) { s.QueueLimit = 3 })
+	// The seventh sandbox holds its recipient at start. Two simultaneous
+	// requests beyond the queue limit must be refused.
+	busy := rs.room("busy", true)
 	rs.fault(func(_ *memoryRepository, f *fakeExecutions) { f.dispatchLost = true })
-	for index, sender := range senders {
+	for index := range messageQueueLimit + 2 {
+		sender := senders[index%len(senders)]
 		sender.executions.sendToSandbox(sender.stored().View(Primary).ExecutionID, fmt.Sprintf("q-%d", index), busy.name(), fmt.Sprintf("again from %s", sender.name()))
 	}
 	accepted, refused := 0, 0
-	for index, sender := range senders {
+	for index := range messageQueueLimit + 2 {
+		sender := senders[index%len(senders)]
 		reply := sender.reply(sender.stored().View(Primary).ExecutionID, fmt.Sprintf("q-%d", index))
 		switch {
 		case reply.OK:
 			accepted++
-		case reply.Code == "queue_full" && strings.Contains(reply.Message, "3 messages already wait"):
+		case reply.Code == "queue_full" && strings.Contains(reply.Message, fmt.Sprintf("%d messages already wait", messageQueueLimit)):
 			refused++
 		default:
 			t.Fatalf("%s = %+v", sender.name(), reply)
 		}
 	}
-	if accepted != 3 || refused != 2 || len(busy.outsideEntries()) != 3 || len(busy.eventsOf(EventSandboxMessage)) != 3 {
+	if accepted != messageQueueLimit || refused != 2 || len(busy.outsideEntries()) != messageQueueLimit || len(busy.eventsOf(EventSandboxMessage)) != messageQueueLimit {
 		t.Fatalf("accepted %d refused %d, stored %+v", accepted, refused, busy.outsideEntries())
 	}
 }
@@ -1227,45 +1227,44 @@ func TestSandboxRateIsPerSource(t *testing.T) {
 	recipient := rs.running("recipient", true) // io
 	first := rs.running("first", true)         // europa
 	second := rs.running("second", true)       // ganymede
-	recipient.setSettings(func(s *Settings) { s.MessagesPerMinute = 1; s.QueueLimit = 2 })
-
-	for index, text := range []string{"one", "two"} {
-		if reply := first.sendTo(fmt.Sprintf("f-%d", index), "io", text); !reply.OK {
+	for index := range messagesPerMinute + 1 {
+		if reply := first.sendTo(fmt.Sprintf("f-%d", index), "io", fmt.Sprintf("first source %d", index)); !reply.OK {
 			t.Fatalf("first source = %+v", reply)
 		}
 	}
-	recipient.deliveredCount(1)
+	recipient.deliveredCount(messagesPerMinute)
 	if reply := second.sendTo("s-0", "io", "other source"); !reply.OK {
 		t.Fatalf("second source = %+v", reply)
 	}
 	// The second source's first message overtakes the held one.
-	recipient.deliveredCount(2)
+	recipient.deliveredCount(messagesPerMinute + 1)
 	texts := claudeInputs(t, recipient.executions.process(recipient.stored().View(Primary).ExecutionID))
-	if len(texts) != 2 || !strings.HasSuffix(texts[0], "\none") || !strings.HasSuffix(texts[1], "\nother source") {
+	if len(texts) != messagesPerMinute+1 || !strings.HasSuffix(texts[0], "\nfirst source 0") || !strings.HasSuffix(texts[messagesPerMinute], "\nother source") {
 		t.Fatalf("delivered = %q", texts)
 	}
 	stored := recipient.stored()
 	if held := stored.Inbox; len(held) != 1 || held[0].State != MessageAccepted || held[0].Outside.SessionID != first.pair.SessionID {
 		t.Fatalf("held = %+v", held)
 	}
-	if rate := stored.OutsideRate; len(rate[first.pair.SessionID]) != 1 || len(rate[second.pair.SessionID]) != 1 {
+	if rate := stored.OutsideRate; len(rate[first.pair.SessionID]) != messagesPerMinute || len(rate[second.pair.SessionID]) != 1 {
 		t.Fatalf("rate = %+v", rate)
 	}
-	// The held queue of one source is bounded by queue_limit: its third
-	// held message is refused with the limit's own code.
-	if reply := first.sendTo("f-2", "io", "three"); !reply.OK {
-		t.Fatalf("second held = %+v", reply)
+	// Fill the first source's held queue.
+	for index := 1; index < messageQueueLimit; index++ {
+		if reply := first.sendTo(fmt.Sprintf("held-%d", index), "io", "held"); !reply.OK {
+			t.Fatalf("held = %+v", reply)
+		}
 	}
-	if reply := first.sendTo("f-3", "io", "four"); reply.OK || reply.Code != "rate_queue_full" {
+	if reply := first.sendTo("over", "io", "over the limit"); reply.OK || reply.Code != "rate_queue_full" {
 		t.Fatalf("over the held queue = %+v", reply)
 	}
 	if reply := second.sendTo("s-1", "io", "other source again"); !reply.OK {
 		t.Fatalf("the other source's queue is its own: %+v", reply)
 	}
-	// The window passes: the held messages leave, one per source and minute.
+	// The window passes and the held messages leave.
 	rs.clock.Add(time.Minute + time.Second)
 	recipient.onRunner(func(r *runner) { r.pump(Primary) })
-	recipient.deliveredCount(4)
+	recipient.deliveredCount(messagesPerMinute + messageQueueLimit + 2)
 }
 
 // The bounded structured list: every sandbox that can be written to, in
@@ -1339,7 +1338,7 @@ func TestOwnerEditsAndCancelsAnOutsideMessage(t *testing.T) {
 		t.Fatalf("sends = %+v %+v", first, second)
 	}
 	edited, err := b.service.EditMessage(context.Background(), EditRequest{OwnerID: "owner", ConversationID: b.pair.ID, MessageID: first.MessageID, ExpectedRevision: 1, Text: "first, edited"})
-	if err != nil || edited.Text != "Сообщение от Claude из песочницы io:\nfirst, edited" || edited.Outside == nil {
+	if err != nil || edited.Text != "Message from Claude in sandbox io:\nfirst, edited" || edited.Outside == nil {
 		t.Fatalf("edit = %+v %v", edited, err)
 	}
 	if _, err := b.service.CancelMessage(context.Background(), "owner", b.pair.ID, second.MessageID); err != nil {
@@ -1353,7 +1352,7 @@ func TestOwnerEditsAndCancelsAnOutsideMessage(t *testing.T) {
 	b.housekeep(1)
 	b.deliveredCount(1)
 	process := b.executions.process(b.stored().View(Primary).ExecutionID)
-	if texts := claudeInputs(t, process); len(texts) != 1 || texts[0] != "Сообщение от Claude из песочницы io:\nfirst, edited" {
+	if texts := claudeInputs(t, process); len(texts) != 1 || texts[0] != "Message from Claude in sandbox io:\nfirst, edited" {
 		t.Fatalf("recipient inputs = %q", texts)
 	}
 	var written claudeUserMessage

@@ -6,10 +6,7 @@ import (
 	"math"
 )
 
-const (
-	SandboxLimit          = 32
-	DisplayPaletteVersion = 1
-)
+const DisplayPaletteVersion = 1
 
 var ErrDisplayIdentityContention = errors.New("sandbox display identity contention")
 
@@ -33,14 +30,6 @@ type displayColor struct {
 	Key string
 	Hex string
 	RGB [3]int
-}
-
-var displayNames = []string{
-	"io", "europa", "ganymede", "callisto", "amalthea", "thebe", "adrastea", "metis",
-	"himalia", "elara", "lysithea", "leda", "ananke", "carme", "pasiphae", "sinope",
-	"titan", "rhea", "iapetus", "dione", "tethys", "enceladus", "mimas", "hyperion",
-	"phoebe", "janus", "epimetheus", "atlas", "prometheus", "pandora", "pan", "triton",
-	"nereid", "proteus", "larissa", "galatea", "despina", "naiad", "ceres", "vesta",
 }
 
 // displayColors is a checked-in Glasbey categorical palette generated for a
@@ -68,8 +57,6 @@ var displayColors = []displayColor{
 	{Key: "g39", Hex: "#ff705a", RGB: [3]int{255, 112, 90}}, {Key: "g40", Hex: "#6bbbff", RGB: [3]int{107, 187, 255}},
 }
 
-func DisplayNames() []string { return append([]string(nil), displayNames...) }
-
 func DisplayPalette() []DisplayIdentity {
 	result := make([]DisplayIdentity, 0, len(displayColors))
 	for _, color := range displayColors {
@@ -92,36 +79,25 @@ func ResolveDisplayIdentity(value DisplayIdentity) (DisplayIdentity, bool) {
 	return DisplayIdentity{}, false
 }
 
-func AssignDisplayIdentity(occupied []DisplayIdentity, occupiedSlots map[int]bool) (DisplayIdentity, int, error) {
-	if len(occupiedSlots) >= SandboxLimit {
-		return DisplayIdentity{}, 0, &SandboxLimitError{Limit: SandboxLimit}
+// AssignDisplayIdentity picks a free name, the lowest free slot and a color
+// for one more sandbox, or refuses when limit slots are occupied. The
+// slot is not random: two creations at once collide on it, so they cannot both
+// take the last place. pick(n) returns an index below n.
+func AssignDisplayIdentity(occupied []DisplayIdentity, occupiedSlots map[int]bool, limit int, nameSet string, pick func(int) int) (DisplayIdentity, int, error) {
+	if len(occupiedSlots) >= limit {
+		return DisplayIdentity{}, 0, &SandboxLimitError{Limit: limit}
 	}
 	usedNames := make(map[string]bool, len(occupied))
-	usedColors := make(map[string]bool, len(occupied))
 	for _, value := range occupied {
 		usedNames[value.Name] = true
-		usedColors[value.ColorKey] = true
-	}
-	name := ""
-	for _, candidate := range displayNames {
-		if !usedNames[candidate] {
-			name = candidate
-			break
-		}
-	}
-	if name == "" {
-		return DisplayIdentity{}, 0, ErrDisplayIdentityContention
 	}
 	slot := 0
 	for occupiedSlots[slot] {
 		slot++
 	}
-	color := selectDisplayColor(occupied, usedColors)
-	if color == nil {
-		return DisplayIdentity{}, 0, ErrDisplayIdentityContention
-	}
+	color := selectDisplayColor(occupied)
 	return resolvedDisplayIdentity(DisplayIdentity{
-		Name: name, ColorKey: color.Key, PaletteVersion: DisplayPaletteVersion,
+		Name: freeName(nameSet, usedNames, pick), ColorKey: color.Key, PaletteVersion: DisplayPaletteVersion,
 	}), slot, nil
 }
 
@@ -137,12 +113,23 @@ func resolvedDisplayIdentity(value DisplayIdentity) DisplayIdentity {
 	return value
 }
 
-func selectDisplayColor(occupied []DisplayIdentity, used map[string]bool) *displayColor {
+// selectDisplayColor takes the color farthest from the occupied ones. There
+// are fewer colors than sandboxes: once every color is taken, the least used
+// one repeats, in palette order.
+func selectDisplayColor(occupied []DisplayIdentity) *displayColor {
+	uses := make(map[string]int, len(displayColors))
+	for _, value := range occupied {
+		uses[value.ColorKey]++
+	}
+	least := len(occupied)
+	for _, color := range displayColors {
+		least = min(least, uses[color.Key])
+	}
 	var selected *displayColor
 	best := -1
 	for index := range displayColors {
 		candidate := &displayColors[index]
-		if used[candidate.Key] {
+		if uses[candidate.Key] > least {
 			continue
 		}
 		minimum := int(^uint(0) >> 1)

@@ -2555,9 +2555,9 @@ test('snapshot replay follows the pinned xterm parser for split controls', { tim
     },
     {
       name: 'unicode continuation',
-      prefix: 'Привет 👩‍💻 e\u0301\r\n' + '\x1b[31m\x1b[0m'.repeat(20_000),
-      prefixCode: `"Привет 👩‍💻 e\\u0301\\r\\n"+"\\x1b[31m\\x1b[0m".repeat(20_000)`,
-      tail: '世界 🌍\r\n',
+      prefix: 'øøøøøø 👩‍💻 e\u0301\r\n' + '\x1b[31m\x1b[0m'.repeat(20_000),
+      prefixCode: `"øøøøøø 👩‍💻 e\\u0301\\r\\n"+"\\x1b[31m\\x1b[0m".repeat(20_000)`,
+      tail: '界界 🌍\r\n',
     },
   ];
   for (const scenario of scenarios) await t.test(scenario.name, async t => {
@@ -3698,7 +3698,7 @@ test('Claude compact notices are bounded per execution while context still updat
  assert.equal(warnings.filter(([message])=>message==='Claude compact notices limited').length,1);
 });
 
-async function guideHarness(t) {
+async function guideHarness(t, environment = {}) {
  const root=await mkdtemp(join(tmpdir(),'pandbox-guide-'));
  // CI has a read-only home and no filesystem override capabilities. Map only
  // the helper's trusted root into this disposable, payload-writable fixture.
@@ -3712,7 +3712,7 @@ async function guideHarness(t) {
   await rm(root,{recursive:true,force:true});
  });
  const profile=testProcessProfile();
- profile.environment={CODEX_HOME:join(profile.home,'codex'),CLAUDE_CONFIG_DIR:join(profile.home,'claude')};
+ profile.environment={CODEX_HOME:join(profile.home,'codex'),CLAUDE_CONFIG_DIR:join(profile.home,'claude'),...environment};
  const harness=await startHarness({processProfile:profile,fileHelperPath,supervisorPath:join(packageRoot,'test/fake-supervisor.mjs'),environmentContextDir:join(root,'public'),spawnFileHelper:(path,args,options)=>{
   assert.equal(args[0],'agent-guide');
   const mapped=[...args],index=mapped.indexOf('-root');assert.equal(mapped[index+1],profile.home);mapped[index+1]=root;
@@ -3722,6 +3722,18 @@ async function guideHarness(t) {
  const client=await connect(harness);t.after(()=>client.close());
  return {...harness,root,destinations,payload,readInstructions,resetInstructions,client};
 }
+
+test('project context accepts the browser from the frozen process profile', async t => {
+ const unitBrowsers = `/opt/pandbox/environment/units/${'a'.repeat(64)}/browsers`;
+ const {client, stateDir} = await guideHarness(t, {PLAYWRIGHT_BROWSERS_PATH:unitBrowsers});
+ const context={version:1,revision:1,sandbox_id:'session-test',installation_id:'installation-test',workspace:'/workspace/repo',tools:[],services:[],preparation:{state:'succeeded'}};
+ await client.request({type:'environment.context',context:{...context,browser_path:unitBrowsers}});
+ const otherBrowsers = `/opt/pandbox/environment/units/${'b'.repeat(64)}/browsers`;
+ await assert.rejects(client.request({type:'environment.context',context:{...context,revision:2,browser_path:otherBrowsers}}),
+   {code:'environment_context_invalid'});
+ const published = JSON.parse(await readFile(join(stateDir,'environment-context.json'),'utf8'));
+ assert.equal(published.browser_path, unitBrowsers);
+});
 
 test('environment guides reach both agents on context delivery and every terminal/headless launch', {timeout:30000}, async t => {
  const {destinations,readInstructions,resetInstructions,client,...harness}=await guideHarness(t);
@@ -3815,7 +3827,7 @@ test('a live execution accepts stdin across turns and binds its pair channel to 
 	t.after(() => client.close());
 	const key = 'c'.repeat(32);
 	const channelModule = pathToFileURL(resolve(packageRoot, 'src/peer-channel.mjs')).href;
-	const payload = `import {createInterface} from 'node:readline';import {sendPeerMessage, listSandboxes, sendToSandbox, sendFileToChat, peerSocketPath} from ${JSON.stringify(channelModule)};
+	const payload = `import {createInterface} from 'node:readline';import {sendPeerMessage, listSandboxes, sendToSandbox, sendFileToChat, sendUserQuestion, peerSocketPath} from ${JSON.stringify(channelModule)};
 const lines=createInterface({input:process.stdin});
 const socket=peerSocketPath(${JSON.stringify(key)}, ${JSON.stringify(join(harness.directory, 'c'))});
 for await (const line of lines){
@@ -3823,6 +3835,7 @@ for await (const line of lines){
   if(line==='list'){console.log('listed:'+JSON.stringify(await listSandboxes(socket, ${JSON.stringify(key)})));continue;}
   if(line==='outside'){console.log('outside:'+JSON.stringify(await sendToSandbox(socket, ${JSON.stringify(key)}, 'io', 'to another sandbox')));continue;}
   if(line==='file'){console.log('exported:'+JSON.stringify(await sendFileToChat(socket, ${JSON.stringify(key)}, 'repo/report.pdf')));continue;}
+  if(line==='ask'){console.log('asked:'+JSON.stringify(await sendUserQuestion(socket, ${JSON.stringify(key)}, 'user.question.ask', {question: 'Which?', any: [1]})));continue;}
   if(line==='bye')break;
   console.log('turn:'+line);
 }
@@ -3899,6 +3912,16 @@ process.exit(0);`;
 	await waitForMessage(client, () => liveOutput(client, id, 'stdout').includes('exported:'));
 	assert.ok(liveOutput(client, id, 'stdout').includes('exported:' + JSON.stringify({ ok: true, message_id: 'export-1' })));
 	assert.deepEqual(peerEvents().map(event => event.type), ['peer.request', 'sandbox.list', 'sandbox.send', 'chat.file.request']);
+	assert.ok(harness.agent.identity.capabilities.includes('user_questions_v1'));
+	assert.ok(harness.agent.identity.capabilities.includes('user_merge_requests_v1'));
+	await input('ask\n');
+	await waitForMessage(client, () => peerEvents().length === 5);
+	const { peer_request_id: questionID, deadline_at: questionDeadline, ...question } = peerEvents()[4];
+	assert.ok(Date.parse(questionDeadline) > Date.now());
+	assert.deepEqual(question, { type: 'user.question.ask', arguments: { question: 'Which?', any: [1] } });
+	assert.equal((await client.request({ type: 'execution.peer_reply', execution_id: id, peer_request_id: questionID, ok: true, message: 'Question #17 is open.' })).accepted, true);
+	await waitForMessage(client, () => liveOutput(client, id, 'stdout').includes('asked:'));
+	assert.ok(liveOutput(client, id, 'stdout').includes('asked:' + JSON.stringify({ ok: true, message: 'Question #17 is open.' })));
 
 	await input('bye\n');
 	await waitForMessage(client, message => message.type === 'execution.state' && message.execution?.id === id && message.execution.status === 'succeeded');
