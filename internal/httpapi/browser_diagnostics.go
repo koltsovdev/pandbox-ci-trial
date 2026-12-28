@@ -13,6 +13,7 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 )
 
 // This is untrusted client telemetry, never an authorization/status input.
@@ -67,13 +68,35 @@ type browserConnectionObservation struct {
 	OperationID                    string               `json:"operation_id,omitempty"`
 	CancellationReason             string               `json:"cancellation_reason,omitempty"`
 	AcceptanceSource               string               `json:"acceptance_source,omitempty"`
+	ConversationID                 string               `json:"conversation_id,omitempty"`
+	HistoryPages                   int64                `json:"history_pages,omitempty"`
+	HistoryPosts                   int64                `json:"history_posts,omitempty"`
+	HistoryBefore                  int64                `json:"history_before,omitempty"`
+	HistoryFloor                   int64                `json:"history_floor,omitempty"`
+	HistoryOlder                   bool                 `json:"history_older,omitempty"`
+	HistoryFills                   bool                 `json:"history_fills,omitempty"`
+	HistoryButton                  bool                 `json:"history_button,omitempty"`
+	HistoryReason                  string               `json:"history_reason,omitempty"`
+	HistoryFirstContinuation       bool                 `json:"history_first_continuation,omitempty"`
 	Traffic                        *browserTrafficStats `json:"traffic,omitempty"`
+	// Feed openings come only with browser_traffic_stats and only reach a
+	// configured sink; each sample is checked on its own (feedopen.Decode).
+	FeedOpens          []json.RawMessage `json:"feed_opens,omitempty"`
+	FeedOpensCompleted json.RawMessage   `json:"feed_opens_completed,omitempty"`
+	FeedOpensDropped   json.RawMessage   `json:"feed_opens_dropped,omitempty"`
 }
 
 var diagnosticHex = regexp.MustCompile(`^[a-f0-9-]{16,64}$`)
 var diagnosticCursor = regexp.MustCompile(`^[A-Za-z0-9_-]{1,192}$`)
 var diagnosticResource = regexp.MustCompile(`^(default|[a-z]+-[a-f0-9]{16,64}|[a-f0-9]{24,64}|[a-f0-9-]{36})$`)
 var diagnosticOperation = regexp.MustCompile(`^(initial-)?[a-f0-9-]{16,64}$`)
+
+// browserHistoryReasons is the only Go list of why the feed shows or hides
+// "Load earlier messages". OpenAPI and the web client declare the same values.
+var browserHistoryReasons = []string{"no_older", "away_from_top", "retry", "stalled", "batch_limit", "auto_load"}
+
+// browserObservationEvents is the only Go allowlist of browser events.
+var browserObservationEvents = []string{"history_settled", "auth_transition", "workspace_received", "workspace_applied", "workspace_state", "workspace_disconnect", "workspace_resync", "integration_applied", "integration_ignored", "connection_effective", "connection_expired", "connection_check", "action_request", "action_result", "creation_accepted", "action_blocked", "diagnostics_dropped", "browser_traffic_stats"}
 
 func enum(value string, allowed ...string) string {
 	for _, item := range allowed {
@@ -153,16 +176,13 @@ func registerBrowserDiagnostics(mux *http.ServeMux, a authAPI) {
 			}
 		}
 		for _, input := range batch.Events {
-			event := enum(input.Event, "auth_transition", "workspace_received", "workspace_applied", "workspace_state", "workspace_disconnect", "workspace_resync", "integration_applied", "integration_ignored", "connection_effective", "connection_expired", "connection_check", "action_request", "action_result", "creation_accepted", "action_blocked", "diagnostics_dropped", "browser_traffic_stats")
-			if event == "unrecognized" || safeDiagnosticID(input.BrowserID) == "" {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
+			event := input.Event // The whole batch passed validBrowserObservation above.
 			eventName := "codex_browser_observation"
 			if event == "browser_traffic_stats" {
 				eventName = event
 			}
 			attrs := []slog.Attr{slog.String("runtime_incarnation", safeDiagnosticID(input.RuntimeIncarnation)), slog.String("recovery_reason", enum(input.RecoveryReason, "owner_identity_unconfirmed", "private_home_adoption_failed", "private_home_unavailable", "private_home_identity_mismatch", "predecessor_stop_unconfirmed", "candidate_preparation_failed", "private_credentials_missing")), slog.Int64("last_received_runtime_revision", input.LastReceivedRuntimeRevision), slog.Int64("last_received_connection_revision", input.LastReceivedConnectionRevision), slog.Int64("last_received_credential_revision", input.LastReceivedCredentialRevision), slog.Int64("last_received_fresh_for_ms", input.LastReceivedFreshForMS), slog.Int64("last_received_age_ms", input.LastReceivedAgeMS), slog.String("last_received_generation", safeDiagnosticID(input.LastReceivedGeneration)), slog.String("last_received_source", enum(input.LastReceivedSource, "rest", "workspace")), slog.Int64("dropped_count", input.DroppedCount), slog.String("client_previous_state", diagnostics.ConnectionState(input.PreviousState)), slog.String("client_previous_reason_code", diagnostics.ConnectionReason(input.PreviousReason)), slog.String("source_health", enum(input.SourceHealth, "healthy", "degraded")), slog.String("blocked_reason", enum(input.BlockedReason, "codex_unavailable", "profile_not_ready", "repository_invalid", "profile_missing", "tool_missing", "submitting", "form_invalid", "profile_name_missing", "component_version_missing", "none", "stale_transport", "sequence_gap", "epoch_mismatch", "resync_requested", "confirmation_ignored_workspace")), slog.String("event", eventName), slog.String("client_event", event), slog.String("observation_origin", "untrusted_browser"), slog.String("owner_id", diagnostics.ID(owner.ID)), slog.String("browser_id", safeDiagnosticID(input.BrowserID)), slog.String("stream_id", safeDiagnosticID(input.StreamID)), slog.String("http_request_id", safeDiagnosticID(input.HTTPRequestID)), slog.String("client_state", diagnostics.ConnectionState(input.State)), slog.String("client_server_state", diagnostics.ConnectionState(input.ServerState)), slog.String("client_reason_code", diagnostics.ConnectionReason(input.Reason)), slog.String("connection_generation", safeDiagnosticID(input.Generation)), slog.Int64("runtime_auth_revision", input.RuntimeRevision), slog.Int64("persisted_connection_revision", input.PersistedRevision), slog.Int64("credential_revision", input.CredentialRevision), slog.Int64("workspace_sequence", input.Sequence), slog.Int64("fresh_for_ms", input.FreshForMS), slog.Int64("elapsed_ms", input.ElapsedMS), slog.Int("http_status", input.HTTPStatus), slog.String("profile_id", safeResourceID(input.ProfileID)), slog.String("sandbox_id", safeResourceID(input.SandboxID)), slog.String("endpoint_category", enum(input.Endpoint, "integration_status", "profile_save", "profile_preparation", "sandbox_creation", "codex_launch", "terminal_launch")), slog.String("outcome", enum(input.Outcome, "clicked", "completed", "failed", "sent", "blocked", "disabled", "enabled", "applied", "ignored", "same_confirmation", "new_confirmation", "transport_error", "timeout", "canceled", "accepted", "stopped", "dropped")), slog.String("workspace_state", enum(input.WorkspaceState, "connecting", "live", "backing_off", "resynchronizing", "offline", "auth_required")), slog.String("visibility", enum(input.Visibility, "visible", "hidden")), slog.String("frame_type", enum(input.FrameType, "snapshot.begin", "snapshot.chunk", "snapshot.end", "resource.upsert", "source.health", "resync_required", "heartbeat"))}
+			attrs = append(attrs, historySettledDiagnosticAttrs(input)...)
 			attrs = append(attrs, authTransitionDiagnosticAttrs(input)...)
 			if input.Traffic != nil {
 				attrs = append(attrs, input.Traffic.attrs()...)
@@ -184,6 +204,10 @@ func registerBrowserDiagnostics(mux *http.ServeMux, a authAPI) {
 			logger, _ := r.Context().Value(loggerContextKey{}).(*slog.Logger)
 			if logger != nil {
 				logger.LogAttrs(r.Context(), slog.LevelInfo, "Browser connection observation", attrs...)
+			}
+			if a.feedOpens != nil && event == "browser_traffic_stats" {
+				a.feedOpens.Record(feedopen.Batch{Completed: feedopen.Count(input.FeedOpensCompleted),
+					Dropped: feedopen.Count(input.FeedOpensDropped), Samples: feedopen.Decode(input.FeedOpens)})
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)

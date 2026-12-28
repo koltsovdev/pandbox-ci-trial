@@ -1,11 +1,11 @@
 import { normalizeAuth } from './authState'
-import type { AuthState, Owner } from '../../api'
+import type { CurrentSessionReply } from '../../api'
 import { APIError } from '../../httpError'
 import { authContextIsCurrent, currentAuthGeneration } from './authContext'
 
 export const SESSION_CHECK_TIMEOUT_MS = 5_000
 export const FACTOR_CONFIRMATION_TIMEOUT_MS = 15_000
-export type CurrentSession = { owner: Owner; auth: AuthState }
+export type CurrentSession = CurrentSessionReply
 export type SessionReader = (signal?: AbortSignal) => Promise<CurrentSession>
 export class SupersededAuthCheck extends Error {}
 export const isSessionLost = (reason: unknown) => reason instanceof APIError && reason.status === 401 && reason.code === 'unauthorized'

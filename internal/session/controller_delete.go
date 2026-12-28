@@ -11,6 +11,8 @@ import (
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
+const deletionPreparationTimeout = 3 * time.Second
+
 func (c *Controller) advanceDelete(record Record) error {
 	force := record.Lifecycle.Delete != nil && record.Lifecycle.Delete.Force || record.Lifecycle.PendingDelete != nil && record.Lifecycle.PendingDelete.Force
 	if p := record.Lifecycle.ProjectPreparation; !force && p != nil && p.ExecutionID != "" && (p.State == "running" || p.State == "canceling") {
@@ -220,6 +222,27 @@ func (c *Controller) deleteResources(record Record) error {
 		}
 		// Pending means the stable resource does not exist. Because this
 		// session key is serialized, no older create call can still publish it.
+	}
+	if !d.RequestedAt.IsZero() && record.Status != StateDeleting {
+		// An explicit deletion retry may resume from StateFailed. Persist
+		// StateDeleting again before the runtime can report a process exit.
+		lifecycle := record.Lifecycle.Clone()
+		if result := lifecycle.LastDeleteResult; result != nil && result.OperationID == d.OperationID {
+			lifecycle.LastDeleteResult = nil
+		}
+		status := StateDeleting
+		return c.commitAndNotify(record, d.OperationID, LifecyclePatch{Status: &status, Lifecycle: immediate(lifecycle, c.now)})
+	}
+	if c.prepareDeletion != nil && !d.RequestedAt.IsZero() {
+		// Give the conversation engine a bounded chance to save the stop
+		// before a process exit can trigger a restart.
+		ctx, cancel := context.WithTimeout(c.ctx, deletionPreparationTimeout)
+		err := c.prepareDeletion(ctx, record.OwnerID, record.ID)
+		cancel()
+		if err != nil {
+			c.logger.Warn("continuing sandbox deletion without confirmed conversation stop", "session_id", diagnostics.ID(record.ID),
+				"operation_id", diagnostics.ID(d.OperationID), "error", err)
+		}
 	}
 	if record.ContainerID != "" {
 		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
