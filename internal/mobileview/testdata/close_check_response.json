@@ -1,0 +1,24 @@
+{
+  "close_check": {
+    "clean": false,
+    "modified_files": [
+      "internal/app/main.go"
+    ],
+    "untracked_files": [
+      "notes.txt"
+    ],
+    "ignored_files": [
+      "build/out.log"
+    ],
+    "local_commits": [
+      "3f2a1c0 Fix the build"
+    ],
+    "stashes": [],
+    "ahead_by": 1,
+    "has_upstream": true,
+    "active_terminal": false,
+    "active_executions": 0,
+    "active_file_writes": 0
+  },
+  "report_truncated": false
+}

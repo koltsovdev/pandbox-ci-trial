@@ -1,9 +1,10 @@
 // Package github is the small github.com client V1 needs: token validation,
-// the owner's accessible repositories and one repository by its numeric ID.
+// the token's login, the owner's accessible repositories and pull requests.
 // Only github.com is supported; the addresses are fixed, not configurable.
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/mergerequest"
 )
 
 const (
@@ -25,10 +29,10 @@ const (
 )
 
 var (
-	ErrAuthorizationRejected  = errors.New("GitHub authorization was rejected")
-	ErrResourceNotFound       = errors.New("GitHub resource was not found")
+	ErrAuthorizationRejected  = fmt.Errorf("GitHub %w", mergerequest.ErrAuthorizationRejected)
+	ErrResourceNotFound       = fmt.Errorf("GitHub %w", mergerequest.ErrResourceNotFound)
 	ErrRepositoryNotCloneable = errors.New("GitHub repository has no cloneable github.com default branch")
-	ErrRateLimited            = errors.New("GitHub rate limit was reached")
+	ErrRateLimited            = fmt.Errorf("GitHub %w", mergerequest.ErrRateLimited)
 	ErrTokenUnsupported       = errors.New("GitHub token is not a supported personal access token")
 	ErrTokenScope             = errors.New("GitHub classic token requires the repo scope")
 )
@@ -70,6 +74,10 @@ type Client struct {
 	baseURL *url.URL
 	http    *http.Client
 	tokens  TokenSource
+	now     func() time.Time
+
+	graphPause ratePause
+	writePause ratePause
 }
 
 func NewClient(tokens TokenSource) (*Client, error) {
@@ -84,7 +92,7 @@ func newClient(rawURL string, tokens TokenSource, transport http.RoundTripper) (
 	if tokens == nil {
 		return nil, errors.New("GitHub token source is required")
 	}
-	return &Client{baseURL: parsed, tokens: tokens, http: &http.Client{
+	return &Client{baseURL: parsed, tokens: tokens, now: time.Now, http: &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: transport,
 		// Never forward the token through redirects.
@@ -111,15 +119,9 @@ func (c *Client) ValidateToken(ctx context.Context, token string) (TokenKind, er
 	if token == "" || len(token) > 1024 || strings.ContainsAny(token, "\r\n \t") {
 		return "", errors.New("GitHub token is invalid")
 	}
-	var user struct {
-		Login string `json:"login"`
-	}
-	header, err := c.do(ctx, token, "/user", nil, &user)
+	_, header, err := c.user(ctx, token)
 	if err != nil {
 		return "", err
-	}
-	if user.Login == "" {
-		return "", errors.New("GitHub returned no user for the token")
 	}
 	scopes, reported := header["X-Oauth-Scopes"]
 	switch {
@@ -162,6 +164,28 @@ func (c *Client) ListRepositories(ctx context.Context, ownerID string, page int)
 	return repositories, hasNextLink(header.Get("Link")), nil
 }
 
+// TokenLogin is the account name of a token the caller already holds.
+func (c *Client) TokenLogin(ctx context.Context, token string) (string, error) {
+	login, _, err := c.user(ctx, token)
+	return login, err
+}
+
+// user is GET /user for one token: the account login and the response
+// headers, which carry the classic token's scopes.
+func (c *Client) user(ctx context.Context, token string) (string, http.Header, error) {
+	var user struct {
+		Login string `json:"login"`
+	}
+	header, err := c.do(ctx, token, "/user", nil, &user)
+	if err != nil {
+		return "", nil, err
+	}
+	if user.Login == "" {
+		return "", nil, errors.New("GitHub returned no user for the token")
+	}
+	return user.Login, header, nil
+}
+
 // Repository loads one repository by its immutable numeric ID, which survives
 // renames and transfers.
 func (c *Client) Repository(ctx context.Context, ownerID string, id int64) (Repository, error) {
@@ -185,14 +209,65 @@ func (c *Client) Repository(ctx context.Context, ownerID string, id int64) (Repo
 	return repository, nil
 }
 
+// GitHub has separate GraphQL and REST budgets. Only pull request
+// operations observe these pauses. Check before loading credentials and
+// again before sending, since another request can start a pause meanwhile.
+type ratePause struct {
+	mu    sync.Mutex
+	until time.Time
+}
+
+func (p *ratePause) active(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return now.Before(p.until)
+}
+
+func (p *ratePause) set(now time.Time, header http.Header) {
+	const maxPause = time.Hour
+	delay := time.Minute
+	if seconds, err := strconv.ParseUint(header.Get("Retry-After"), 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		delay = time.Duration(min(seconds, uint64(maxPause/time.Second))) * time.Second
+	} else if header.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64); err == nil && reset > now.Unix() {
+			delay = min(time.Unix(reset, 0).Sub(now), maxPause)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Another request already in flight may have reported a longer wait.
+	if until := now.Add(delay); until.After(p.until) {
+		p.until = until
+	}
+}
+
+func rateLimitHeaders(h http.Header) bool {
+	return h.Get("Retry-After") != "" || h.Get("X-RateLimit-Remaining") == "0"
+}
+
 func (c *Client) do(ctx context.Context, token, path string, query url.Values, destination any) (http.Header, error) {
+	return c.call(ctx, token, http.MethodGet, path, query, nil, destination)
+}
+
+func (c *Client) call(ctx context.Context, token, method, path string, query url.Values, body, destination any) (http.Header, error) {
+	var content io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		content = bytes.NewReader(raw)
+	}
 	endpoint := c.baseURL.ResolveReference(&url.URL{Path: path})
 	if query != nil {
 		endpoint.RawQuery = query.Encode()
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), content)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", "application/vnd.github+json")
@@ -207,24 +282,41 @@ func (c *Client) do(ctx context.Context, token, path string, query url.Values, d
 		return nil, fmt.Errorf("call GitHub failed: %w", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		switch {
-		case response.StatusCode == http.StatusTooManyRequests,
-			response.StatusCode == http.StatusForbidden && response.Header.Get("X-Ratelimit-Remaining") == "0":
-			return nil, fmt.Errorf("%w: status %d", ErrRateLimited, response.StatusCode)
-		case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
-			return nil, fmt.Errorf("%w: status %d", ErrAuthorizationRejected, response.StatusCode)
-		case response.StatusCode == http.StatusNotFound:
-			return nil, fmt.Errorf("%w: status %d", ErrResourceNotFound, response.StatusCode)
-		default:
-			return nil, fmt.Errorf("GitHub returned status %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK || destination == nil {
+		// Drain small unused bodies so the connection can be reused.
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4<<10))
+		if response.StatusCode != http.StatusOK {
+			return response.Header, responseError(response, detail)
 		}
+		return response.Header, nil
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(destination); err != nil {
 		return nil, fmt.Errorf("decode GitHub response: %w", err)
 	}
 	return response.Header, nil
+}
+
+func responseError(response *http.Response, detail []byte) error {
+	code := response.StatusCode
+	switch code {
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("%w: status %d", ErrRateLimited, code)
+	case http.StatusForbidden:
+		if rateLimitHeaders(response.Header) || strings.Contains(strings.ToLower(string(detail)), "rate limit") {
+			return fmt.Errorf("%w: status %d", ErrRateLimited, code)
+		}
+		fallthrough
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%w: status %d", ErrAuthorizationRejected, code)
+	case http.StatusConflict:
+		return mergerequest.ErrChanged
+	case http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return mergerequest.ErrInvalidRequest
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: status %d", ErrResourceNotFound, code)
+	default:
+		return fmt.Errorf("GitHub returned status %d", code)
+	}
 }
 
 func hasNextLink(header string) bool {
