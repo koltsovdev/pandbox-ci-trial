@@ -9,6 +9,11 @@
   background: var(--color-subtle);
 }
 
+.icon-upload-controls img[data-paper] {
+  background: var(--neutral-paper);
+  padding: .5rem;
+}
+
 .icon-upload-controls p {
   margin: 0;
   color: var(--color-secondary);
