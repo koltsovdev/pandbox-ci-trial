@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	gelf "gopkg.in/Graylog2/go-gelf.v2/gelf"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +16,136 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
+	gelf "gopkg.in/Graylog2/go-gelf.v2/gelf"
 )
+
+func TestGELFSchema(t *testing.T) {
+	events := make(chan map[string]any, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		events <- event
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer receiver.Close()
+	dir := filepath.Join(t.TempDir(), "outbox")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	replay := `{"version":"1.1","host":"fixture","short_message":"replay","_event_id":"old","_event":"diagnostic_delivery_gap","_dropped_count":2,"_unregistered_fixture":"discard","_cause_1_code":"discard","_attempt":"wrong-json-type"}`
+	if err := os.WriteFile(filepath.Join(dir, "manager-replay.gelf"), []byte(replay), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := gelfFields.Dropped()
+	logger, exporter, err := NewLogging(LoggingConfig{Transport: "http", Endpoint: receiver.URL, OutboxDir: dir, Component: "manager"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	old := readSchemaRecord(t, events)
+	if old["_event_id"] != "old" || old["_exported_at"] == nil || old["_dropped_count"] != float64(2) ||
+		old["_unregistered_fixture"] != nil || old["_cause_1_code"] != nil || old["_attempt"] != nil ||
+		gelfFields.Dropped() != before+3 {
+		t.Fatalf("unexpected replay field guard result: %v", old)
+	}
+	logger.Error("current", "event", "fixture", "attempt", 7,
+		"error", diagnostics.At("inspect", "inspect_failed", time.Now(), io.EOF))
+	current := readSchemaRecord(t, events)
+	if current["_event"] != "fixture" || current["_attempt"] != float64(7) ||
+		current["_cause_chain"] == nil || gelfFields.Dropped() != before+3 {
+		t.Fatalf("current GELF did not match the registry: %v", current)
+	}
+	budget := &appRuntime.ResourcePoolBudget{Capacity: appRuntime.ResourceAmount{NanoCPUs: 10_000_000_000}, HostPhysicalCPUs: 8, CPUSet: "0-5", Budget: appRuntime.ResourceAmount{NanoCPUs: 6_000_000_000}}
+	pool := appRuntime.ResourcePoolStatus{State: appRuntime.ResourcePoolBlocked, Budget: budget, Reason: "parent_unverified", Affected: []string{"room"}}
+	logger.Info("waiting", pool.LogFields()...)
+	waiting := readSchemaRecord(t, events)
+	if waiting["_pool_requested_cpu_set"] != "0-5" || waiting["_pool_requested_nano_cpus"] != 6e9 || waiting["_host_physical_cpus"] != float64(8) || waiting["_affected"] != float64(1) || waiting["_pool_cpu_set"] != nil || waiting["_pool_nano_cpus"] != nil {
+		t.Fatalf("unconfirmed CPU budget: %+v", waiting)
+	}
+	pool.State, pool.Applied, pool.Reason, pool.Affected = appRuntime.ResourcePoolActive, &budget.Budget, "", nil
+	logger.Info("ready", pool.LogFields()...)
+	ready := readSchemaRecord(t, events)
+	if ready["_pool_cpu_set"] != "0-5" || ready["_pool_nano_cpus"] != 6e9 || gelfFields.Dropped() != before+3 {
+		t.Fatalf("confirmed CPU budget: %+v", ready)
+	}
+}
+
+func readSchemaRecord(t *testing.T, events <-chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case event := <-events:
+		var registry map[string]string
+		if err := json.Unmarshal(gelfRegistry, &registry); err != nil {
+			t.Fatal(err)
+		}
+		// Raising this index field cap requires the owner's approval.
+		if len(registry) > 900 {
+			t.Fatalf("GELF registry has %d fields, cap is 900", len(registry))
+		}
+		for key, value := range event {
+			if strings.HasPrefix(key, "_") && !GELFValueMatches(registry[key], value) {
+				t.Errorf("unregistered GELF field or JSON type: %s (%T)", key, value)
+			}
+		}
+		return event
+	case <-time.After(3 * time.Second):
+		t.Fatal("no GELF record received")
+		return nil
+	}
+}
+
+func TestGELFTransportDiagnosticsIncludeHTTPSyncCounters(t *testing.T) {
+	events := make(chan map[string]any, 2)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		events <- event
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer receiver.Close()
+	logger, exporter, err := NewLogging(LoggingConfig{
+		Transport: "http", Endpoint: receiver.URL, OutboxDir: filepath.Join(t.TempDir(), "outbox"),
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exporter.Close()
+	receive := func() map[string]any {
+		t.Helper()
+		select {
+		case event := <-events:
+			return event
+		case <-time.After(3 * time.Second):
+			t.Fatal("HTTP receiver never saw event")
+			return nil
+		}
+	}
+
+	logger.Info("Unmarked record", "top_cpu_count", 1)
+	unmarked := receive()
+	ctx := WithGELFTransportDiagnostics(t.Context())
+	logger.InfoContext(ctx, "Marked record")
+	marked := receive()
+	for _, field := range []string{"_gelf_http_sync_calls_total", "_gelf_http_sync_duration_ns_total", "_gelf_http_sync_max_ns"} {
+		if _, ok := unmarked[field]; ok {
+			t.Errorf("unmarked HTTP event contains %s", field)
+		}
+		if value, ok := marked[field].(float64); !ok || value <= 0 {
+			t.Errorf("marked HTTP event %s = %v, want positive counter", field, marked[field])
+		}
+	}
+}
 
 func TestDiagnosticHTTPOutboxLostACKRestartAndDurableCursor(t *testing.T) {
 	var unavailable atomic.Bool
@@ -222,4 +350,38 @@ func TestHTTPOutboxCapacityShedsPeriodicWithDurableGapBeforeCritical(t *testing.
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("capacity loss was silent or critical evidence was lost")
+}
+
+func TestGELFValueMatchesOnlyTheRegisteredJSONType(t *testing.T) {
+	registry, err := GELFFieldTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(`{"_event":"x","_elapsed_ms":1,"_accepted":true,"_volume_names":["a"],"_wrong_bool":true,"_wrong_array":["a"],"_unknown":"x","_null":null,"_object":{}}`), &record); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]bool{"_event": true, "_elapsed_ms": true, "_accepted": true, "_volume_names": true} {
+		if GELFValueMatches(registry[key], record[key]) != want {
+			t.Errorf("%s: %T against %q", key, record[key], registry[key])
+		}
+	}
+	// A bool or an array where a string is registered, an unregistered field,
+	// null and an object are all rejected.
+	for _, check := range []struct{ kind, key string }{{registry["_event"], "_wrong_bool"}, {registry["_event"], "_wrong_array"}, {registry["_unknown"], "_unknown"}, {"", "_null"}, {"", "_object"}, {"string", "_null"}, {"array", "_object"}} {
+		if GELFValueMatches(check.kind, record[check.key]) {
+			t.Errorf("%s (%T) matched %q", check.key, record[check.key], check.kind)
+		}
+	}
+}
+
+func TestGELFFieldTypesIsACopyOfTheCompiledRegistry(t *testing.T) {
+	registry, err := GELFFieldTypes()
+	if err != nil || len(registry) == 0 || registry["_event"] != "string" {
+		t.Fatalf("registry: %d fields, err=%v", len(registry), err)
+	}
+	registry["_event"] = "number"
+	if again, _ := GELFFieldTypes(); again["_event"] != "string" {
+		t.Fatal("a caller changed the compiled registry")
+	}
 }

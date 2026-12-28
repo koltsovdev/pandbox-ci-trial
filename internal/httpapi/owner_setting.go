@@ -16,7 +16,7 @@ type ownerSetting[T any] struct {
 	describe        func(T) string
 }
 
-func (s ownerSetting[T]) register(mux *http.ServeMux, auth authAPI, update sessionHandler, respond func(http.ResponseWriter, *http.Request, T, error)) {
+func (s ownerSetting[T]) register(mux routes, auth authAPI, update sessionHandler, respond func(http.ResponseWriter, *http.Request, T, error)) {
 	mux.HandleFunc("GET "+s.path, auth.authorizeOwnerBrowser(s.title, func(w http.ResponseWriter, r *http.Request, id string) {
 		value, err := s.load(r.Context(), id)
 		respond(w, r, value, err)

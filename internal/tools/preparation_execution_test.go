@@ -2,7 +2,7 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
@@ -60,111 +61,9 @@ func TestProductionCatalogSourceConfigurationChangesAuthority(t *testing.T) {
 	}
 }
 
-type telemetryFixture struct {
-	workerRepositoryStub
-	artifact         Artifact
-	calls, completed int
-	lose             bool
-}
-
-func (r *telemetryFixture) ClaimArtifact(context.Context, string, time.Duration) (Artifact, bool, error) {
-	return r.artifact, true, nil
-}
-func (r *telemetryFixture) AdvanceArtifact(context.Context, string, string, int64, string, string) (bool, error) {
-	r.calls++
-	if r.calls > 1 || !r.lose {
-		if r.lose {
-			return false, nil
-		}
-		return false, errors.New("MongoDB temporarily unavailable")
-	}
-	return true, nil
-}
-func (r *telemetryFixture) CompleteArtifact(context.Context, string, string, int64, string, string) (bool, error) {
-	r.completed++
-	return true, nil
-}
-
-type telemetryBuilder struct{ calls int }
-
-func (b *telemetryBuilder) Build(ctx context.Context, a Artifact) (string, string, error) {
-	b.calls++
-	if err := reportBuildProgress(ctx, "materializing"); err != nil {
-		return "", "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", "", err
-	}
-	image := "sha256:" + strings.Repeat("a", 64)
-	proof := ArtifactEvidence{SchemaVersion: CapabilityEvidenceVersion, LocalImage: localTestImage("sha256:" + strings.Repeat("a", 64)), Image: image, BuildKey: a.BuildKey, Platform: a.Platform, BaseImage: a.BaseImage, RecipeRevision: a.RecipeRevision, SourceIdentity: a.SourceIdentity, SourceIntegrity: a.Integrity, Tool: a.Tool, Version: a.Version}
-	data, _ := json.Marshal(proof)
-	return image, string(data), nil
-}
-func TestOptionalProgressFailureDoesNotRepeatBuildAndLostFenceCancels(t *testing.T) {
-	for _, lose := range []bool{false, true} {
-		t.Run(map[bool]string{false: "Mongo_outage", true: "lost_fence"}[lose], func(t *testing.T) {
-			repo := &telemetryFixture{lose: lose, artifact: Artifact{Tool: "gitlab-cli", Version: "1.0.0", BuildKey: strings.Repeat("a", 64), Platform: DefaultPlatform, BaseImage: "base", RecipeRevision: CurrentRecipeRevision, SourceIdentity: "frozen", Integrity: "integrity", Generation: 1}}
-			builder := &telemetryBuilder{}
-			worker, _ := NewWorker(repo, []ReleaseProvider{providerStub{}}, builder, WorkerConfig{Service: ServiceConfig{BaseImage: "base"}})
-			err := worker.BuildOne(t.Context())
-			if lose {
-				if err == nil || repo.completed != 0 || builder.calls != 0 {
-					t.Fatalf("lost fence continued: %v builds=%d completed=%d", err, builder.calls, repo.completed)
-				}
-			} else if err != nil || builder.calls != 1 || repo.completed != 1 {
-				t.Fatalf("telemetry caused repeat or lost outcome: %v builds=%d completed=%d", err, builder.calls, repo.completed)
-			}
-		})
-	}
-}
-
-type countingFreezer struct {
-	fixedMiseInput
-	calls int
-}
-
-func (f *countingFreezer) FreezeInput(ctx context.Context, tools []environment.Tool, platform string) (MiseFrozenInput, error) {
-	f.calls++
-	return f.fixedMiseInput.FreezeInput(ctx, tools, platform)
-}
-
-type capacityRecoveryQueue struct {
-	*profileArtifactQueue
-	blocked bool
-}
-
-func (q *capacityRecoveryQueue) EnsureArtifact(ctx context.Context, a Artifact, limit int) (Artifact, bool, error) {
-	if q.blocked {
-		return Artifact{}, false, ErrPreparationCapacity
-	}
-	return q.profileArtifactQueue.EnsureArtifact(ctx, a, limit)
-}
-func TestProfileQueueCapacityRecoveryKeepsFrozenBytes(t *testing.T) {
-	base := &profileArtifactQueue{artifacts: map[string]Artifact{}}
-	queue := &capacityRecoveryQueue{profileArtifactQueue: base, blocked: true}
-	freezer := &countingFreezer{}
-	worker := &Worker{repository: queue, id: "worker", now: time.Now, config: WorkerConfig{Service: ServiceConfig{BaseImage: "base", Platform: DefaultPlatform}, Mise: freezer, MaxQueued: 2}}
-	store := &profileWorkerStore{queue: base, profile: environment.Profile{ID: "profile", Revision: 1, Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectExact, Version: "1.19.13"}}}}}}
-	catalogs := map[string]ComponentCatalog{"tools:go": testComponentCatalog("core:go", "1.19.13", []MiseVersion{{Version: "1.19.13"}}, time.Now())}
-	if err := worker.reconcileEnvironmentProfile(t.Context(), store, store.profile, catalogs); err != nil {
-		t.Fatal(err)
-	}
-	if store.profile.Desired == nil || len(store.profile.FrozenInput) == 0 || len(base.artifacts) != 0 {
-		t.Fatal("capacity failure lost frozen staging")
-	}
-	key := store.profile.Desired.WorkspaceBuildKey
-	queue.blocked = false
-	if err := worker.reconcileEnvironmentProfile(t.Context(), store, store.profile, catalogs); err != nil {
-		t.Fatal(err)
-	}
-	if freezer.calls != 1 || len(base.artifacts) != 1 || len(store.profile.FrozenInput) != 0 || store.profile.Desired.WorkspaceBuildKey != key {
-		t.Fatal("recovery refroze or changed accepted inputs")
-	}
-}
-
 type staleCatalogRetryFixture struct {
 	demandCatalogFixture
-	environmentProfileWorkerRepository
+	unitProfileRepository
 	profile  environment.Profile
 	consumed bool
 }
@@ -178,9 +77,6 @@ func (r *staleCatalogRetryFixture) MarkEnvironmentRetryScheduledCAS(_ context.Co
 	}
 	r.profile.RetryRequested = false
 	r.consumed = true
-	return true, nil
-}
-func (r *staleCatalogRetryFixture) FailEnvironmentResolutionCAS(context.Context, environment.Profile, string, time.Time) (bool, error) {
 	return true, nil
 }
 func TestStaleCatalogRetryIntentDoesNotResetNewFailureOrDisableRetry(t *testing.T) {
@@ -199,8 +95,8 @@ func TestStaleCatalogRetryIntentDoesNotResetNewFailureOrDisableRetry(t *testing.
 	fixture.profile.RetryRequested, fixture.profile.RetrySequence = true, 1
 	fixture.profile.RetryCatalogGenerations = captured.CatalogGenerations
 	fixture.profile.RetryWorkFence = captured.WorkFence
-	worker := &Worker{repository: fixture, now: func() time.Time { return now }, config: WorkerConfig{Service: ServiceConfig{BaseImage: "base"}}}
-	if err := worker.reconcileComponentProfiles(t.Context()); err != nil {
+	worker := &Worker{repository: fixture, builder: &catalogRetryUnitBuilder{}, now: func() time.Time { return now }, config: WorkerConfig{UnitVolumes: true, Service: ServiceConfig{BaseImage: "base"}}}
+	if err := worker.reconcileComponentProfiles(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	current := fixture.catalogs[key.StorageID()]
@@ -213,19 +109,68 @@ func TestStaleCatalogRetryIntentDoesNotResetNewFailureOrDisableRetry(t *testing.
 	}
 }
 
-func (r *staleCatalogRetryFixture) Artifact(context.Context, string) (Artifact, error) {
-	panic("catalog resolution must not access workspace artifact")
+func (r *staleCatalogRetryFixture) ListToolUnits(context.Context, []string) (map[string]ToolUnitJob, error) {
+	return nil, nil
 }
 
-func TestBrowserReuseIgnoresSelectorButRequiresSameFrozenInputs(t *testing.T) {
-	original := &environment.BrowserChoice{ID: "playwright", Version: "1.55.0", Integrity: "sha512-immutable", Selector: environment.Selector{Kind: environment.SelectLatest}}
-	current := *original
-	current.Selector = environment.Selector{Kind: environment.SelectExact, Version: original.Version}
-	if !sameEnvironmentBrowser(original, &current) {
-		t.Fatal("selector triggered a redundant freeze")
+type catalogRetryUnitBuilder struct {
+	unitBuilder
+}
+
+func (*catalogRetryUnitBuilder) toolUnitBase(context.Context, string) (artifact.ToolUnitVerification, string, error) {
+	return artifact.ToolUnitVerification{Base: artifact.LocalImage{
+		EngineID: "test", Platform: "linux/amd64", ImageID: "sha256:" + strings.Repeat("a", 64),
+	}, Runtime: "test", Policy: "test"}, "fixture", nil
+}
+
+type freezeLaneRepository struct {
+	WorkerRepository
+	unitProfileRepository
+	profile environment.Profile
+	job     ToolUnitJob
+	frozen  chan string
+}
+
+func (r *freezeLaneRepository) ListDesiredEnvironmentProfiles(context.Context) ([]environment.Profile, error) {
+	return []environment.Profile{r.profile}, nil
+}
+
+func (r *freezeLaneRepository) ClaimToolUnit(_ context.Context, demand map[string]environment.PreparationOrder, stage, _ string, _ time.Time, _ time.Duration) (ToolUnitJob, bool, error) {
+	if stage != UnitFreeze || len(r.frozen) != 0 {
+		return ToolUnitJob{}, false, nil
 	}
-	current.Integrity = "sha512-changed"
-	if sameEnvironmentBrowser(original, &current) {
-		t.Fatal("different immutable inputs reused old lock")
+	_, requested := demand[r.job.Key]
+	return r.job, requested, nil
+}
+
+func (r *freezeLaneRepository) SaveToolUnitInput(_ context.Context, job ToolUnitJob, input []byte, digest string, _ time.Time) (bool, error) {
+	if job.Key != r.job.Key || len(input) == 0 || digest != sha256Hex(input) {
+		return false, errors.New("frozen input did not match the requested tool")
+	}
+	r.frozen <- digest
+	return true, nil
+}
+
+func TestWorkerRunFreezesRequestedToolInputs(t *testing.T) {
+	input := artifact.ToolInputs{Tool: "go", Version: "1.19.13", Backend: "core:go", Platform: "linux/amd64"}
+	profile := environment.Profile{ID: "profile", Active: true}
+	profile.UnitDesired = &environment.Resolution{Composition: &environment.ToolComposition{
+		Definition: profile.TargetDefinition().PublicationDefinition(), Keys: []string{input.QueueKey()},
+	}}
+	repository := &freezeLaneRepository{profile: profile, job: ToolUnitJob{Input: input, Key: input.QueueKey()}, frozen: make(chan string, 1)}
+	worker := &Worker{repository: repository, now: time.Now, config: WorkerConfig{
+		UnitVolumes: true, Mise: fixedMiseInput{}, PollEvery: 10 * time.Millisecond, RefreshEvery: time.Hour,
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-repository.frozen:
+	case <-ctx.Done():
+		t.Fatal("the Worker loop never froze the requested tool")
 	}
 }

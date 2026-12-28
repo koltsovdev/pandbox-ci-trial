@@ -17,7 +17,7 @@ func TestOutboxRetryConfirmsDirectoryAfterRenameFailure(t *testing.T) {
 		if attempts <= 2 {
 			return failure
 		}
-		return syncLogDirectory(dir)
+		return syncLogDirectory(dir, (*os.File).Sync)
 	}}
 	request := appendRequest{id: "same-event", data: []byte(`{"_event_id":"same-event"}`)}
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -41,5 +41,22 @@ func TestOutboxRetryConfirmsDirectoryAfterRenameFailure(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(files[0]); err != nil || string(raw) != string(request.data) {
 		t.Fatalf("event changed: %s %v", raw, err)
+	}
+}
+
+func TestOutboxMeasuresFileAndDirectorySync(t *testing.T) {
+	outbox := &Outbox{dir: t.TempDir(), namespace: "test", limit: InstallationOutboxBytes, ctx: t.Context()}
+	request := appendRequest{id: "same-event", data: []byte(`{"_event_id":"same-event"}`)}
+	if err := outbox.store(request); err != nil {
+		t.Fatal(err)
+	}
+	if got := outbox.SyncStats(); got.Calls != 2 || got.Total < got.Max || got.Max <= 0 {
+		t.Fatalf("new outbox record Syncs = %+v", got)
+	}
+	if err := outbox.store(request); err != nil {
+		t.Fatal(err)
+	}
+	if got := outbox.SyncStats(); got.Calls != 3 || got.Total < got.Max || got.Max <= 0 {
+		t.Fatalf("outbox retry Syncs = %+v", got)
 	}
 }

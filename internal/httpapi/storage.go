@@ -26,7 +26,7 @@ type storageAPI struct {
 	auth    authAPI
 }
 
-func (api storageAPI) register(mux *http.ServeMux) {
+func (api storageAPI) register(mux routes) {
 	owner := outputStorageAPI{auth: api.auth}
 	mux.HandleFunc("GET /v1/settings/storage", owner.authorize(api.view))
 	mux.HandleFunc("PUT /v1/settings/storage", api.auth.mutation(owner.authorize(api.updateSettings)))

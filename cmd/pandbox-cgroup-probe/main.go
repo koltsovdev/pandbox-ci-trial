@@ -53,6 +53,9 @@ func main() {
 	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "cgroup v2 delegation probe failed:", err)
+		if errors.Is(err, resourcegroup.ErrKillMissing) {
+			os.Exit(resourcegroup.ProbeKillMissing)
+		}
 		os.Exit(1)
 	}
 }

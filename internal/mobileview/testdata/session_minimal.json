@@ -1,0 +1,12 @@
+{
+  "id": "session-1",
+  "status": "provisioning",
+  "ready_for_work": false,
+  "launch_mode": "interactive",
+  "view_revision": 0,
+  "created_at": "2026-12-02T12:00:00Z",
+  "updated_at": "2026-12-02T12:00:00Z",
+  "tools": [],
+  "runtime_reachable": false,
+  "active_executions": 0
+}

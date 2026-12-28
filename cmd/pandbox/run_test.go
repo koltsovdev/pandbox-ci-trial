@@ -16,7 +16,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/credentials"
-	"github.com/koltsovdev/pandbox/internal/environmentprobe"
 	"github.com/koltsovdev/pandbox/internal/execution"
 	"github.com/koltsovdev/pandbox/internal/httpapi"
 	"github.com/koltsovdev/pandbox/internal/installation"
@@ -29,20 +28,11 @@ import (
 	"github.com/koltsovdev/pandbox/internal/tools"
 )
 
-type unavailableProbeStore struct {
-	fakePersistenceStore
-	environmentprobe.Store
-}
-
-func (s *unavailableProbeStore) Artifact(ctx context.Context, id string) (tools.Artifact, error) {
-	return s.fakePersistenceStore.Artifact(ctx, id)
-}
-
 func TestRunServesWithAnUnavailableConfirmationSocket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	var logs bytes.Buffer
-	store := &unavailableProbeStore{}
+	store := &fakePersistenceStore{}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -541,6 +531,9 @@ func (*fakePersistenceStore) InsertSessionIntent(context.Context, session.Record
 }
 func (*fakePersistenceStore) RequestSessionDeletion(context.Context, string, string, bool, time.Time) (session.LifecycleWriteOutcome, error) {
 	return session.LifecycleApplied, nil
+}
+func (*fakePersistenceStore) RequestServiceRetry(context.Context, string, string, string, int64, time.Time) (session.Record, error) {
+	return session.Record{}, session.ErrNotFound
 }
 func (*fakePersistenceStore) ClaimSessionLifecycle(context.Context, string, int64, int64, time.Time) (session.Record, session.LifecycleWriteOutcome, error) {
 	return session.Record{}, session.LifecycleNotFound, nil

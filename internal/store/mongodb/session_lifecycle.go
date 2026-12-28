@@ -3,6 +3,7 @@ package mongodb
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"reflect"
 	"time"
 
@@ -33,12 +34,12 @@ func (s *Store) InsertSessionIntentRecord(ctx context.Context, record session.Re
 	}
 	// Resolve a retry before assigning a namespace slot. The original request
 	// remains idempotent even when the owner's namespace is now full.
-	var existing session.Record
-	lookupErr := s.lifecycleCollection().FindOne(ctx, bson.M{"idempotency_key": record.IdempotencyKey}).Decode(&existing)
-	if lookupErr == nil {
+	existing, lookupErr := s.SessionByIdempotencyKey(ctx, record.IdempotencyKey)
+	var reserved *session.CreationReservation
+	if lookupErr == nil || errors.As(lookupErr, &reserved) {
 		return existing, session.LifecycleConflict, nil
 	}
-	if !errors.Is(lookupErr, mongo.ErrNoDocuments) {
+	if !errors.Is(lookupErr, session.ErrNotFound) {
 		return session.Record{}, "", lookupErr
 	}
 	if record.DisplayIdentity == nil || record.NamespaceSlot == nil {
@@ -50,25 +51,19 @@ func (s *Store) InsertSessionIntentRecord(ctx context.Context, record session.Re
 		return session.Record{}, "", err
 	}
 	var err error
-	for attempt := 0; attempt <= session.SandboxLimit; attempt++ {
+	for attempt := 0; attempt <= session.MaxSandboxLimit; attempt++ {
 		_, err = s.lifecycleCollection().InsertOne(ctx, record)
 		if err == nil {
 			break
 		}
-		if !mongo.IsDuplicateKeyError(err) {
-			var accepted session.Record
-			readErr := s.lifecycleCollection().FindOne(ctx, bson.M{"idempotency_key": record.IdempotencyKey}).Decode(&accepted)
-			if readErr == nil {
-				return accepted, session.LifecycleConflict, nil
-			}
-			return session.Record{}, "", err
-		}
-		var accepted session.Record
-		readErr := s.lifecycleCollection().FindOne(ctx, bson.M{"idempotency_key": record.IdempotencyKey}).Decode(&accepted)
-		if readErr == nil {
+		accepted, readErr := s.SessionByIdempotencyKey(ctx, record.IdempotencyKey)
+		if readErr == nil || errors.As(readErr, &reserved) {
 			return accepted, session.LifecycleConflict, nil
 		}
-		if !errors.Is(readErr, mongo.ErrNoDocuments) {
+		if !mongo.IsDuplicateKeyError(err) {
+			return session.Record{}, "", err
+		}
+		if !errors.Is(readErr, session.ErrNotFound) {
 			return session.Record{}, "", readErr
 		}
 		if assignErr := s.assignSessionDisplayIdentity(ctx, &record); assignErr != nil {
@@ -82,10 +77,15 @@ func (s *Store) InsertSessionIntentRecord(ctx context.Context, record session.Re
 }
 
 func (s *Store) assignSessionDisplayIdentity(ctx context.Context, record *session.Record) error {
-	cursor, err := s.lifecycleCollection().Find(ctx, bson.M{
-		"owner_id":       record.OwnerID,
-		"namespace_slot": bson.M{"$exists": true},
-	}, options.Find().SetProjection(bson.M{"display_identity": 1, "namespace_slot": 1}))
+	saved, err := s.sandboxMaximum(ctx)
+	if err != nil {
+		return err
+	}
+	names, err := s.LoadSandboxNames(ctx, record.OwnerID)
+	if err != nil {
+		return err
+	}
+	cursor, err := s.lifecycleCollection().Find(ctx, occupiedSandboxes(record.OwnerID), options.Find().SetProjection(bson.M{"display_identity": 1, "namespace_slot": 1}))
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func (s *Store) assignSessionDisplayIdentity(ctx context.Context, record *sessio
 	if err := cursor.Err(); err != nil {
 		return err
 	}
-	identity, slot, err := session.AssignDisplayIdentity(occupied, slots)
+	identity, slot, err := session.AssignDisplayIdentity(occupied, slots, saved.Maximum, names.Set, rand.IntN)
 	if err != nil {
 		return err
 	}
@@ -219,6 +219,41 @@ func (s *Store) RequestSessionDeletion(ctx context.Context, id, operationID stri
 		return session.LifecycleForceRequired, nil
 	}
 	return session.LifecycleConflict, nil
+}
+
+func (s *Store) RequestServiceRetry(ctx context.Context, ownerID, id, serviceID string, generation int64, now time.Time) (session.Record, error) {
+	if err := s.checkMutation(); err != nil {
+		return session.Record{}, err
+	}
+	const steps = "lifecycle.provision.spec.service_steps"
+	// Match the current service and sandbox state atomically. Observation and
+	// project preparation can advance the lifecycle revision while these
+	// preconditions still hold. Fence any controller write already in flight.
+	filter := bson.M{
+		"_id": id, "owner_id": ownerID, "status": session.StateReady,
+		"lifecycle.schema_version": session.LifecycleSchemaVersion, "lifecycle.owner_generation": generation,
+		"lifecycle.pending_delete": nil, "lifecycle.delete": nil,
+		steps: bson.M{"$elemMatch": bson.M{"id": serviceID, "health": "degraded"}},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			steps + ".$.health": "recovering", "lifecycle.next_attempt_at": now, "updated_at": now,
+		},
+		"$unset": bson.M{steps + ".$.health_failures": "", "lifecycle.retry": ""},
+		"$inc":   bson.M{"lifecycle.revision": 1, "view_revision": 1},
+	}
+	var record session.Record
+	err := s.lifecycleCollection().FindOneAndUpdate(ctx, filter, update, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&record)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		err = s.lifecycleCollection().FindOne(ctx, bson.M{"_id": id, "owner_id": ownerID}, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return session.Record{}, session.ErrNotFound
+		}
+		if err == nil {
+			return session.Record{}, session.ErrInvalidInput
+		}
+	}
+	return record, err
 }
 
 func (s *Store) ClaimSessionLifecycle(ctx context.Context, id string, expectedRevision, generation int64, now time.Time) (session.Record, session.LifecycleWriteOutcome, error) {
