@@ -85,6 +85,10 @@ func (s *Service) publishClaudeRevision(ctx context.Context, owner string, c *cl
 }
 func applyClaudePublication(c *claudeConnection, err error) string {
 	if err == nil {
+		if c.PublishedRevision < c.tokenRevision() {
+			now := time.Now().UTC()
+			c.TokenPublishedAt = &now
+		}
 		c.PublishedRevision, c.PublicationFailure = c.Revision, ""
 		return "delivered"
 	}

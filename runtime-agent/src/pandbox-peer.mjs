@@ -1,12 +1,13 @@
 // pandbox-peer: the MCP stdio server that gives each pair agent one tool,
 // send_to_peer(text). The primary of a sandbox with the messenger gets two
-// more tools: list_sandboxes and send_to_sandbox. It never talks to
+// more tools: list_sandboxes and send_to_sandbox. The question tools come
+// from V1 with their descriptions and fields. It never talks to
 // another agent directly: it hands the request to runtime-agent over this
 // process generation's pair channel, and V1 decides, labels, limits and
 // delivers. Which tools it shows is V1's choice (PANDBOX_PEER_TOOLS), and
 // not the check: V1 checks the sending process and its role itself.
 import { createInterface } from 'node:readline';
-import { listSandboxes, peerSocketPath, sendFileToChat, sendPeerMessage, sendToSandbox, validChatFilePath } from './peer-channel.mjs';
+import { listSandboxes, peerSocketPath, sendFileToChat, sendPeerMessage, sendToSandbox, sendUserQuestion, USER_MERGE_REQUEST, USER_QUESTION_ASK, USER_QUESTION_CLOSE, validChatFilePath } from './peer-channel.mjs';
 
 export const PEER_TOOL = Object.freeze({
   name: 'send_to_peer',
@@ -47,8 +48,8 @@ export const SANDBOX_TOOL = Object.freeze({
 
 export const CHAT_FILE_TOOL = Object.freeze({
   name: 'send_file_to_chat',
-  description: 'Queue a workspace file as an attachment in the chat linked to this conversation. ' +
-    'Use this when the user asks you to send a file. An accepted request does not confirm delivery.',
+  description: 'Give the user a workspace file. It appears in the web conversation and is queued as an attachment for the connected chat, if there is one. ' +
+    'Use this when the user asks you to send or show a file. An accepted request does not confirm delivery to the chat.',
   inputSchema: {
     type: 'object',
     properties: { path: { type: 'string', description: 'A file path relative to /workspace, for example repo/report.pdf.' } },
@@ -57,13 +58,25 @@ export const CHAT_FILE_TOOL = Object.freeze({
   },
 });
 
+const QUESTION_REQUESTS = new Map([['ask_user', USER_QUESTION_ASK], ['close_question', USER_QUESTION_CLOSE], ['request_merge', USER_MERGE_REQUEST]]);
+
+// PANDBOX_QUESTION_TOOLS holds the question tools as V1 defines them, so
+// their fields can change without a new sandbox image. Anything unreadable
+// gives no question tools and leaves the others as they are.
+export function questionTools(environment) {
+  let tools;
+  try { tools = JSON.parse(environment.PANDBOX_QUESTION_TOOLS ?? '[]'); } catch { return []; }
+  const valid = tool => QUESTION_REQUESTS.has(tool?.name) && typeof tool.description === 'string' && tool.inputSchema?.type === 'object';
+  return Array.isArray(tools) && tools.every(valid) ? tools : [];
+}
+
 // PANDBOX_PEER_TOOLS names the tool groups V1 gave this process: `peer`
 // (send_to_peer), `sandboxes` (the messenger's two), and `chat_files`. Absent means a pair
 // process as before the messenger: send_to_peer only.
 export function toolsOf(environment) {
   const groups = (environment.PANDBOX_PEER_TOOLS ?? 'peer').split(',').map(group => group.trim());
   return [...(groups.includes('peer') ? [PEER_TOOL] : []), ...(groups.includes('sandboxes') ? [LIST_TOOL, SANDBOX_TOOL] : []),
-    ...(groups.includes('chat_files') ? [CHAT_FILE_TOOL] : [])];
+    ...(groups.includes('chat_files') ? [CHAT_FILE_TOOL] : []), ...questionTools(environment)];
 }
 
 // sandboxLines renders the bounded list V1 answered, one sandbox per line.
@@ -79,7 +92,7 @@ function sandboxLines(sandboxes) {
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
-export function createPeerServer({ key, socket, send = sendPeerMessage, list = listSandboxes, sendSandbox = sendToSandbox, sendFile = sendFileToChat, tools = [PEER_TOOL], write }) {
+export function createPeerServer({ key, socket, send = sendPeerMessage, list = listSandboxes, sendSandbox = sendToSandbox, sendFile = sendFileToChat, sendQuestion = sendUserQuestion, tools = [PEER_TOOL], write }) {
   const result = (id, value) => write({ jsonrpc: '2.0', id, result: value });
   const failure = (id, code, message) => write({ jsonrpc: '2.0', id, error: { code, message } });
   const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], isError });
@@ -130,11 +143,20 @@ export function createPeerServer({ key, socket, send = sendPeerMessage, list = l
         }
         if (!key || !socket) return result(id, text('send_file_to_chat refused: this agent has no Pandbox channel.', true));
         const reply = await sendFile(socket, key, args.path);
-        if (reply?.ok) return result(id, text(`Accepted by V1 for delivery${reply.message_id ? ` as export ${reply.message_id}` : ''}.`));
+        if (reply?.ok) return result(id, text(`Accepted by V1 for delivery${reply.message_id ? ` as export ${reply.message_id}` : ''}.${reply.message ? ` ${reply.message}` : ''}`));
         if (unanswered(reply) || reply?.code === 'unconfirmed') {
           return result(id, text('send_file_to_chat is unconfirmed. Do not send the file again unless a duplicate is acceptable.', true));
         }
         return result(id, refused(CHAT_FILE_TOOL.name, reply));
+      }
+      if (QUESTION_REQUESTS.has(params.name)) {
+        const args = params.arguments ?? {};
+        if (typeof args !== 'object' || Array.isArray(args)) return result(id, text(`${params.name} refused: the arguments must be an object.`, true));
+        if (!key || !socket) return result(id, text(`${params.name} refused: this agent has no Pandbox channel.`, true));
+        const reply = await sendQuestion(socket, key, QUESTION_REQUESTS.get(params.name), args);
+        if (reply?.ok) return result(id, text(reply.message ?? 'Accepted by V1.'));
+        if (unanswered(reply)) return result(id, text(`${params.name} is unconfirmed (${reply.code}): V1 did not answer, so the request may have been applied. Do not repeat it unless a duplicate is acceptable.`, true));
+        return result(id, refused(params.name, reply));
       }
       const body = params?.arguments?.text;
       if (typeof body !== 'string' || body.trim() === '') return result(id, text('send_to_peer refused: text must be a non-empty string.', true));

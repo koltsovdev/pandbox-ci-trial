@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "too_many_streams",
+      "message": "This device has too many open event streams"
+    }
+  },
+  "status": 429
+}

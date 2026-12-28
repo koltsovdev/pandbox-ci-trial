@@ -106,6 +106,7 @@ type Snapshot struct {
 	RuntimeIncarnations       int              `json:"runtime_incarnations"`
 	AuditEventsTotal          uint64           `json:"audit_events_total"`
 	DuplicateAuditEventsTotal uint64           `json:"duplicate_audit_events_total"`
+	TelemetryShedTotal        uint64           `json:"telemetry_shed_total"`
 	AuditReplayGapsTotal      uint64           `json:"audit_replay_gaps_total"`
 	RuntimeCollectionFailures uint64           `json:"runtime_collection_failures_total"`
 	Lifecycle                 LifecycleMetrics `json:"lifecycle"`
@@ -135,6 +136,9 @@ type Recorder struct {
 	auditEvents        uint64
 	duplicateEvents    uint64
 	auditReplayGaps    uint64
+	telemetryShed      uint64
+	pendingTelemetry   telemetryLoss
+	nextTelemetryGap   time.Time
 	collectionFailures uint64
 	lifecycle          LifecycleMetrics
 }
@@ -233,6 +237,71 @@ func (r *Recorder) RecordAgentDurable(event Event) (bool, error) {
 	r.auditEvents++
 	r.mu.Unlock()
 	return true, nil
+}
+
+type telemetryLoss struct {
+	count       int64
+	first, last time.Time
+}
+
+// Advance the cursor for suppressed telemetry so a repeated page cannot
+// re-export it or charge the same budget drop twice.
+func (r *Recorder) skipTelemetry(event Event, admission telemetryAdmission) {
+	incarnation := clean(event.RuntimeIncarnation)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if incarnation == "" || event.Sequence <= r.latestSequence[incarnation] {
+		return
+	}
+	r.latestSequence[incarnation] = event.Sequence
+	if admission == telemetryBudgetShed {
+		r.telemetryShed++
+		if !event.periodicRetentionGap() {
+			r.pendingTelemetry.add(event)
+		}
+	}
+}
+
+func (event Event) periodicRetentionGap() bool {
+	return event.Action == "diagnostic_delivery_gap" && event.Reason == "local_capacity" &&
+		event.Liveness != nil && event.Liveness.DroppedCount > 0 &&
+		event.Liveness.DroppedCount == event.Liveness.DroppedPeriodicCount
+}
+
+func (loss *telemetryLoss) add(event Event) {
+	loss.count++
+	at := event.OccurredAt
+	if event.Liveness != nil && event.Liveness.CapturedAt != nil {
+		at = *event.Liveness.CapturedAt
+	}
+	if loss.first.IsZero() || at.Before(loss.first) {
+		loss.first = at
+	}
+	if at.After(loss.last) {
+		loss.last = at
+	}
+}
+
+func (r *Recorder) reportTelemetryLoss(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	loss := r.pendingTelemetry
+	if loss.count == 0 || now.Before(r.nextTelemetryGap) {
+		return
+	}
+	r.nextTelemetryGap = now.Add(diagnosticBudgetInterval)
+	event := r.normalize(Event{
+		Action: "diagnostic_delivery_gap", ResourceType: "manager", OccurredAt: now,
+		Reason: "manager_admission", Outcome: "dropped",
+		Liveness: &LivenessEvidence{
+			Authority: "trusted_manager", DroppedCount: loss.count, DroppedPeriodicCount: loss.count,
+			UncoveredInterval: "bounded", UncoveredFrom: &loss.first, UncoveredUntil: &loss.last,
+		},
+	})
+	if r.log(event) == nil {
+		r.pendingTelemetry = telemetryLoss{}
+		r.auditEvents++
+	}
 }
 
 func (r *Recorder) LastSequence(incarnation string) uint64 {
@@ -335,6 +404,7 @@ func (r *Recorder) Snapshot() Snapshot {
 	result.AuditEventsTotal = r.auditEvents
 	result.DuplicateAuditEventsTotal = r.duplicateEvents
 	result.AuditReplayGapsTotal = r.auditReplayGaps
+	result.TelemetryShedTotal = r.telemetryShed
 	result.RuntimeCollectionFailures = r.collectionFailures
 	result.Lifecycle = r.lifecycle
 	for _, metrics := range r.runtimes {
