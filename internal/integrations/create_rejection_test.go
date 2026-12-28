@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/credentials"
@@ -67,7 +68,9 @@ func TestCanceledRetryCannotDischargeEarlierAmbiguousCreate(t *testing.T) {
 	for _, outcome := range []appRuntime.ProvisioningOutcome{appRuntime.OutcomeNotDispatched, appRuntime.OutcomeRejected, appRuntime.OutcomePermanentFailure} {
 		for _, withError := range []bool{false, true} {
 			t.Run(string(outcome)+map[bool]string{false: "/result", true: "/error"}[withError], func(t *testing.T) {
-				assertAmbiguousCreateRetained(t, outcome, withError)
+				synctest.Test(t, func(t *testing.T) {
+					assertAmbiguousCreateRetained(t, outcome, withError)
+				})
 			})
 		}
 	}

@@ -34,6 +34,10 @@ func TestBrowserTrafficStatsAcceptTheBoundedDetailAllowlist(t *testing.T) {
 		return w.Code
 	}
 	detail := map[string]int64{"bytes_resource_upsert": 300, "bytes_heartbeat": 40, "bytes_snapshot": 900, "frames_kind_terminal": 2, "bytes_kind_terminal": 250, "bytes_kind_pid_sample": 50, "diagnostics_sent": 4, "diagnostics_dropped": 1}
+	detail["frames_statistics_snapshot"] = 3
+	detail["bytes_statistics_snapshot"] = 8192
+	detail["frames_statistics_error"] = 1
+	detail["bytes_statistics_error"] = 112
 	encoded, _ := json.Marshal(detail)
 	if code := send(string(encoded)); code != http.StatusNoContent {
 		t.Fatalf("allowlisted detail status=%d", code)
