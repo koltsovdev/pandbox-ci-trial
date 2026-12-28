@@ -64,14 +64,7 @@ func TestPartnerMessageWaitsForARestartingPeer(t *testing.T) {
 // partner messages that wait for it.
 func TestQueueLimitBoundsPartnerMessagesToARestartingPeer(t *testing.T) {
 	h, _ := restartingPeer(t)
-	h.setSettings(func(s *Settings) { s.QueueLimit, s.MessagesPerMinute = 1, 120 })
-	h.partnerMessage("r1", "first")
-	primary := h.executionOf(Primary)
-	h.executions.sendToPeer(primary, "r2", "second")
-	h.eventually("decided", func() bool { return len(h.executions.process(primary).replies) == 2 })
-	if got := h.executions.process(primary).replies[1]; got.OK || got.Code != "queue_full" {
-		t.Fatalf("second message to a restarting peer = %+v", got)
-	}
+	assertBurstDecisions(t, h.sendBurst(Primary, messageQueueLimit+1), messageQueueLimit, "queue_full")
 }
 
 // A partner message accepted while the recipient

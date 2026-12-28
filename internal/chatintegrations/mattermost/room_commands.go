@@ -240,9 +240,14 @@ func (w *worker) closeRoom(r *room, target commandTarget, current conversation.C
 	key := w.key("close", target.post.ID)
 	var op terminal.CloseOperation
 	w.repeatPriorityCommand(r, target, func(ctx context.Context) bool {
-		next, err := w.roomClose().Begin(ctx, current.SessionID, key)
+		next, err := w.roomClose().BeginAuthorized(ctx, current.SessionID, key, func(ctx context.Context) error {
+			return w.checkCommandTarget(ctx, r, target)
+		})
 		if err == nil {
 			op = next
+			return true
+		}
+		if errors.Is(err, errRoomAccessDenied) {
 			return true
 		}
 		if notice := closeRequestRefusal(err); notice != "" {

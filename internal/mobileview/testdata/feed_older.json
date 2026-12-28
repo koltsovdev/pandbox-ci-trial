@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "floor": 3800,
+  "through": 4310,
+  "range": {
+    "from_seq": 3801,
+    "through_seq": 4200
+  },
+  "items": [
+    {
+      "id": "e:3805",
+      "origin_seq": 3805,
+      "rev": 3805,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-13",
+      "at": "2026-12-02T12:01:01Z",
+      "updated_at": "2026-12-02T12:01:01Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "completed",
+      "data": {
+        "name": "Bash",
+        "input_preview": "{\"command\":\"go test ./...\"}",
+        "output_preview": "ok  \texample.com/app\t1.204s",
+        "exit_code": 0,
+        "duration_ms": 1204,
+        "started_at": "2026-12-02T12:11:00Z",
+        "completed_at": "2026-12-02T12:11:01Z"
+      },
+      "fallback_text": "Tool call",
+      "incomplete": {
+        "reason_code": "unpaired_result"
+      }
+    },
+    {
+      "id": "e:3810",
+      "origin_seq": 3810,
+      "rev": 3810,
+      "kind": "plan",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-13",
+      "at": "2026-12-02T12:01:30Z",
+      "updated_at": "2026-12-02T12:01:30Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "plan_key": {
+          "role": "primary",
+          "generation": 1,
+          "turn_id": "turn-13"
+        },
+        "items": [
+          {
+            "text": "Bisect the failing commit",
+            "status": "in_progress"
+          }
+        ]
+      },
+      "fallback_text": "Plan",
+      "incomplete": {
+        "reason_code": "turn_start_missing"
+      }
+    },
+    {
+      "id": "e:3950",
+      "origin_seq": 3950,
+      "rev": 3950,
+      "kind": "turn_outcome",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-14",
+      "at": "2026-12-02T12:03:00Z",
+      "updated_at": "2026-12-02T12:03:00Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "state": "completed",
+      "data": {
+        "status": "completed",
+        "duration_ms": 60000,
+        "started_at": "2026-12-02T12:02:00Z",
+        "completed_at": "2026-12-02T12:03:00Z",
+        "model": "claude-opus-5-5",
+        "effort": "high"
+      },
+      "fallback_text": "Turn done"
+    },
+    {
+      "id": "m:msg-3990",
+      "origin_seq": 3990,
+      "rev": 3992,
+      "kind": "sandbox_message",
+      "at": "2026-12-02T12:04:00Z",
+      "updated_at": "2026-12-02T12:04:10Z",
+      "visibility": {
+        "all_of": [
+          "peers"
+        ]
+      },
+      "state": "delivered",
+      "data": {
+        "direction": "received",
+        "sandbox": "Indigo",
+        "agent": "codex",
+        "message_id": "msg-3990",
+        "text": "The API change is merged; rebase when you can."
+      },
+      "fallback_text": "Message from another sandbox"
+    },
+    {
+      "id": "t:4120",
+      "origin_seq": 4120,
+      "rev": 4120,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-15",
+      "at": "2026-12-02T12:07:00Z",
+      "updated_at": "2026-12-02T12:07:00Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "open",
+      "data": {
+        "name": "Bash",
+        "input_preview": "{\"command\":\"npm run dev\",\"run_in_background\":true}",
+        "started_at": "2026-12-02T12:07:00Z"
+      },
+      "liveness": {
+        "state": "unknown",
+        "reason_code": "not_listed",
+        "checked_through": 4310
+      },
+      "fallback_text": "Tool call"
+    },
+    {
+      "id": "t:4150",
+      "origin_seq": 4150,
+      "rev": 4199,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-16",
+      "at": "2026-12-02T12:08:00Z",
+      "updated_at": "2026-12-02T12:09:00Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "ended",
+      "data": {
+        "name": "Bash",
+        "input_preview": "{\"command\":\"make lint\"}",
+        "started_at": "2026-12-02T12:08:00Z",
+        "ended_reason": "turn_completed"
+      },
+      "fallback_text": "Tool call"
+    }
+  ]
+}

@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { PassThrough } from 'node:stream';
 import net from 'node:net';
-import { boundedSandboxes, listSandboxes, openPeerChannel, peerSocketPath, sendFileToChat, sendPeerMessage, sendToSandbox, PEER_MAX_REQUEST_BYTES, PEER_MAX_SANDBOXES } from '../src/peer-channel.mjs';
-import { CHAT_FILE_TOOL, createPeerServer, inFlightRequests, LIST_TOOL, main, PEER_TOOL, SANDBOX_TOOL, toolsOf } from '../src/pandbox-peer.mjs';
+import { boundedSandboxes, listSandboxes, openPeerChannel, peerSocketPath, sendFileToChat, sendPeerMessage, sendToSandbox, sendUserQuestion, PEER_MAX_REQUEST_BYTES, PEER_MAX_SANDBOXES } from '../src/peer-channel.mjs';
+import { CHAT_FILE_TOOL, createPeerServer, inFlightRequests, LIST_TOOL, main, PEER_TOOL, questionTools, SANDBOX_TOOL, toolsOf } from '../src/pandbox-peer.mjs';
 
 const key = 'a'.repeat(32);
 
@@ -374,7 +374,7 @@ test('the independent chat_files MCP group sends only a path through the authent
   const seen = [];
   const { path } = await channel(t, request => {
     seen.push(request);
-    return { ok: true, message_id: 'export-1' };
+    return { ok: true, message_id: 'export-1', ...(request.path === 'repo/web.png' ? { message: 'Web only.' } : {}) };
   });
   const tools = toolsOf({ PANDBOX_PEER_TOOLS: 'chat_files' });
   assert.deepEqual(tools, [CHAT_FILE_TOOL]);
@@ -386,6 +386,8 @@ test('the independent chat_files MCP group sends only a path through the authent
   await call({ path: 'repo/test results.txt' });
   assert.deepEqual(seen, [{ kind: 'chat.file.request', path: 'repo/test results.txt' }]);
   assert.equal(replies.pop().result.content[0].text, 'Accepted by V1 for delivery as export export-1.');
+  await call({ path: 'repo/web.png' });
+  assert.equal(replies.pop().result.content[0].text, 'Accepted by V1 for delivery as export export-1. Web only.');
   for (const args of [{ path: 'repo/file', session_id: 'other' }, { path: '../file' }, { path: 'repo//file' }, { path: '/workspace/file' }, { path: 9 }]) {
     await call(args);
     assert.equal(replies.pop().result.isError, true);
@@ -393,5 +395,56 @@ test('the independent chat_files MCP group sends only a path through the authent
   const rejected = await raw(path, { key, type: 'chat.file.request', path: 'repo/file', channel_id: 'other' });
   assert.equal(rejected.code, 'invalid_request');
   assert.equal((await sendFileToChat(path, 'b'.repeat(32), 'repo/file')).code, 'stale_process');
-  assert.equal(seen.length, 1);
+  assert.equal(seen.length, 2);
+});
+
+const QUESTION_TOOLS = [
+  { name: 'ask_user', description: 'Ask.', inputSchema: { type: 'object', properties: { any: { type: 'string' } }, required: ['any'] } },
+  { name: 'close_question', description: 'Close.', inputSchema: { type: 'object' } },
+  { name: 'request_merge', description: 'Merge.', inputSchema: { type: 'object' } },
+];
+
+test('the question tools are shown exactly as V1 defines them', () => {
+  const environment = { PANDBOX_PEER_TOOLS: '', PANDBOX_QUESTION_TOOLS: JSON.stringify(QUESTION_TOOLS) };
+  assert.deepEqual(toolsOf(environment), QUESTION_TOOLS);
+  assert.deepEqual(toolsOf({ ...environment, PANDBOX_PEER_TOOLS: 'chat_files' }), [CHAT_FILE_TOOL, ...QUESTION_TOOLS]);
+  for (const broken of [undefined, '', '{', 'null', '{}', '[null]', '[{"name":"ask_user"}]', '[{"name":"send_to_peer","description":"x","inputSchema":{"type":"object"}}]']) {
+    assert.deepEqual(questionTools({ PANDBOX_QUESTION_TOOLS: broken }), [], `${broken}`);
+    assert.deepEqual(toolsOf({ PANDBOX_PEER_TOOLS: 'chat_files', PANDBOX_QUESTION_TOOLS: broken }), [CHAT_FILE_TOOL], `${broken}`);
+  }
+});
+
+test('the question tools pass their arguments to V1 without reading them', async t => {
+  const seen = [];
+  let answer = { ok: true, message: 'Question #17 is open.' };
+  const { path } = await channel(t, request => { seen.push(request); return answer; });
+  const replies = [];
+  const handle = createPeerServer({ key, socket: path, tools: QUESTION_TOOLS, write: value => replies.push(value) });
+  const call = async (name, args) => {
+    await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return replies.pop().result;
+  };
+  const args = { question: 'Which?', unknown: [1, { deep: null }] };
+  assert.deepEqual(await call('ask_user', args), { content: [{ type: 'text', text: 'Question #17 is open.' }], isError: false });
+  answer = { ok: false, code: 'invalid_question', message: 'question is required.' };
+  assert.deepEqual(await call('ask_user', undefined), { content: [{ type: 'text', text: 'ask_user refused (invalid_question): question is required.' }], isError: true });
+  answer = { ok: true, message: 'Question #17 is closed.' };
+  assert.equal((await call('close_question', { id: 17 })).isError, false);
+  assert.equal((await call('request_merge', { url: 'link' })).isError, false);
+  assert.deepEqual(seen, [{ kind: 'user.question.ask', arguments: args }, { kind: 'user.question.ask', arguments: {} }, { kind: 'user.question.close', arguments: { id: 17 } },
+    { kind: 'user.merge.request', arguments: { url: 'link' } }]);
+  assert.equal((await call('ask_user', ['x'])).isError, true);
+  assert.equal((await sendUserQuestion(path, 'b'.repeat(32), 'user.question.ask', {})).code, 'stale_process');
+  for (const request of [{ type: 'user.question.ask' }, { type: 'user.question.ask', arguments: [] }, { type: 'user.question.ask', arguments: {}, text: 'x' }]) {
+    assert.equal((await raw(path, { key, ...request })).code, 'invalid_request');
+  }
+  assert.equal(seen.length, 4);
+});
+
+test('an unanswered question call does not invite a duplicate', async () => {
+  const replies = [];
+  const handle = createPeerServer({ key, socket: '/s', tools: QUESTION_TOOLS, write: value => replies.push(value), sendQuestion: async () => ({ ok: false, code: 'timeout' }) });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_user', arguments: {} } });
+  assert.match(replies[0].result.content[0].text, /unconfirmed \(timeout\).*Do not repeat it/);
+  assert.equal(replies[0].result.isError, true);
 });
