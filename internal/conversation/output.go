@@ -26,7 +26,7 @@ const (
 // stalled: a row waits for a subagent link the store did not answer for;
 // the rows before it are applied, and the output is read again after
 // resume, the cursor.
-func (r *runner) output(role Role, generation int, executionID string, event execution.Event, file *chatFileAdmission) (stalled bool, resume uint64) {
+func (r *runner) output(role Role, generation int, executionID string, event execution.Event, admission *peerAdmission) (stalled bool, resume uint64) {
 	data, err := base64.StdEncoding.DecodeString(event.Data)
 	if err != nil {
 		return false, 0
@@ -66,7 +66,7 @@ func (r *runner) output(role Role, generation int, executionID string, event exe
 		// with its start record.
 		r.chunkBase, r.chunkGrowth = r.candidateSize(), 2*startRecordLimit
 	}
-	r.batch(func() { r.apply(role, generation, a, live, event, data, skipped, file) })
+	r.batch(func() { r.apply(role, generation, a, live, event, data, skipped, admission) })
 	if live.stalled {
 		live.stalled = false
 		return true, a.Cursor
@@ -76,7 +76,7 @@ func (r *runner) output(role Role, generation int, executionID string, event exe
 
 // apply reduces one output chunk into the conversation state; skipped is
 // how many leading bytes of a stdout chunk were applied before a restart.
-func (r *runner) apply(role Role, generation int, a *Participant, live *liveAgent, event execution.Event, data []byte, skipped int, file *chatFileAdmission) {
+func (r *runner) apply(role Role, generation int, a *Participant, live *liveAgent, event execution.Event, data []byte, skipped int, admission *peerAdmission) {
 	switch event.Stream {
 	case "stdout":
 		// Whole lines end at the chunk's last newline; a restart resumes
@@ -121,9 +121,12 @@ func (r *runner) apply(role Role, generation int, a *Participant, live *liveAgen
 		}
 	case "peer":
 		// Each reads only its own request types and ignores the others.
-		if file != nil {
-			r.admitChatFile(role, generation, event.Sequence, a, file)
-		} else {
+		switch {
+		case admission != nil && admission.file != nil:
+			r.admitChatFile(role, generation, event.Sequence, a, admission.file)
+		case admission != nil:
+			r.questionRequest(role, event.Sequence, admission.question)
+		default:
 			r.peerRequest(role, event.Sequence, data)
 			r.sandboxRequest(role, event.Sequence, data)
 		}
@@ -160,6 +163,7 @@ func eventsEstimate(kind string, observations []observation) int {
 	for _, o := range observations {
 		size += fullBytes(o)
 		switch o.kind {
+		case obsLimits: // publishes nothing
 		case obsTool:
 			size += event + authorBytes + toolInputLimit + nameLimit // a completion's recovered input
 		case obsText, obsReasoning, obsPlan, obsCompact:
