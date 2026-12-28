@@ -216,7 +216,7 @@ func historyCategory(name string) (category, at any) {
 	case ConversationEventsCollection:
 		return bson.M{"$switch": bson.M{"branches": bson.A{
 			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{conversation.EventUserInput, conversation.EventMessage, conversation.EventMessageEdited,
-				conversation.EventAgentNotice, conversation.EventAgentText}}}, "then": categoryMessages},
+				conversation.EventAgentNotice, conversation.EventAgentText, conversation.EventUserQuestion}}}, "then": categoryMessages},
 			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{conversation.EventAgentTool, conversation.EventAgentBackground}}}, "then": categoryTools},
 			bson.M{"case": bson.M{"$and": bson.A{bson.M{"$eq": bson.A{"$type", conversation.EventAgentSubagent}}, bson.M{"$eq": bson.A{"$data.kind", "tool"}}}},
 				"then": categoryTools},

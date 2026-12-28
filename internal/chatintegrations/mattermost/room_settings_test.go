@@ -31,6 +31,7 @@ type roomSettingsFixture struct {
 	ownerMember   atomic.Bool
 	botMember     atomic.Bool
 	memberError   atomic.Bool
+	accessReads   atomic.Int32
 	link          roomSettingsLinks
 	snapshot      conversation.Conversation
 	configs       []conversation.RecentConfiguration
@@ -39,6 +40,7 @@ type roomSettingsFixture struct {
 	repoError     error
 	repoErrors    map[string]error
 	historyErr    error
+	channelInput  post
 	repoGets      atomic.Int32
 	repoPages     map[int]repositories.Page
 	repoList      [][2]int
@@ -78,16 +80,26 @@ func (l *roomSettingsLinks) MattermostLink(ctx context.Context, instance, channe
 }
 
 func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Request) {
+	if req.Method == http.MethodGet && (req.URL.Path == "/api/v4/channels/channel" || strings.Contains(req.URL.Path, "/members/")) {
+		f.accessReads.Add(1)
+	}
 	reply := json.NewEncoder(out)
+	if f.channelInput.ID != "" && req.URL.Path == "/api/v4/posts/"+f.channelInput.ID && req.Method == http.MethodGet {
+		_ = reply.Encode(f.channelInput)
+		return
+	}
 	switch req.URL.Path {
 	case "/api/v4/channels/channel", "/api/v4/channels/other-channel":
 		_ = reply.Encode(channel{ID: strings.TrimPrefix(req.URL.Path, "/api/v4/channels/"), Type: "P"})
 	case "/api/v4/channels/channel/posts":
-		posts := channelPostList{}
-		if req.URL.Query().Get("after") == "" {
+		posts := channelPostList{Order: []string{}, Posts: map[string]post{}}
+		if req.URL.Query().Get("after") == "" && req.URL.Query().Get("before") == "" {
 			boundary := post{ID: "creation-boundary", ChannelID: "channel", UserID: "new-bot", CreateAt: 10}
 			posts.Order = []string{boundary.ID}
 			posts.Posts = map[string]post{boundary.ID: boundary}
+		} else if req.URL.Query().Get("after") == "creation-boundary" && f.channelInput.ID != "" {
+			posts.Order = []string{f.channelInput.ID}
+			posts.Posts[f.channelInput.ID] = f.channelInput
 		}
 		_ = reply.Encode(posts)
 	case "/api/v4/channels/channel/members/new-bot", "/api/v4/channels/other-channel/members/new-bot":
@@ -124,7 +136,8 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 			f.displayCard(p.Message, groups)
 		}
 		f.mu.Unlock()
-		_ = reply.Encode(post{ID: id})
+		p.ID, p.UserID = id, "new-bot"
+		_ = reply.Encode(p)
 	default:
 		id, controls := strings.CutPrefix(req.URL.Path, "/api/v4/posts/")
 		if controls && strings.HasPrefix(id, "controls-") && req.Method == http.MethodGet {
@@ -152,7 +165,7 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 			Message string
 			Props   struct{ Attachments []attachment }
 		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Props.Attachments) == 0 {
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			out.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -190,6 +203,10 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 
 func (f *roomSettingsFixture) displayCard(message string, groups []attachment) {
 	f.groups = groups
+	if len(groups) == 0 {
+		f.card = attachment{Text: message}
+		return
+	}
 	f.card = groups[0]
 	if message != controlPostText {
 		f.card.Text = message
@@ -401,7 +418,7 @@ func (f *roomSettingsFixture) seedRecent(t *testing.T) conversation.RecentConfig
 	t.Helper()
 	now := time.Now()
 	r := environment.Resolution{
-		ResolvedAt: now, ValidUntil: now.Add(time.Hour), Platform: "linux/arm64", BuildContract: "contract", BuildInputDigest: "lock",
+		ResolvedAt: now, ValidUntil: now.Add(time.Hour), Platform: "linux/arm64", BuildContract: environment.LegacyWorkspaceBuildContract, BuildInputDigest: "lock",
 		LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"},
 		Tools:      []environment.Tool{{ID: "codex", Version: "1", SourceIdentity: "npm:codex@1"}, {ID: "claude", Version: "1", SourceIdentity: "npm:claude@1"}},
 	}

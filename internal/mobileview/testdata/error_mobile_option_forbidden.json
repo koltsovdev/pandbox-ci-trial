@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "mobile_option_forbidden",
+      "message": "Messenger options are not available from the mobile app"
+    }
+  },
+  "status": 403
+}

@@ -27,7 +27,7 @@ func TestToolEventsStoreWhatTheCLISent(t *testing.T) {
 	codexItem := func(item map[string]any) string {
 		return marshal(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": thread, "turnId": "turn-1", "item": item}})
 	}
-	longInput, longOutput := strings.Repeat("é", 1_500), strings.Repeat("ж", 5_000)
+	longInput, longOutput := strings.Repeat("é", 1_500), strings.Repeat("ø", 5_000)
 	arguments := `{"command":"` + longInput + `","description":"d"}`
 	result := `{"content":[{"type":"text","text":"` + longOutput + `"}],"structuredContent":null}`
 	primary, peer := h.executionOf(Primary), h.executionOf(Peer)
@@ -112,7 +112,7 @@ func TestToolEventsStoreWhatTheCLISent(t *testing.T) {
 // The short view of agent.subagent serves only identities and labels, each
 // one cut like the other types' names; the stored event keeps them whole.
 func TestSubagentShortViewIsBounded(t *testing.T) {
-	long := strings.Repeat("ж", 3*nameLimit)
+	long := strings.Repeat("ø", 3*nameLimit)
 	data := map[string]any{"text": "subagent content"}
 	for _, key := range subagentViewFields {
 		data[key] = long

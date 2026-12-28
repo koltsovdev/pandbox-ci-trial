@@ -4,6 +4,8 @@
 Provider mocks are deliberate: real build/proxy/ownership are covered by Docker
 CI. These cases prove ordering, diagnostic and stdin contracts, not native support.
 """
+import atexit
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import select
 import shlex
 import subprocess
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 import sys
@@ -32,11 +35,16 @@ if 'compose' in a:
  with open(os.environ['TEST_DOCKER_LOG']+'.logging','a') as f:f.write(json.dumps({'addr':os.environ.get('GRAYLOG_ADDR'),'environment':os.environ.get('GRAYLOG_ENV'),'level':os.environ.get('PANDBOX_LOG_LEVEL')})+'\n')
 with open(os.environ['TEST_DOCKER_LOG'],'a') as f:f.write(json.dumps(a)+'\n')
 if a[:1]==['--context']:a=a[2:]
+if any(value.startswith('moby/buildkit') for value in a):
+ print('fixture BuildKit image is unavailable',file=sys.stderr)
+ sys.exit(1)
 engine='fixture-engine'
 image='sha256:'+'4'*64
 revision=os.environ.get('TEST_SOURCE_SHA','1'*40)
 runtime=Path(os.environ['TEST_DOCKER_LOG']+'.runtime')
 owner=Path(os.environ['TEST_DOCKER_LOG']+'.owner')
+# Services of an earlier installation as {service: [container, "running restarting paused"]}.
+owners=json.loads(os.environ.get('TEST_OWNERS','{}'))
 def container(service):
  e=json.loads(runtime.read_text());state=e['PANDBOX_STATE_DIR'];meta=json.loads((Path(state)/'installation.json').read_text())
  labels={'io.pandbox.install.managed':'true','io.pandbox.install.project':meta['project_name'],'io.pandbox.install.state':state,'io.pandbox.install.attempt':meta['install_attempt_id'],'com.docker.compose.service':service}
@@ -61,7 +69,7 @@ elif a[:2]==['context','inspect']:print('unix:///var/run/docker.sock')
 elif a[:1]==['version']:print('28.5.0')
 elif a[:1]==['info']:
  if '--format' in a:
-  t=a[-1]; print({'{{.ID}}':engine,'{{.CgroupVersion}}':'2','{{.OSType}}':'linux','{{.Architecture}}':'amd64','{{json .}}':json.dumps(dict(ID=engine,OSType='linux',Architecture='amd64'))}.get(t,''))
+  t=a[-1]; print({'{{.OperatingSystem}}':'Docker Desktop','{{.ID}}':engine,'{{.CgroupVersion}}':'2','{{.OSType}}':'linux','{{.Architecture}}':'amd64','{{json .}}':json.dumps(dict(ID=engine,OSType='linux',Architecture='amd64',CgroupDriver='systemd' if os.environ.get('TEST_SYSTEMD') else 'cgroupfs',CgroupVersion='2',NCPU=int(os.environ.get('TEST_NCPU','8')),MemTotal=16<<30))}.get(t,''))
 elif a[:2] in [['network','ls'],['volume','ls']] or a[:1]==['ps']:
  if a[:1]==['ps'] and os.environ.get('TEST_FOREIGN_PROJECT'):print('foreign-container')
  elif 'label=com.docker.compose.service=public-gateway' in a:
@@ -81,25 +89,37 @@ elif a[:2]==['image','inspect']:
   print({'{{.Id}}':image,'{{.Os}}/{{.Architecture}}':os.environ.get('TEST_IMAGE_PLATFORM','linux/amd64'),'{{index .Config.Labels "org.opencontainers.image.revision"}}':image_revision,'{{index .Config.Labels "io.pandbox.dependencies.base"}}':os.environ.get('TEST_PREREQUISITE_IDENTITY','example.invalid/sandbox_prerequisites@sha256:'+'2'*64)}.get(t,''))
  else:
   print(json.dumps([dict(Id=image,Config=dict(Labels={'io.pandbox.install.defaults':'v1'},Env=['PANDBOX_LISTEN_ADDR=0.0.0.0:8080','PANDBOX_WEB_DIR=/app/web']))]))
-elif a[:2]==['image','rm'] or a[:1] in [['tag'],['pull']]:pass
+elif a[:2]==['image','rm'] or a[:1] in [['tag'],['pull'],['start']]:pass
 elif a[0]=='build' and 'TEST_SOURCE_SHA' in os.environ:
  assert (Path(a[-1])/'deploy/install.sh').is_file(), 'build context is missing the archived installer'
+elif a[:1]==['inspect'] and a[a.index('--format')+1]=='{{.State.Running}} {{.State.Restarting}} {{.State.Paused}}':
+ print({value[0]:value[1] for value in owners.values()}[a[-1]])
 elif a[:1]==['inspect']:
  t=a[a.index('--format')+1]
  print({'{{.State.Running}}':'false','{{.State.Health.Status}}':'healthy','{{.Image}}':image}.get(t,''))
 elif a==['exec','--user','65532:65532','fixture-container','/usr/local/bin/pandbox-tool-worker','environment-probe','check']:
  assert not os.isatty(0) and os.read(0,1)==b'', 'worker confirmation check inherited stdin'
+ clock=Path(os.environ['TEST_DOCKER_LOG']+'.clock')
+ if os.environ.get('TEST_CLOCK_BEFORE_RECONCILE') and not clock.exists():clock.write_text(os.environ['TEST_CLOCK_BEFORE_RECONCILE'])
 elif a[:1]==['compose']:
  c=a[1:]
- if 'up' in c:runtime.write_text(json.dumps(dict(os.environ)))
+ if 'up' in c:
+  runtime.write_text(json.dumps(dict(os.environ)))
+  if 'tool-worker' in c and os.environ.get('TEST_DESKTOP'):
+   overlay, = [Path(value) for flag,value in zip(c,c[1:]) if flag=='--file' and not value.endswith('/compose.yaml')]
+   Path(os.environ['TEST_DOCKER_LOG']+'.overlay').write_text(overlay.read_text())
  if 'run' in c or 'exec' in c:
   assert '-T' in c and '--interactive=false' in c, 'machine helper has interactive arguments'
   assert not os.isatty(0), 'machine helper inherited PTY stdin'
   assert os.read(0,1)==b'', 'machine helper consumed user input'
  if 'run' in c:
-  if 'local-artifact' in c:
-   verb=c[c.index('local-artifact')+1]
-   if verb!='cleanup': print(json.dumps({'status':'ready','local_image':{'engine_id':engine,'image_id':image,'platform':'linux/amd64'}}))
+  if '--entrypoint' in c and 'tool-worker' in c:
+   assert c[c.index('--entrypoint')+1]=='docker'
+   if 'info' in c:
+    print(os.environ.get('TEST_WORKER_ENGINE',engine))
+   else:
+    assert 'inspect' in c
+    print(image+' '+os.environ.get('TEST_WORKER_PLATFORM','linux/amd64'))
   elif 'bootstrap-status' in c:
    generation=int(owner.read_text()) if owner.exists() else 0
    state=('password_setup_required' if generation else '') if os.environ.get('TEST_PUBLIC_INSTALL') else 'active'
@@ -107,18 +127,69 @@ elif a[:1]==['compose']:
   elif 'bootstrap' in c:
    owner.write_text('1')
    print('{"bootstrap_generation":1,"temporary_password":"fixture-intermediate-handoff"}')
-  elif 'verify-local-image' in c: print(json.dumps({'engine_id':engine,'image_id':image,'platform':'linux/amd64'}))
+  elif 'runtime' in c and 'verify' in c: print(json.dumps({'status':'ready','local_image':{'engine_id':os.environ.get('TEST_MANAGER_ENGINE',engine),'image_id':image,'platform':'linux/amd64'}}))
  elif 'ps' in c:
   if '-a' not in c:print('fixture-container')
+  elif c[-1] in owners:print(owners[c[-1]][0])
+ elif 'stop' in c:
+  if os.environ.get('TEST_CLOCK_AT_STOP'):Path(os.environ['TEST_DOCKER_LOG']+'.at').write_text(os.environ['TEST_CLOCK_AT_STOP'])
+  if os.environ.get('TEST_INTERRUPT_ON_STOP'):
+   import signal
+   os.kill(os.getsid(0),signal.SIGTERM)
+  if os.environ.get('TEST_OCCUPY_ON_STOP'):
+   for events in Path(os.environ['TEST_SYSTEMD'],'cgroups').glob('*/cgroup.events'):events.write_text('populated 1\n')
  elif 'exec' in c:
-  if 'version' in c:print(json.dumps({'revision':revision},separators=(',',':')))
-  elif 'reconcile' in c:print('Default profile ready at revision 1')
+  if 'bootstrap-status' in c and os.environ.get('TEST_CLOCK_AT_CONFIRM'):Path(os.environ['TEST_DOCKER_LOG']+'.at').write_text(os.environ['TEST_CLOCK_AT_CONFIRM'])
+  if 'bootstrap-status' in c:print(json.dumps({'setup_state':'active','installation_id':os.environ.get('TEST_RUNNING_INSTALLATION','a'*32)}))
+  elif 'version' in c:print(json.dumps({'revision':revision},separators=(',',':')))
+  elif 'reconcile' in c or '--require-admitted' in c:
+   if os.environ.get('TEST_CLOCK_AFTER_RECONCILE'):Path(os.environ['TEST_DOCKER_LOG']+'.clock').write_text(os.environ['TEST_CLOCK_AFTER_RECONCILE'])
+   if os.environ.get('TEST_RECONCILE_SILENT'):sys.exit(0)
+   if os.environ.get('TEST_RECONCILE_FAILURE'):
+    print('Default preparation failed: '+os.environ['TEST_RECONCILE_FAILURE'],file=sys.stderr)
+    print('{"level":"ERROR","msg":"command failed","error":"default environment preparation failed: '+os.environ['TEST_RECONCILE_FAILURE']+'"}',file=sys.stderr)
+    sys.exit(1)
+   if os.environ.get('TEST_RECONCILE_OBSERVATION'):
+    print(os.environ['TEST_RECONCILE_OBSERVATION'],file=sys.stderr)
+    print('details: retry_wait at resolving_versions; source mise versions; attempt 6',file=sys.stderr)
+    print('{"level":"ERROR","msg":"command failed","error":"wait for default profile: context deadline exceeded"}',file=sys.stderr)
+    sys.exit(1)
+   print('Default admits sandboxes on release '+'d'*64+'.' if '--require-admitted' in c else 'Default profile ready at revision 1')
   elif 'bootstrap-reissue' in c:
    assert owner.read_text() == '1' and c[c.index('--expected-generation')+1] == '1'
    owner.write_text('2')
    print('{"bootstrap_generation":2,"temporary_password":"fixture-final-handoff","expires_at":"2099-01-02T03:04:05Z"}')
-  elif 'status' in c:print('{"status":"ready"}')
+  elif 'status' in c:print(os.environ.get('TEST_TOOLS_STATUS','{"status":"ready"}'))
+ elif 'logs' in c:print(os.environ.get('TEST_WORKER_LOG',''))
 else:print('unexpected fixture operation',a,file=sys.stderr);sys.exit(99)
+'''
+
+# systemctl over $TEST_SYSTEMD/units and $TEST_SYSTEMD/cgroups. Enabling a
+# unit applies its limits to an empty cgroup; every call is recorded.
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+a=sys.argv[1:]
+root=Path(os.environ['TEST_SYSTEMD'])
+with open(root/'calls.jsonl','a') as f:f.write(json.dumps(a)+'\n')
+state=root/'enabled.json'
+enabled=json.loads(state.read_text()) if state.exists() else []
+if a[0]=='list-unit-files':pass
+elif a[0]=='show':
+ name,prop=a[1],a[2].split('=',1)[1]
+ print({'ControlGroup':'/'+name if (root/'cgroups'/name).exists() else '','UnitFileState':'enabled' if name in enabled else 'disabled','NeedDaemonReload':'no'}[prop])
+elif a[0]=='daemon-reload':pass
+elif a[:2]==['enable','--now']:
+ name=a[2]
+ value=dict(line.split('=',1) for line in (root/'units'/name).read_text().splitlines() if '=' in line)
+ group=root/'cgroups'/name
+ group.mkdir(parents=True,exist_ok=True)
+ if not (group/'cgroup.events').exists():(group/'cgroup.events').write_text('populated 0\n')
+ (group/'cpu.max').write_text('%d 100000\n'%(int(value['CPUQuota'].rstrip('%'))*1000))
+ (group/'memory.max').write_text(value['MemoryMax']+'\n')
+ (group/'memory.swap.max').write_text('0\n')
+ state.write_text(json.dumps(sorted(set(enabled)|{name})))
+else:sys.exit(1)
 '''
 
 
@@ -159,6 +230,10 @@ def owned_process_handles(parent):
             if handle is not None:
                 os.close(handle)
     return handles
+
+
+def default_wait(operation):
+    return 'reconcile' in operation or '--require-admitted' in operation
 
 
 def run_bounded(command, *, env, timeout=60, **kwargs):
@@ -213,6 +288,10 @@ def run_bounded(command, *, env, timeout=60, **kwargs):
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
+# Each worker thread keeps its own clean systemd installation.
+WORKER = threading.local()
+
+
 class InstallerBoundaries(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='pandbox-install-contract-')
@@ -246,6 +325,316 @@ class InstallerBoundaries(unittest.TestCase):
     def mutations(self):
         return [a for a in map(json.loads,self.log.read_text().splitlines()) if any(x in a for x in ('create','pull','tag','run','up','stop','rm'))]
 
+    def refresh_assets_digest(self):
+        digest = subprocess.check_output(['bash', '-c',
+            '. "$1/deploy/release-assets.sh"; pandbox_release_assets_digest "$1"', 'bash', str(self.module)], text=True).strip()
+        self.prepared.write_text(self.prepared.read_text().split('assets_digest=')[0] + 'assets_digest=' + digest + '\n')
+
+    def observe_desktop_cpus(self):
+        # Keep Linux host primitives while exercising the installer's Darwin
+        # dispatch, including the call to the shipped CPU helper.
+        adapter = self.module / 'deploy/host-adapter.sh'
+        adapter.write_text(adapter.read_text().replace('$INSTALL_HOST', 'Linux') + '\nINSTALL_HOST=Darwin\n')
+        observer = self.module / 'deploy/desktop_cpu.py'
+        observation = """
+import os
+sys.platform = 'darwin'
+def read_cores(args, **kwargs):
+    assert args == ['/usr/sbin/sysctl', '-n', 'hw.physicalcpu']
+    return os.environ['TEST_DESKTOP']
+subprocess.check_output = read_cores
+"""
+        observer.write_text(observer.read_text().replace('if __name__', observation + '\nif __name__'))
+        self.env['TEST_DESKTOP'] = '8'
+
+    def compose_files(self, operation):
+        return [value for flag, value in zip(operation, operation[1:]) if flag == '--file']
+
+    def test_managed_gateway_starts_with_the_same_runtime_overlay(self):
+        # The private release appends the gateway. It waits for a healthy
+        # Manager, so its start reconciles the Manager with the same files.
+        spec = importlib.util.spec_from_file_location('private_release', ROOT.parent / 'ci/pandbox/private_release.py')
+        private_release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(private_release)
+        compose = self.module / 'deploy/compose.yaml'
+        compose.write_text(private_release.private_compose(compose.read_text()))
+        config = json.loads(self.config.read_text())
+        config.update(tls_mode='managed', public_url='https://example.invalid')
+        self.config.write_text(json.dumps(config))
+        (self.bin / 'getent').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin / 'getent').chmod(0o755)
+        for overlay in (False, True):
+            with self.subTest(overlay=overlay):
+                if overlay:
+                    self.observe_desktop_cpus()
+                    # A separate fresh installation: no state and no fixture containers.
+                    shutil.rmtree(self.state)
+                    for recorded in self.root.glob(self.log.name + '*'):
+                        recorded.unlink()
+                self.refresh_assets_digest()
+                result = self.run_installer(True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                starts = [operation for operation in map(json.loads, self.log.read_text().splitlines())
+                          if 'compose' in operation and 'up' in operation]
+                services, = [operation for operation in starts if 'tool-worker' in operation]
+                gateway, = [operation for operation in starts if 'public-gateway' in operation]
+                self.assertEqual(self.compose_files(gateway), self.compose_files(services))
+                self.assertEqual(len(self.compose_files(gateway)), 2 if overlay else 1)
+                self.assertNotIn('--no-deps', gateway)
+                self.assertEqual((self.state / 'caddy/public.Caddyfile').read_text().split()[0], 'example.invalid')
+
+    def simulate_systemd(self):
+        """A local systemd Engine over temporary unit and cgroup directories."""
+        self.systemd = self.root / 'systemd'
+        (self.systemd / 'units').mkdir(parents=True)
+        (self.systemd / 'cgroups').mkdir()
+        (self.bin / 'systemctl').write_text(SYSTEMCTL)
+        (self.bin / 'systemctl').chmod(0o755)
+        pool = self.module / 'deploy/systemd_pool.py'
+        override = """
+# Test host: temporary directories stand in for the systemd ones.
+if os.environ.get('TEST_SYSTEMD'):
+    local_systemd = lambda: True
+    UNITS = Path(os.environ['TEST_SYSTEMD']) / 'units'
+    CGROUPS = Path(os.environ['TEST_SYSTEMD']) / 'cgroups'
+"""
+        pool.write_text(pool.read_text().replace("if __name__ == '__main__':", override + "\nif __name__ == '__main__':"))
+        self.refresh_assets_digest()
+        self.env['TEST_SYSTEMD'] = str(self.systemd)
+        self.slice = 'pandbox' + 'a' * 32 + '.slice'
+
+    def operations(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def systemctl_calls(self):
+        calls = self.systemd / 'calls.jsonl'
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    def installed_systemd(self):
+        """Continue from one clean installation, made once per worker.
+
+        The manifest records state_dir, so each case gets a fresh copy under
+        the paths of that installation. A worker runs one case at a time.
+        """
+        if not hasattr(WORKER, 'installed'):
+            installed = type(self)()
+            installed.setUp()
+            atexit.register(installed.tearDown)
+            installed.simulate_systemd()
+            first = installed.run_installer(True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            installed.unit = (installed.systemd / 'units' / installed.slice).read_text()
+            installed.log.unlink()
+            (installed.systemd / 'calls.jsonl').unlink()
+            pristine = tempfile.TemporaryDirectory(prefix='pandbox-install-pristine-')
+            atexit.register(pristine.cleanup)
+            shutil.copytree(installed.root, pristine.name, symlinks=True, dirs_exist_ok=True)
+            WORKER.installed, WORKER.pristine = installed, pristine.name
+        installed = WORKER.installed
+        shutil.rmtree(installed.root)
+        shutil.copytree(WORKER.pristine, installed.root, symlinks=True)
+        for name in ('root', 'module', 'bin', 'state', 'config', 'log', 'command',
+                     'prepared', 'systemd', 'slice', 'unit'):
+            setattr(self, name, getattr(installed, name))
+        self.env = dict(installed.env)
+
+    def assert_nothing_stopped(self, result, reason):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(reason, result.stderr)
+        self.assertIn('nothing was stopped', result.stderr)
+        self.assertFalse([operation for operation in self.operations()
+                          if any(verb in operation for verb in ('stop', 'start', 'up', 'run'))])
+        self.assertEqual((self.systemd / 'units' / self.slice).read_text(), self.unit)
+        self.assertFalse([call for call in self.systemctl_calls() if call[0] != 'show' and call[0] != 'list-unit-files'])
+
+    def test_fresh_systemd_install_prepares_the_slice_once_it_has_its_id(self):
+        self.simulate_systemd()
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = self.operations()
+        self.assertFalse([operation for operation in operations if 'bootstrap-status' in operation and 'exec' in operation])
+        status = max(index for index, operation in enumerate(operations) if 'bootstrap-status' in operation)
+        start, = [index for index, operation in enumerate(operations) if 'up' in operation and 'tool-worker' in operation]
+        self.assertLess(status, start)
+        overlay = Path(self.compose_files(operations[start])[-1])
+        self.assertTrue(overlay.name.startswith('pool-override.'))
+        self.assertIn(['enable', '--now', self.slice], self.systemctl_calls())
+        self.assertIn('CPUQuota=600%', (self.systemd / 'units' / self.slice).read_text().splitlines())
+
+    def test_repeat_systemd_install_refuses_a_busy_slice_before_the_stop(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'true false false']})
+        (self.systemd / 'cgroups' / self.slice / 'cgroup.events').write_text('populated 1\n')
+        self.env['TEST_NCPU'] = '4'
+        result = self.run_installer(True)
+        self.assert_nothing_stopped(result, 'close sandboxes')
+        exec_status = [operation for operation in self.operations() if 'exec' in operation and 'bootstrap-status' in operation]
+        self.assertEqual(len(exec_status), 1)
+
+    def test_a_slice_taken_after_the_check_starts_only_the_previous_owners_again(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'false false false']})
+        # A smaller Engine resizes a free slice, but a room starts before the stop.
+        self.env['TEST_NCPU'] = '4'
+        self.env['TEST_OCCUPY_ON_STOP'] = '1'
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot prepare the systemd sandbox slice after the stop', result.stderr)
+        self.assertIn('started pandbox again as it ran before; the sandbox slice may already have its new limits', result.stderr)
+        self.assertNotIn('tool-worker', result.stderr.split('after the stop')[-1])
+        operations = self.operations()
+        stop, = [index for index, operation in enumerate(operations) if 'stop' in operation]
+        self.assertEqual([operation[-2:] for operation in operations[stop:] if 'start' in operation], [['start', 'manager1']])
+        self.assertFalse([operation for operation in operations[stop:] if 'up' in operation or 'run' in operation])
+        self.assertEqual((self.systemd / 'units' / self.slice).read_text(), self.unit)
+        self.assertNotIn('enable', [call[0] for call in self.systemctl_calls()])
+
+    def test_an_interrupted_slice_stop_starts_the_previous_owners_again(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'true false false']})
+        self.env['TEST_INTERRUPT_ON_STOP'] = '1'
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        for service in ('pandbox', 'tool-worker'):
+            self.assertIn(f'started {service} again as it ran before', result.stderr)
+        operations = self.operations()
+        stop, = [index for index, operation in enumerate(operations) if 'stop' in operation]
+        self.assertEqual([operation[-1] for operation in operations[stop:] if 'start' in operation], ['manager1', 'worker1'])
+        self.assertFalse([operation for operation in operations[stop:] if 'up' in operation or 'run' in operation])
+        self.assertEqual(json.loads((self.state / 'install-status.json').read_text())['reason_code'], 'installation_interrupted')
+
+    # `date +%s` keeps real time until the docker fixture names a second of
+    # the installation, counted from its first reading, in the .at file.
+    FROZEN_DATE = ('#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = +%s ]; then now=$(/usr/bin/date +%s); '
+                   '[ -f "$TEST_DOCKER_LOG.start" ] || echo "$now" >"$TEST_DOCKER_LOG.start"; '
+                   'if [ -f "$TEST_DOCKER_LOG.at" ]; then echo $(( $(cat "$TEST_DOCKER_LOG.start") + $(cat "$TEST_DOCKER_LOG.at") )); '
+                   'else echo "$now"; fi; else exec /usr/bin/date "$@"; fi\n')
+    # install.sh: a 720 s budget whose last 20 s are kept for cleanup.
+    WORK_SECONDS = 700
+
+    def freeze_clock(self, **at):
+        (self.bin / 'date').write_text(self.FROZEN_DATE)
+        (self.bin / 'date').chmod(0o755)
+        self.env.update({key: str(value) for key, value in at.items()})
+        for recorded in (Path(str(self.log) + '.start'), Path(str(self.log) + '.at')):
+            recorded.unlink(missing_ok=True)
+
+    def test_a_slice_change_needs_time_for_the_stop_and_the_preparation(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'true false false']})
+        # 30 s of work remain after the Manager confirms its ID: too little.
+        self.freeze_clock(TEST_CLOCK_AT_CONFIRM=self.WORK_SECONDS - 30)
+        result = self.run_installer(True)
+        self.assert_nothing_stopped(result, 'too little installation time remains to stop the services')
+
+    def test_a_slice_without_time_to_activate_starts_the_previous_owners_again(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'false false false']})
+        self.env['TEST_NCPU'] = '4'
+        # The stop takes all but 6 s of the work budget. The cleanup reserve remains.
+        self.freeze_clock(TEST_CLOCK_AT_STOP=self.WORK_SECONDS - 6)
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('too little time remains to activate the unit', result.stderr)
+        self.assertIn('cannot prepare the systemd sandbox slice after the stop', result.stderr)
+        self.assertIn('started pandbox again as it ran before', result.stderr)
+        operations = self.operations()
+        stop, = [index for index, operation in enumerate(operations) if 'stop' in operation]
+        self.assertEqual([operation[-1] for operation in operations[stop:] if 'start' in operation], ['manager1'])
+        self.assertFalse([operation for operation in operations[stop:] if 'up' in operation or 'run' in operation])
+        self.assertEqual((self.systemd / 'units' / self.slice).read_text(), self.unit)
+        self.assertFalse([call for call in self.systemctl_calls() if call[0] in ('daemon-reload', 'enable')])
+        self.assertEqual(self.install_status()['reason_code'], 'installation_deadline_exceeded')
+
+    def test_a_spent_work_budget_after_the_stop_is_named_once(self):
+        self.installed_systemd()
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'false false false']})
+        self.env['TEST_NCPU'] = '4'
+        # No work time remains for the slice step after the stop; the cleanup
+        # reserve does. The reason is recorded by the parent shell only.
+        self.freeze_clock(TEST_CLOCK_AT_STOP=self.WORK_SECONDS - 3)
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('installation work deadline reached before the sandbox slice step', result.stderr)
+        self.assertIn('cannot prepare the systemd sandbox slice after the stop', result.stderr)
+        self.assertIn('started pandbox again as it ran before', result.stderr)
+        status = self.install_status()
+        self.assertEqual((status['status'], status['reason_code']), ('failed', 'installation_deadline_exceeded'))
+        self.assertIn('cannot prepare the systemd sandbox slice after the stop', status['message'])
+        operations = self.operations()
+        stop, = [index for index, operation in enumerate(operations) if 'stop' in operation]
+        self.assertEqual([operation[-1] for operation in operations[stop:] if 'start' in operation], ['manager1'])
+        self.assertFalse([operation for operation in operations[stop:] if 'up' in operation or 'run' in operation])
+        self.assertEqual((self.systemd / 'units' / self.slice).read_text(), self.unit)
+        self.assertFalse([call for call in self.systemctl_calls() if call[0] in ('daemon-reload', 'enable')])
+
+    def install_status(self):
+        return json.loads((self.state / 'install-status.json').read_text())
+
+    def test_owners_without_a_confirmed_id_are_not_stopped(self):
+        self.installed_systemd()
+        for owners, running, reason in (
+                ({'pandbox': ['manager1', 'false false false'], 'tool-worker': ['worker1', 'true false false']}, None,
+                 'the tool worker runs without a Manager that confirms the installation ID'),
+                ({'pandbox': ['manager1', 'true true false']}, None, 'pandbox is restarting or paused'),
+                ({'pandbox': ['manager1', 'true false false']}, 'c' * 32, 'the running Manager belongs to another installation'),
+                ({'pandbox': ['manager1', 'true false false']}, 'not-an-id', 'the running Manager did not confirm')):
+            with self.subTest(reason=reason):
+                self.env['TEST_OWNERS'] = json.dumps(owners)
+                self.env.pop('TEST_RUNNING_INSTALLATION', None)
+                if running:
+                    self.env['TEST_RUNNING_INSTALLATION'] = running
+                result = self.run_installer(True)
+                self.assert_nothing_stopped(result, reason)
+                self.log.unlink()
+        # Without the slice the ordinary repair needs no running Manager.
+        self.env.pop('TEST_RUNNING_INSTALLATION')
+        self.env['TEST_OWNERS'] = json.dumps({'tool-worker': ['worker1', 'true false false']})
+        del self.env['TEST_SYSTEMD']
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([operation for operation in self.operations() if 'exec' in operation and 'bootstrap-status' in operation])
+
+    def test_a_manifest_without_id_is_confirmed_by_the_running_manager(self):
+        self.installed_systemd()
+        manifest = self.state / 'installation.json'
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), installation_id='')))
+        manifest.chmod(0o600)
+        self.env['TEST_OWNERS'] = json.dumps({'pandbox': ['manager1', 'true false false'],
+                                              'tool-worker': ['worker1', 'true false false']})
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = self.operations()
+        confirmed, = [index for index, operation in enumerate(operations) if 'exec' in operation and 'bootstrap-status' in operation]
+        stop, = [index for index, operation in enumerate(operations) if 'stop' in operation and 'tool-worker' in operation]
+        self.assertLess(confirmed, stop)
+        self.assertEqual(json.loads(manifest.read_text())['installation_id'], 'a' * 32)
+        start, = [index for index, operation in enumerate(operations) if 'up' in operation and 'tool-worker' in operation]
+        self.assertEqual(len(self.compose_files(operations[start])), 2)
+
+    def test_desktop_cpu_preflight_and_launch(self):
+        self.observe_desktop_cpus()
+        self.refresh_assets_digest()
+        self.env['TEST_DESKTOP'] = '0'
+        refused = self.run_installer(True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('could not read physical Mac CPU count', refused.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.mutations(), [])
+        self.env['TEST_DESKTOP'] = '8'
+        installed = self.run_installer(True)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        services = json.loads(Path(str(self.log)+'.overlay').read_text())['services']
+        self.assertEqual(services, {name: {'environment': {'PANDBOX_MAC_PHYSICAL_CPUS': '8'}}
+                                    for name in ('pandbox', 'tool-worker')})
+        self.assertFalse(list(self.state.glob('pool-override.*')))
+
     def test_prepared_prerequisites_are_required_immutable_and_match_runtime(self):
         original=self.prepared.read_text()
         for replacement in ('', 'sandbox_prerequisites=mutable:latest\n', 'sandbox_prerequisites=sha256:'+'2'*64+'\n'):
@@ -266,6 +655,125 @@ class InstallerBoundaries(unittest.TestCase):
         self.assertNotEqual(result.returncode,0)
         self.assertIn('platform',result.stderr)
         self.assertFalse(any('up' in a for a in self.mutations()))
+
+    # `date +%s` runs ahead by the seconds the docker fixture writes to .clock.
+    DATE = '#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = +%s ] && [ -f "$TEST_DOCKER_LOG.clock" ]; then echo $(( $(/usr/bin/date +%s) + $(cat "$TEST_DOCKER_LOG.clock") )); else exec /usr/bin/date "$@"; fi\n'
+    OBSERVATION = ('Default is waiting to look up GitHub CLI versions. The lookup failed on attempt 6. '
+                   'Pandbox will retry at 2026-12-08 04:21:33 UTC.')
+
+    def fail_default_wait(self, **clock):
+        (self.bin/'date').write_text(self.DATE); (self.bin/'date').chmod(0o755)
+        self.env.update(TEST_RECONCILE_OBSERVATION=self.OBSERVATION, **clock)
+        started = time.monotonic()
+        result = self.run_installer(True)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        message = self.OBSERVATION + ' Run the installer again after that time.'
+        self.assertIn('install.sh: ' + message + '\n', result.stderr)
+        status = json.loads((self.state/'install-status.json').read_text())
+        self.assertEqual((status['status'], status['stage'], status['reason_code'], status['message']),
+                         ('failed', 'default_preparation', 'default_preparation_failed', message))
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        reconcile = next(index for index, operation in enumerate(operations) if default_wait(operation))
+        return operations[reconcile], operations[reconcile+1:], elapsed, result
+
+    # A terminal failure is saved as the wait's plain line: the tool or file
+    # and its remedy, with no generic advice to run the installer again.
+    def test_terminal_default_failure_saves_its_reason(self):
+        reason = ('This Pandbox build cannot prepare Default: the lock files of the GitHub CLI pin for linux/amd64 '
+                  '(defaultpins/linux-amd64/github-cli) do not belong to it: mise.lock records no attested GitHub CLI '
+                  'archive for this platform. Install another Pandbox release.')
+        self.env['TEST_RECONCILE_FAILURE'] = reason
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        message = 'Default preparation failed: ' + reason
+        self.assertIn('Default preparation did not finish:\n', result.stderr)
+        self.assertIn('install.sh: ' + message + '\n', result.stderr)
+        self.assertNotIn('Run the installer again', result.stderr)
+        status = json.loads((self.state/'install-status.json').read_text())
+        self.assertEqual((status['status'], status['stage'], status['reason_code'], status['message']),
+                         ('failed', 'default_preparation', 'default_preparation_failed', message))
+
+    # A wait that exits without its mode's confirmation fails by naming the
+    # confirmation it lacks, not a verdict on Default; a fresh install never
+    # checked a revision.
+    def test_each_wait_mode_names_its_missing_confirmation(self):
+        self.env['TEST_RECONCILE_SILENT'] = '1'
+        fresh = self.run_installer(True)
+        self.assertNotEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn('install.sh: Pandbox did not confirm that Default admits sandboxes\n', fresh.stderr)
+        self.assertNotIn('requested revision', fresh.stderr)
+        strict = self.run_installer(True)
+        self.assertNotEqual(strict.returncode, 0, strict.stderr)
+        self.assertIn('install.sh: Pandbox did not confirm that Default is ready at the requested revision\n', strict.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        modes = [operation[operation.index('tools') + 1] for operation in operations if default_wait(operation)]
+        self.assertEqual(modes, ['wait', 'reconcile'])
+
+    # A fresh installation requests no reconcile: it waits until Default
+    # admits sandboxes, and that line is its confirmation.
+    def test_fresh_install_waits_for_admission_without_a_request(self):
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        waits = [operation for operation in operations if default_wait(operation)]
+        self.assertEqual(len(waits), 1, waits)
+        wait = waits[0]
+        self.assertEqual(wait[wait.index('tools'):wait.index('--timeout')], ['tools', 'wait', '--require-admitted', 'default'])
+        self.assertFalse([operation for operation in operations if 'reconcile' in operation])
+
+    # Existing state, here an interrupted first apply, keeps the strict wait
+    # for a requested reconcile; its confirmation is the reconcile line.
+    def test_existing_state_keeps_the_strict_reconcile_wait(self):
+        first, _, _, _ = self.fail_default_wait()
+        self.assertIn('--require-admitted', first)
+        del self.env['TEST_RECONCILE_OBSERVATION']
+        self.log.write_text('')
+        result = self.run_installer(True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        operations = [json.loads(line) for line in self.log.read_text().splitlines()]
+        waits = [operation for operation in operations if default_wait(operation)]
+        self.assertEqual(len(waits), 1, waits)
+        self.assertEqual(waits[0][waits[0].index('tools'):waits[0].index('--timeout')], ['tools', 'reconcile', '--wait', '--require-ready', 'default'])
+
+    # The outer work window is shorter than the 10 minute wait: the command is
+    # given what is left of it, and its last observation is the saved reason.
+    def test_default_wait_ends_inside_the_work_window_with_its_observation(self):
+        reconcile, after, elapsed, _ = self.fail_default_wait(TEST_CLOCK_BEFORE_RECONCILE='400')
+        timeout = reconcile[reconcile.index('--timeout')+1]
+        self.assertRegex(timeout, r'^[0-9]+s$')
+        # 720 s budget, 20 s cleanup reserve, 400 s already spent, 20 s margin.
+        self.assertLessEqual(int(timeout[:-1]), 280)
+        self.assertGreaterEqual(int(timeout[:-1]), 280 - int(elapsed) - 2)
+        self.assertTrue(any('status' in operation for operation in after), after)
+
+    # Near the deadline the optional diagnostics are skipped instead of
+    # replacing the saved reason with the deadline message.
+    def test_expired_default_diagnostics_keep_the_observation(self):
+        _, after, _, _ = self.fail_default_wait(TEST_CLOCK_AFTER_RECONCILE='697')
+        self.assertFalse([operation for operation in after if 'compose' in operation], after)
+        self.assertFalse((self.state/'default-preparation-diagnostics.txt').exists())
+
+    # Installer stderr may be published (hosted CI). The raw Worker state and
+    # log go to a private file; stderr keeps the observation.
+    def test_raw_default_diagnostics_stay_in_a_private_file(self):
+        marker = 'unlisted-field-marker-1980'
+        self.env.update(TEST_TOOLS_STATUS=json.dumps({'status': 'ready', 'unlisted': marker}),
+                        TEST_WORKER_LOG=json.dumps({'event': 'catalog_attempt_result', 'component_id': 'github-cli', 'unlisted': marker}))
+        _, _, _, result = self.fail_default_wait()
+        self.assertNotIn(marker, result.stdout + result.stderr)
+        self.assertIn(self.OBSERVATION, result.stderr)
+        diagnostics = self.state/'default-preparation-diagnostics.txt'
+        self.assertIn('Default preparation diagnostics: ' + str(diagnostics) + '\n', result.stderr)
+        self.assertIn(marker, diagnostics.read_text())
+        self.assertEqual(diagnostics.stat().st_mode & 0o777, 0o600)
+
+    # Metadata, Builder and Materializer carry a nested status of their own.
+    def test_tool_status_requires_the_worker_itself_ready(self):
+        self.env['TEST_TOOLS_STATUS'] = '{"status":"blocked","builder":{"status":"ready"}}'
+        result = self.run_installer(True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('install.sh: tool builder is not ready\n', result.stderr)
 
     def test_registry_credentials_are_external_configuration(self):
         config=json.loads(self.config.read_text())
@@ -545,7 +1053,7 @@ class InstallerBoundaries(unittest.TestCase):
         identity = (self.state / 'public/manager/identity.json').read_bytes()
         self.assertEqual(json.loads(receipt)['current']['refs'], selected.images)
         self.assertEqual(json.loads(identity)['manifest_sha256'], selected.manifest_sha256)
-        reconcile = next(index for index, operation in enumerate(operations) if 'reconcile' in operation)
+        reconcile = next(index for index, operation in enumerate(operations) if default_wait(operation))
         socket_checks = [index for index, operation in enumerate(operations)
                          if operation[-2:] == ['environment-probe', 'check']]
         self.assertEqual(len(socket_checks), 2)
