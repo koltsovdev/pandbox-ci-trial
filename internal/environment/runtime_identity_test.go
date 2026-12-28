@@ -15,7 +15,7 @@ func TestRuntimeIdentityIsCompatibleWithPreviousProfile(t *testing.T) {
 	definition := Definition{Tools: []ToolChoice{{ID: "go", Selector: Selector{Kind: SelectExact, Version: "1.27.2"}}}}
 	release := Resolution{
 		ResolvedAt: now, Platform: "linux/amd64", BaseImage: "sha256:original",
-		BuildContract: "current-recipe", InstallerIdentity: "mise", BuildInputDigest: "frozen",
+		BuildContract: LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "frozen",
 		Tools:          []Tool{{ID: "go", Version: "1.27.2", Backend: "core:go", SourceIdentity: "go:1.27.2"}},
 		WorkspaceImage: "sha256:" + strings.Repeat("a", 64),
 	}

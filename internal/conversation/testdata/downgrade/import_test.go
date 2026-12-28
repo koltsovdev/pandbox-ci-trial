@@ -754,7 +754,7 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 		h.attached(Primary)
 		h.tick(blockedProbeMax)
 		h.eventually("delivered", func() bool { return h.message(id).State == MessageDelivered })
-		text := "Сообщение от Claude из песочницы io:\nping"
+		text := "Message from Claude in sandbox io:\nping"
 		encoded, _ := json.Marshal(text)
 		h.executions.mu.Lock()
 		p := h.executions.processes[execution]

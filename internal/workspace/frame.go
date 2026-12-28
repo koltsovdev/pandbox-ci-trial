@@ -16,6 +16,10 @@ type Frame struct {
 	StatisticsStorageVersion uint64
 	trafficType              string
 	trafficKind              string
+	audience                 audience
+	// mobileClock marks a mobile heartbeat whose time and freshness are
+	// encoded when it leaves the queue, as close to the write as possible.
+	mobileClock bool
 }
 
 func (f Frame) WithStatisticsCapability() Frame {
@@ -29,7 +33,7 @@ func (f Frame) WithStatisticsCapability() Frame {
 
 func encodeFrame(message Message) Frame {
 	payload, _ := json.Marshal(message)
-	return Frame{Payload: payload, Type: message.Type, Kind: message.Kind, trafficType: frameTrafficType(message.Type), trafficKind: frameTrafficKind(message.Kind)}
+	return Frame{Payload: payload, Type: message.Type, Kind: message.Kind, audience: audienceWeb, trafficType: frameTrafficType(message.Type), trafficKind: frameTrafficKind(message.Kind)}
 }
 
 func frameTrafficType(frameType string) string {

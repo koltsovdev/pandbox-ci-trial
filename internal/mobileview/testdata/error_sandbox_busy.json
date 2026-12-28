@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "sandbox_busy",
+      "message": "Sandbox is not free for a conversation: not ready, another open conversation or a running agent"
+    }
+  },
+  "status": 409
+}

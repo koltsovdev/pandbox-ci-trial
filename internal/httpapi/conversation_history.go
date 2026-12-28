@@ -62,7 +62,7 @@ type conversationHistoryAPI struct {
 	auth    authAPI
 }
 
-func (api conversationHistoryAPI) register(mux *http.ServeMux) {
+func (api conversationHistoryAPI) register(mux routes) {
 	// Like the execution output storage: an owner browser session only.
 	storage := outputStorageAPI{auth: api.auth}
 	mux.HandleFunc("GET /v1/settings/conversation-history", storage.authorize(api.get))
