@@ -30,7 +30,7 @@ type integrationIconMetadata struct {
 	Version string `json:"version"`
 }
 
-func (api integrationIconAPI) register(mux *http.ServeMux, auth authAPI) {
+func (api integrationIconAPI) register(mux routes, auth authAPI) {
 	browser := func(next sessionHandler) http.HandlerFunc {
 		return auth.authorizeOwnerBrowser("Integration icons", next)
 	}

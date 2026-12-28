@@ -13,7 +13,7 @@ type OwnerViewSettingsStore interface {
 	SaveOwnerView(context.Context, string, int64, installation.OwnerView) (installation.OwnerViewSettings, error)
 }
 
-func registerOwnerView(mux *http.ServeMux, auth authAPI, store OwnerViewSettingsStore) {
+func registerOwnerView(mux routes, auth authAPI, store OwnerViewSettingsStore) {
 	setting := ownerSetting[installation.OwnerViewSettings]{
 		path: "/v1/settings/view", title: "View settings", load: store.LoadOwnerView,
 		unavailableCode: "view_settings_unavailable",

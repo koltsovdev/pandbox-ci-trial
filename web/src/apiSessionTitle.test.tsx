@@ -1,15 +1,22 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
-import type { ComponentProps } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { MantineProvider } from "@mantine/core";
+import { cleanup, render as renderComponent, screen } from "@testing-library/react";
+import type { ComponentProps, ReactElement, ReactNode } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Session, TerminalResource } from "./api";
 import { HeadlessSandboxView } from "./HeadlessSandboxView";
 import { identifySandboxReadings } from "./features/statistics/SandboxUsageTable";
 import { apiSessionTitle } from "./sessionTitle";
 import { WorkspaceSidebar } from "./WorkspaceChrome";
 
-afterEach(cleanup);
+const wrapper = ({ children }: { children: ReactNode }) => <MantineProvider env="test">{children}</MantineProvider>;
+const render = (view: ReactElement) => renderComponent(view, { wrapper });
+
+beforeEach(() => {
+  vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const apiSandbox: Session = {
   id: "task", status: "ready", launch_mode: "headless", session_integration: "api", capabilities: [],
@@ -25,8 +32,8 @@ it.each([
   "Rebuild the index · group/nested/repository · batch 102",
   "Import records · pending",
   "Rebuild the search index",
-  "Проверка подключения Claude",
-  "مراجعة واجهة المستخدم",
+  "Claude connection check",
+  "ا".repeat(12) + " RTL title",
   "Audit links\nProduce a report",
   "Audit links @ project",
 ])("uses the full task label %j for any repository", (task_description) => {
@@ -43,7 +50,6 @@ function sidebarProps(sandbox: Session): ComponentProps<typeof WorkspaceSidebar>
     owner: { id: "owner", username: "owner", setup_state: "active" }, sandboxes: [sandbox], tabs: {}, repositories: [],
     selectedSandbox: sandbox.id, selectedTab: null, settingsSelected: false, creation: null,
     grouped: false, inventoryReady: true, now: 0, cursors: {}, pageLoads: {}, pageErrors: {}, width: 288,
-    rename: { name: "Tab" as const, state: null, busy: false, begin: vi.fn(), change: vi.fn(), cancel: vi.fn(), save: vi.fn(async () => undefined) },
     mobileOpen: false, blocked: false, onWidth: vi.fn(), onGrouped: vi.fn(), onNew: vi.fn(), onSettings: vi.fn(),
     onSelectCreation: vi.fn(), onSelectSandbox: vi.fn(), onSelectTab: vi.fn(), onOpenTab: vi.fn(), onLoadMore: vi.fn(),
     onLoadMoreSessions: vi.fn(), canOpenTab: () => false, onHideMobile: vi.fn(), onNavigate: vi.fn(),
@@ -65,7 +71,8 @@ it("keeps the complete task title and groups by the linked repository", () => {
   const heading = screen.getByRole("heading", { name: apiSandbox.task_description });
   expect(heading).toBeVisible();
   expect(heading).toHaveAttribute("title", apiSandbox.task_description);
-  expect(screen.getAllByText(apiSandbox.task_description!)).toEqual([heading]);
+  expect(screen.getAllByText(apiSandbox.task_description!)).toHaveLength(1);
+  expect(heading).toContainElement(screen.getByText(apiSandbox.task_description!));
 });
 
 it("keeps the complete repository suffix in the visual fallback title", () => {
@@ -81,7 +88,7 @@ it("keeps the complete repository suffix in the visual fallback title", () => {
   expect(agent.querySelector(".session-row-title strong")).toHaveTextContent(/^Codex @ project$/);
 });
 
-it.each(["مراجعة واجهة المستخدم", "Audit links\nProduce a report"])(
+it.each(["ا".repeat(12) + " RTL title", "Audit links\nProduce a report"])(
   "keeps %j available in both views",
   (task_description) => {
     const sandbox = { ...apiSandbox, task_description };

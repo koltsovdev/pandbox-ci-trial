@@ -64,6 +64,20 @@ export REAL_STAT="$real_stat" SUDO_LOG="$work/sudo.log" DOCKER_LOG="$work/docker
  host_chown 65532:65532 "$work/key"
  host_chmod_owned 0440 "$work/key"
  host_allow_user_read "$work/key"
+ mkdir "$work/diagnostics"
+ host_prepare_diagnostics "$work/diagnostics"
+ grep -Fx -- "-n chmod -h +a user:desktop-user allow list,search,add_file,delete_child,readattr,readextattr,readsecurity $work/diagnostics" "$work/file-ops" >/dev/null
+ [ -f "$work/diagnostics/lease" ]
+ echo held >"$work/diagnostics/lease"
+ host_prepare_diagnostics "$work/diagnostics"
+ [ "$(cat "$work/diagnostics/lease")" = held ]
+ rm "$work/diagnostics/lease"
+ if (sudo() { [ "$3" != -h ]; }; host_prepare_diagnostics "$work/diagnostics") 2>"$work/denied"; then fail "diagnostics ACL denial accepted"; fi
+ grep -F 'cannot grant Docker Desktop' "$work/denied" >/dev/null
+ [ ! -e "$work/diagnostics/lease" ] || fail "lease created before ACL grant"
+ ln -s "$work/missing" "$work/diagnostics/lease"
+ if (host_prepare_diagnostics "$work/diagnostics") 2>"$work/denied"; then fail "lease symlink accepted"; fi
+ grep -F 'lease must not be a symlink' "$work/denied" >/dev/null
  if (sudo() { return 1; }; host_allow_user_read "$work/key"); then fail "ACL denial accepted"; fi
  host_read_owned "$work/key"
  grep -Fx -- "-n chown 65532:65532 $work/key" "$work/file-ops" >/dev/null

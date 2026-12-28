@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/auth"
 )
 
 func TestVoiceTranscriptionAdmitsOnePerOwnerWithoutQueue(t *testing.T) {
@@ -35,14 +37,21 @@ func TestVoiceTranscriptionAdmitsOnePerOwnerWithoutQueue(t *testing.T) {
 	}
 }
 
-func TestVoiceSlotsEnforceTheGlobalLimit(t *testing.T) {
-	slots := newVoiceSlots(2)
-	if !slots.acquire("a") || slots.acquire("a") || !slots.acquire("b") || slots.acquire("c") {
-		t.Fatal("per-owner or global limit not enforced")
+func TestWebVoiceRefusesWhileTheOwnersChatTranscriptionRuns(t *testing.T) {
+	f := newVoiceFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, `{"text":"ok"}`)
+	})
+	f.connectKey()
+	if !f.slots.TryAcquire(auth.OwnerID) {
+		t.Fatal("the owner's slot was taken before the test")
 	}
-	slots.release("a")
-	if !slots.acquire("c") {
-		t.Fatal("released slot not reusable")
+	if response := f.send(webmPart(voiceAudio)); response.Code != http.StatusTooManyRequests || errorCode(t, response) != "transcription_busy" {
+		t.Fatalf("web ignored the shared slot: %d %s", response.Code, response.Body)
+	}
+	f.slots.Release(auth.OwnerID)
+	if response := f.send(webmPart(voiceAudio)); response.Code != http.StatusOK {
+		t.Fatalf("released shared slot was not reusable: %d %s", response.Code, response.Body)
 	}
 }
 

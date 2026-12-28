@@ -80,6 +80,21 @@ func composedText(text string, files []FileAttachment) string {
 	return block.String()
 }
 
+// SplitComposedText is the inverse of composedText: the user's text of a
+// text composed with files, and true. It is false, with text unchanged,
+// when text does not end with exactly the block of files; without files
+// the text is the user's. A block the user wrote stays: only the last
+// one, V1's, is removed.
+func SplitComposedText(text string, files []FileAttachment) (string, bool) {
+	if len(files) == 0 {
+		return text, true
+	}
+	if user, found := strings.CutSuffix(text, composedText("", files)); found {
+		return user, true
+	}
+	return text, false
+}
+
 // contentFiles is a copy of the payload's attachments for a view.
 func (p MessagePayload) contentFiles() []FileAttachment {
 	if len(p.Files) == 0 {
