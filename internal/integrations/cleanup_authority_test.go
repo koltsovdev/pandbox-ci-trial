@@ -1,11 +1,8 @@
 package integrations
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"github.com/koltsovdev/pandbox/internal/observability"
-	"net"
 	"strings"
 	"testing"
 
@@ -63,18 +60,8 @@ func TestClosingRetainsTransientVolumeAuthorityAcrossLostRepliesAndRestart(t *te
 			if path == "late-create" || path == "closing-inventory" {
 				m.ContainerID = ""
 			}
+			logger, receiver := diagnosticLogger(t, "")
 			s := lifecycleRegressionService(t, r, fixedOwnerVersions(1))
-			receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer receiver.Close()
-			var local bytes.Buffer
-			logger, exporter, err := observability.NewLogging(observability.LoggingConfig{Address: receiver.LocalAddr().String(), Component: "manager"}, &local)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer exporter.Close()
 			s.logger = logger
 			flow := reserveLifecycleRegression(t, s, m)
 			if path == "late-create" {
@@ -102,12 +89,13 @@ func TestClosingRetainsTransientVolumeAuthorityAcrossLostRepliesAndRestart(t *te
 			if err != nil || len(stored.Metadata.DisposableVolumes) != 1 || stored.Metadata.Step != stepDeleteOwner {
 				t.Fatalf("cleanup intent lost: %+v %v", stored.Metadata, err)
 			}
-			intent := receiveDiagnosticEvent(t, receiver, "codex_connection_persistence", "persistence")
+			intent := receiveDiagnosticEvent(t, receiver, "codex_connection_persistence", "persistence", "cleanup intent")
 			if intent["_cleanup_outcome"] != "intent_retained" || intent["_disposable_volume_count"] != float64(1) {
 				t.Fatal("cleanup intent lost in GELF", intent)
 			}
-			incomplete := receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "")
-			if incomplete["_outcome"] != "incomplete" || incomplete["_container_id"] != actual.ContainerID || incomplete["_cause_0_error_type"] == nil || incomplete["_failure_operation"] != "docker_container_remove" {
+			incomplete := receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "", "container removal")
+			causes := diagnosticCauses(t, incomplete)
+			if incomplete["_outcome"] != "incomplete" || incomplete["_container_id"] != actual.ContainerID || len(causes) == 0 || causes[0]["error_type"] == nil || incomplete["_failure_operation"] != "docker_container_remove" {
 				t.Fatal("incomplete cleanup lost in GELF", incomplete)
 			}
 			if r.calls != 1 {
@@ -136,11 +124,11 @@ func TestClosingRetainsTransientVolumeAuthorityAcrossLostRepliesAndRestart(t *te
 			if _, err := restarted.connections.load(t.Context(), "owner"); !errors.Is(err, credentials.ErrNotFound) {
 				t.Fatal("cleanup did not complete", err)
 			}
-			incomplete = receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "")
+			incomplete = receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "", "volume removal")
 			if incomplete["_outcome"] != "incomplete" || incomplete["_failure_operation"] != "docker_owner_transient_volume_remove" {
 				t.Fatal("volume failure not distinguished", incomplete)
 			}
-			confirmed := receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "")
+			confirmed := receiveDiagnosticEvent(t, receiver, "codex_owner_cleanup", "", "confirmed")
 			if confirmed["_outcome"] != "confirmed" || confirmed["_disposable_volume_count"] != float64(1) {
 				t.Fatal("confirmation lost in GELF", confirmed)
 			}

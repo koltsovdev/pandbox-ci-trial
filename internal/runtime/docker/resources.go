@@ -46,6 +46,10 @@ func (r *Runtime) ResourceSnapshot(ctx context.Context) (appRuntime.ResourceSnap
 	group.SetLimit(8)
 	for index := range listed.Items {
 		index := index
+		if r.poolParentContainer(listed.Items[index].Labels) {
+			// The parent's usage already includes every sandbox below it.
+			continue
+		}
 		group.Go(func() error {
 			item := listed.Items[index]
 			stats, statsErr := readContainerStats(groupCtx, engine, item.ID)

@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "floor": 3800,
+  "through": 4420,
+  "items": [
+    {
+      "id": "e:4352",
+      "origin_seq": 4352,
+      "rev": 4352,
+      "kind": "agent_text",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-18",
+      "at": "2026-12-02T12:17:00Z",
+      "updated_at": "2026-12-02T12:17:00Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "text": "Part 1 of the long report."
+      },
+      "fallback_text": "Agent reply"
+    },
+    {
+      "id": "e:4365",
+      "origin_seq": 4365,
+      "rev": 4365,
+      "kind": "agent_text",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-18",
+      "at": "2026-12-02T12:17:10Z",
+      "updated_at": "2026-12-02T12:17:10Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "text": "Part 2 of the long report."
+      },
+      "fallback_text": "Agent reply"
+    },
+    {
+      "id": "e:4378",
+      "origin_seq": 4378,
+      "rev": 4378,
+      "kind": "agent_text",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-18",
+      "at": "2026-12-02T12:17:20Z",
+      "updated_at": "2026-12-02T12:17:20Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "text": "Part 3 of the long report."
+      },
+      "fallback_text": "Agent reply"
+    }
+  ],
+  "liveness": [],
+  "next": "f1.cDF8Y2hhbmdlc3w0Mzgw",
+  "more": true
+}

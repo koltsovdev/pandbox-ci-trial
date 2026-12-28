@@ -393,6 +393,7 @@ func (m *memoryRepository) ResetOwnerPassword(_ context.Context, id, hash string
 	m.owner.PasswordHash = hash
 	m.owner.SetupState = SetupActive
 	m.owner.SessionVersion++
+	m.owner.Revision++
 	m.owner.UpdatedAt = now
 	return nil
 }

@@ -2,21 +2,29 @@ package telegram
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
 type presenceSource struct {
-	current atomic.Pointer[conversation.Conversation]
-	reads   atomic.Int64
+	current   atomic.Pointer[conversation.Conversation]
+	reads     atomic.Int64
+	beforeGet func()
 }
 
 func (s *presenceSource) Get(context.Context, string, string) (conversation.Conversation, error) {
+	if s.beforeGet != nil {
+		s.beforeGet()
+	}
 	s.reads.Add(1)
 	return *s.current.Load(), nil
 }
@@ -79,6 +87,79 @@ func TestTelegramTypingMatchesMattermostActiveWorkAndReconnectLease(t *testing.T
 		if f.links.seq.Load() != 0 {
 			t.Fatal("typing advanced replay")
 		}
+	})
+}
+
+func TestTelegramPresenceChecksOutputDelayBeforePacingAndDispatch(t *testing.T) {
+	t.Run("before pacing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newStatusCardFixture(t, testOwner)
+			p := f.presence
+			p.room.pacer = delivery.NewPacer(time.Minute, nil)
+			p.room.deliveryDelay.Store(&outputDelay{linkedRoom: p.current})
+			typing := func(ctx context.Context, _ chatMember) error {
+				return p.worker.client.sendTyping(ctx, p.room.id)
+			}
+			if err := p.write(t.Context(), typing); !errors.Is(err, errPresenceOutputDelayed) {
+				t.Fatalf("typing with delayed output: %v", err)
+			}
+			f.requireWrites("")
+			stale := p.current
+			stale.generation = "previous generation"
+			p.room.deliveryDelay.Store(&outputDelay{linkedRoom: stale})
+			start := time.Now()
+			if err := p.write(t.Context(), typing); err != nil {
+				t.Fatal(err)
+			}
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("paused typing consumed a pacing slot: wait = %s", elapsed)
+			}
+			f.requireWrites("sendChatAction")
+		})
+	})
+
+	t.Run("after authorization", func(t *testing.T) {
+		f := newStatusCardFixture(t, testGroup)
+		p := f.presence
+		p.worker.client.http.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			response, err := f.request(request)
+			if path.Base(request.URL.Path) == "getChatMember" && f.memberChecks == 2 {
+				p.room.deliveryDelay.Store(&outputDelay{linkedRoom: p.current})
+			}
+			return response, err
+		})
+		err := p.write(t.Context(), func(ctx context.Context, _ chatMember) error {
+			return p.worker.client.sendTyping(ctx, p.room.id)
+		})
+		if !errors.Is(err, errPresenceOutputDelayed) {
+			t.Fatalf("typing after output became delayed: %v", err)
+		}
+		f.requireWrites("")
+	})
+
+	t.Run("after typing snapshot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newStatusCardFixture(t, testOwner)
+			p := f.presence
+			current := &conversation.Conversation{ID: "room", Status: conversation.StatusActive,
+				Participants: []conversation.Participant{{Role: conversation.Primary, State: conversation.AgentWorking,
+					Stream: &conversation.StreamHealth{State: conversation.StreamAttached}}}}
+			source := &presenceSource{beforeGet: func() {
+				p.room.deliveryDelay.Store(&outputDelay{linkedRoom: p.current})
+			}}
+			source.current.Store(current)
+			p.source = source
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			updates := make(chan conversation.Snapshot, 1)
+			updates <- current.Snapshot()
+			go p.runTyping(ctx, updates)
+			synctest.Wait()
+			if source.reads.Load() != 1 {
+				t.Fatal("typing did not exercise the dispatch snapshot read")
+			}
+			f.requireWrites("")
+		})
 	})
 }
 
