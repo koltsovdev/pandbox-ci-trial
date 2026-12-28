@@ -1,0 +1,358 @@
+{
+  "server_time": "2026-12-02T12:30:00.125Z",
+  "pending": [
+    {
+      "action": {
+        "action": "merge",
+        "sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "target_branch": "main",
+        "action_id": "decision-11",
+        "kind": "merge_decision",
+        "conversation_id": "conversation-1",
+        "number": 11,
+        "state": "checking",
+        "text": "Ready to ship.",
+        "undo_until": "2026-12-02T12:29:58.000Z",
+        "can_undo": false
+      },
+      "number": 11,
+      "question": "Publish report totals",
+      "blocks_task": true,
+      "state": "open",
+      "asked_at": "2026-12-02T12:06:00Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project",
+      "merge": {
+        "iid": 14,
+        "url": "https://gitlab.example/changes/14",
+        "done": "Added CSV export.",
+        "checked": "Export tests passed.",
+        "attention": "Large files take longer.",
+        "source_branch": "export",
+        "target_branch": "main",
+        "sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "files": 2,
+        "additions": 42,
+        "deletions": 3,
+        "can_decide": true
+      }
+    },
+    {
+      "action": {
+        "action_id": "answer-12",
+        "kind": "answer",
+        "conversation_id": "conversation-1",
+        "number": 12,
+        "state": "pending",
+        "choice": 1,
+        "choice_label": "yes",
+        "text": "After review",
+        "undo_until": "2026-12-02T12:30:05.125Z",
+        "can_undo": true
+      },
+      "number": 12,
+      "question": "Should we publish the report?",
+      "context": "The report has five columns.",
+      "problem": "Totals need a separate row.",
+      "options": [
+        {
+          "label": "yes",
+          "pros": "Shows totals",
+          "cons": "Extra row",
+          "effort_hours": 1
+        },
+        {
+          "label": "no",
+          "pros": "Simple",
+          "cons": "No totals",
+          "effort_hours": 0
+        }
+      ],
+      "recommended": 1,
+      "reason": "Totals are useful.",
+      "blocks_task": false,
+      "state": "open",
+      "asked_at": "2026-12-02T12:05:00Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    }
+  ],
+  "open": [
+    {
+      "last_action": {
+        "action_id": "answer-7",
+        "kind": "answer",
+        "conversation_id": "conversation-1",
+        "number": 7,
+        "state": "cancelled",
+        "text": "Add a header",
+        "undo_until": "2026-12-02T12:29:00.000Z",
+        "can_undo": false
+      },
+      "number": 7,
+      "question": "Which export format should we use?",
+      "context": "The report is ready.",
+      "problem": "The client needs a file.",
+      "options": [
+        {
+          "label": "CSV",
+          "pros": "Small",
+          "cons": "No styling",
+          "effort_hours": 0.5
+        },
+        {
+          "label": "PDF",
+          "pros": "Printable",
+          "cons": "Hard to edit",
+          "effort_hours": 2
+        },
+        {
+          "label": "HTML",
+          "pros": "Flexible",
+          "cons": "Needs a browser",
+          "effort_hours": 1
+        }
+      ],
+      "recommended": 1,
+      "reason": "The client edits the report.",
+      "blocks_task": true,
+      "details": "One row per **item**.",
+      "images": [
+        {
+          "caption": "CSV preview in a spreadsheet",
+          "type": "image/png",
+          "width": 1280,
+          "height": 720,
+          "size": 82416
+        },
+        {
+          "caption": "PDF preview on a phone",
+          "type": "image/webp",
+          "width": 720,
+          "height": 1280,
+          "size": 47962
+        }
+      ],
+      "state": "open",
+      "asked_at": "2026-12-02T12:04:00.456Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    },
+    {
+      "number": 8,
+      "question": "Include a summary?",
+      "context": "The report has five columns.",
+      "problem": "Totals need a separate row.",
+      "options": [
+        {
+          "label": "yes",
+          "pros": "Shows totals",
+          "cons": "Extra row",
+          "effort_hours": 1
+        },
+        {
+          "label": "no",
+          "pros": "Simple",
+          "cons": "No totals",
+          "effort_hours": 0
+        }
+      ],
+      "recommended": 1,
+      "reason": "Totals are useful.",
+      "blocks_task": false,
+      "state": "open",
+      "asked_at": "2026-12-02T12:05:00Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    }
+  ],
+  "closed": [
+    {
+      "number": 6,
+      "question": "Include dates?",
+      "blocks_task": false,
+      "images": [
+        {
+          "caption": "Date column in UTC",
+          "type": "image/jpeg",
+          "width": 640,
+          "height": 360,
+          "size": 23158
+        }
+      ],
+      "state": "answered",
+      "asked_at": "2026-12-02T12:01:00Z",
+      "closed_at": "2026-12-02T12:02:00Z",
+      "choice": 1,
+      "choice_label": "yes",
+      "answer": "Use UTC.",
+      "message_state": "delivered",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    },
+    {
+      "number": 5,
+      "question": "Should we keep the old file?",
+      "blocks_task": false,
+      "state": "withdrawn",
+      "asked_at": "2026-12-02T12:00:00Z",
+      "closed_at": "2026-12-02T12:02:00Z",
+      "close_reason": "There is no old file.",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    },
+    {
+      "number": 4,
+      "question": "What should we call the file?",
+      "blocks_task": false,
+      "state": "answered",
+      "asked_at": "2026-12-02T12:00:00Z",
+      "closed_at": "2026-12-02T12:01:00Z",
+      "answer": "report.csv",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project"
+    }
+  ],
+  "merges": [
+    {
+      "last_action": {
+        "action": "close",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "target_branch": "main",
+        "action_id": "decision-9",
+        "kind": "merge_decision",
+        "conversation_id": "conversation-1",
+        "number": 9,
+        "state": "failed",
+        "reason_code": "outcome_unconfirmed",
+        "reason": "GitLab did not confirm the decision. Check the merge request in GitLab before deciding again.",
+        "undo_until": "2026-12-02T12:28:00.000Z",
+        "can_undo": false
+      },
+      "number": 9,
+      "question": "Add report export",
+      "blocks_task": true,
+      "state": "open",
+      "asked_at": "2026-12-02T12:06:00Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project",
+      "merge": {
+        "iid": 12,
+        "url": "https://gitlab.example/changes/12",
+        "done": "Added CSV export.",
+        "checked": "Export tests passed.",
+        "attention": "Large files take longer.",
+        "source_branch": "export",
+        "target_branch": "main",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "files": 2,
+        "additions": 42,
+        "deletions": 3,
+        "can_decide": true,
+        "pipeline": {
+          "id": 25,
+          "url": "https://gitlab.example/group/project/-/pipelines/25",
+          "status": "success",
+          "seconds": 90,
+          "finished_at": "2026-12-02T12:06:00Z",
+          "optional_failed": 1
+        }
+      }
+    },
+    {
+      "number": 10,
+      "question": "Document report export",
+      "blocks_task": true,
+      "state": "open",
+      "asked_at": "2026-12-02T12:07:00Z",
+      "conversation_id": "conversation-1",
+      "session_id": "session-7f3c",
+      "sandbox": {
+        "name": "Amber",
+        "color_key": "amber",
+        "palette_version": 1,
+        "background": "#F5A524",
+        "foreground": "#1A1A1A"
+      },
+      "repository": "group/project",
+      "merge": {
+        "iid": 13,
+        "url": "https://gitlab.example/changes/13",
+        "done": "Added a guide.",
+        "checked": "Links checked.",
+        "attention": "English only.",
+        "source_branch": "guide",
+        "target_branch": "main",
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "files": 2,
+        "additions": 42,
+        "deletions": 3,
+        "can_decide": false
+      }
+    }
+  ]
+}

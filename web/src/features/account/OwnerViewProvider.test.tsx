@@ -15,13 +15,13 @@ afterEach(() => {
 });
 
 function Controls() {
-  const { view, available, busy, error, save, setFeedSourceHidden } = useOwnerView();
+  const { view, available, busy, error, save, setFeedSourcesHidden } = useOwnerView();
   return <>
     <output aria-label="View">{JSON.stringify(view)}</output>
     <button disabled={!available} onClick={() => save({ session_show: "pairs" })}>Show pairs</button>
     <button disabled={!available} onClick={() => save({ session_show: "solo" })}>Show solo</button>
-    <button onClick={() => setFeedSourceHidden("primary", true)}>Hide Primary</button>
-    <button onClick={() => setFeedSourceHidden("primary", false)}>Show Primary</button>
+    <button onClick={() => setFeedSourcesHidden(["primary"], true)}>Hide Primary</button>
+    <button onClick={() => setFeedSourcesHidden(["primary"], false)}>Show Primary</button>
     <output aria-label="Saving">{busy ? "Saving" : "Idle"}</output>
     {error && <p role="alert">{error}</p>}
   </>;
