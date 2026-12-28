@@ -28,28 +28,31 @@ type Inputs struct {
 	WorkingDirectory string `bson:"working_directory" json:"working_directory"`
 }
 type Preparation struct {
-	Spec                    Spec       `bson:"spec" json:"-"`
-	State                   string     `bson:"state" json:"state"`
-	Phase                   string     `bson:"phase,omitempty" json:"phase,omitempty"`
-	Generation              int64      `bson:"generation" json:"generation"`
-	OperationID             string     `bson:"operation_id,omitempty" json:"operation_id,omitempty"`
-	ExecutionID             string     `bson:"execution_id,omitempty" json:"execution_id,omitempty"`
-	Fingerprint             string     `bson:"fingerprint,omitempty" json:"fingerprint,omitempty"`
-	FinalInputs             *Inputs    `bson:"final_inputs,omitempty" json:"final_inputs,omitempty"`
-	Inputs                  Inputs     `bson:"inputs" json:"inputs"`
-	StartedAt               *time.Time `bson:"started_at,omitempty" json:"started_at,omitempty"`
-	Deadline                *time.Time `bson:"deadline,omitempty" json:"deadline,omitempty"`
-	FinishedAt              *time.Time `bson:"finished_at,omitempty" json:"finished_at,omitempty"`
-	LastConfirmedAt         *time.Time `bson:"last_confirmed_at,omitempty" json:"last_confirmed_at,omitempty"`
-	ExitCode                *int       `bson:"exit_code,omitempty" json:"exit_code,omitempty"`
-	ReasonCode              string     `bson:"reason_code,omitempty" json:"reason_code,omitempty"`
-	Message                 string     `bson:"message,omitempty" json:"message,omitempty"`
-	ContextPayload          []byte     `bson:"context_payload,omitempty" json:"-"`
-	ContextRevision         int64      `bson:"context_revision" json:"context_revision"`
-	ContextConfirmed        bool       `bson:"context_confirmed" json:"context_confirmed"`
-	FeatureAvailable        bool       `bson:"feature_available" json:"feature_available"`
-	CacheMaintenancePending bool       `bson:"cache_maintenance_pending,omitempty" json:"-"`
-	BrowserPath             string     `bson:"browser_path,omitempty" json:"-"`
+	Spec            Spec       `bson:"spec" json:"-"`
+	State           string     `bson:"state" json:"state"`
+	Phase           string     `bson:"phase,omitempty" json:"phase,omitempty"`
+	Generation      int64      `bson:"generation" json:"generation"`
+	OperationID     string     `bson:"operation_id,omitempty" json:"operation_id,omitempty"`
+	ExecutionID     string     `bson:"execution_id,omitempty" json:"execution_id,omitempty"`
+	Fingerprint     string     `bson:"fingerprint,omitempty" json:"fingerprint,omitempty"`
+	FinalInputs     *Inputs    `bson:"final_inputs,omitempty" json:"final_inputs,omitempty"`
+	Inputs          Inputs     `bson:"inputs" json:"inputs"`
+	StartedAt       *time.Time `bson:"started_at,omitempty" json:"started_at,omitempty"`
+	Deadline        *time.Time `bson:"deadline,omitempty" json:"deadline,omitempty"`
+	FinishedAt      *time.Time `bson:"finished_at,omitempty" json:"finished_at,omitempty"`
+	LastConfirmedAt *time.Time `bson:"last_confirmed_at,omitempty" json:"last_confirmed_at,omitempty"`
+	ExitCode        *int       `bson:"exit_code,omitempty" json:"exit_code,omitempty"`
+	ReasonCode      string     `bson:"reason_code,omitempty" json:"reason_code,omitempty"`
+	Message         string     `bson:"message,omitempty" json:"message,omitempty"`
+	ContextPayload  []byte     `bson:"context_payload,omitempty" json:"-"`
+	// EnvironmentGuide is the text the runtime prepared for the agents'
+	// instruction files at the last confirmed context.
+	EnvironmentGuide        string `bson:"environment_guide,omitempty" json:"-"`
+	ContextRevision         int64  `bson:"context_revision" json:"context_revision"`
+	ContextConfirmed        bool   `bson:"context_confirmed" json:"context_confirmed"`
+	FeatureAvailable        bool   `bson:"feature_available" json:"feature_available"`
+	CacheMaintenancePending bool   `bson:"cache_maintenance_pending,omitempty" json:"-"`
+	BrowserPath             string `bson:"browser_path,omitempty" json:"-"`
 	// APIRefreshRevision is the context revision staged only to republish edited
 	// API connection metadata over a context that was already confirmed.
 	APIRefreshRevision int64 `bson:"api_refresh_revision,omitempty" json:"-"`

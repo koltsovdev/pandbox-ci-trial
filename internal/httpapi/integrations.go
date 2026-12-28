@@ -16,7 +16,7 @@ type integrationAPI struct {
 	auth    authAPI
 }
 
-func (api integrationAPI) register(mux *http.ServeMux) {
+func (api integrationAPI) register(mux routes) {
 	mux.HandleFunc("GET /api/v1/integrations", api.auth.requireOwner(api.status))
 	mux.HandleFunc("POST /api/v1/integrations/codex/check", api.auth.requireOwner(api.retryCodexConnection))
 	mux.HandleFunc("POST /api/v1/integrations/claude/check", api.auth.requireOwner(api.checkClaudeConnection))
