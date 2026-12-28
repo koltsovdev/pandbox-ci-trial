@@ -70,7 +70,7 @@ func TestClaudeConfigurationUsesBoundHomeWithoutReadingCredentials(t *testing.T)
 	if _, err := workspace.MaterializeWorkspace(context.Background(), record, session.PreparationPlan{TargetProfileID: profile.ID, TargetProfileDigest: profile.Digest}); err != nil {
 		t.Fatal(err)
 	}
-	if len(credentials.requested) != 0 || len(runtime.files) != 2 || fileContent(runtime.files, "/home/custom/.claude.json") == nil || fileContent(runtime.files, "/home/custom/.claude/settings.json") == nil {
+	if len(credentials.requested) != 0 || len(runtime.files) != 3 || fileContent(runtime.files, "/home/custom/.claude.json") == nil || fileContent(runtime.files, "/home/custom/.claude/settings.json") == nil {
 		t.Fatalf("unexpected materialization: files=%+v credentials=%v", runtime.files, credentials.requested)
 	}
 }

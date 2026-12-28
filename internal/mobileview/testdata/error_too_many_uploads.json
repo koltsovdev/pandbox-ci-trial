@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "too_many_uploads",
+      "message": "This device has too many uploads in progress"
+    }
+  },
+  "status": 429
+}

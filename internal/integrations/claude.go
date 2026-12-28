@@ -14,28 +14,32 @@ import (
 )
 
 type ClaudeConnectionStatus struct {
-	ContextSettings appRuntime.ClaudeContextSettings `json:"context_settings"`
-	CanLaunch       bool                             `json:"can_launch"`
-	State           string                           `json:"state"`
-	Reason          string                           `json:"reason"`
-	Revision        int64                            `json:"revision"`
-	CheckedAt       *time.Time                       `json:"checked_at"`
-	AuthMethod      string                           `json:"auth_method,omitempty"`
-	Published       bool                             `json:"published"`
-	CheckRunning    bool                             `json:"check_running"`
-	CheckStage      string                           `json:"check_stage,omitempty"`
-	Diagnostic      string                           `json:"diagnostic,omitempty"`
+	ContextSettings    appRuntime.ClaudeContextSettings `json:"context_settings"`
+	CanLaunch          bool                             `json:"can_launch"`
+	State              string                           `json:"state"`
+	Reason             string                           `json:"reason"`
+	Revision           int64                            `json:"revision"`
+	CheckedAt          *time.Time                       `json:"checked_at"`
+	AuthMethod         string                           `json:"auth_method,omitempty"`
+	Published          bool                             `json:"published"`
+	CheckRunning       bool                             `json:"check_running"`
+	CheckStage         string                           `json:"check_stage,omitempty"`
+	Diagnostic         string                           `json:"diagnostic,omitempty"`
+	SubscriptionLimits *agents.SubscriptionUsage        `json:"subscription_limits,omitempty"`
 }
 type claudeConnection struct {
-	ContextSettings    *appRuntime.ClaudeContextSettings `json:"context_settings,omitempty"`
-	Revision           int64                             `json:"revision"`
-	TokenRevision      int64                             `json:"token_revision,omitempty"`
-	Token              string                            `json:"token,omitempty"`
-	PublishedRevision  int64                             `json:"published_revision"`
-	Health             ClaudeConnectionStatus            `json:"health"`
-	PublicationFailure string                            `json:"publication_failure,omitempty"`
-	RejectedRevision   int64                             `json:"rejected_revision,omitempty"`
-	Check              *claudeCheck                      `json:"check,omitempty"`
+	ContextSettings   *appRuntime.ClaudeContextSettings `json:"context_settings,omitempty"`
+	Revision          int64                             `json:"revision"`
+	TokenRevision     int64                             `json:"token_revision,omitempty"`
+	Token             string                            `json:"token,omitempty"`
+	PublishedRevision int64                             `json:"published_revision"`
+	// TokenPublishedAt is when the current token was first delivered: a
+	// process started later uses it. Absent in older records.
+	TokenPublishedAt   *time.Time             `json:"token_published_at,omitempty"`
+	Health             ClaudeConnectionStatus `json:"health"`
+	PublicationFailure string                 `json:"publication_failure,omitempty"`
+	RejectedRevision   int64                  `json:"rejected_revision,omitempty"`
+	Check              *claudeCheck           `json:"check,omitempty"`
 }
 type claudeSessions interface {
 	SessionByID(context.Context, string) (session.Record, error)
@@ -87,6 +91,7 @@ func (s *Service) claudeStatus(ctx context.Context, owner string) (ClaudeConnect
 		status.CheckRunning, status.CheckStage = true, c.Check.Phase
 	}
 
+	status.SubscriptionLimits = s.shownLimits(ctx, owner, agents.Claude, c.limitsAccount())
 	status.CanLaunch = c.Token != "" && c.RejectedRevision != c.Revision && c.Health.Reason != "provider_authentication_failed" && status.Published
 	return status, nil
 }
@@ -135,6 +140,7 @@ func (s *Service) saveClaudeToken(ctx context.Context, owner, token string) erro
 		}
 		if outcome == credentials.WriteApplied {
 			s.claudeLog(ctx, owner, "save", "saved", next.Revision, "", nil)
+			s.forgetLimits(ctx, owner, agents.Claude)
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
