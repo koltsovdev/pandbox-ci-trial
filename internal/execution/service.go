@@ -811,6 +811,9 @@ type agentSubscriptionMessage struct {
 	Cursor             uint64           `json:"cursor"`
 	Stream             string           `json:"stream"`
 	Data               string           `json:"data"`
+	// SandboxOOMKills is the sandbox's own cgroup oom_kill counter, sent
+	// by newer runtime agents with execution.keepalive.
+	SandboxOOMKills *uint64 `json:"sandbox_oom_kills"`
 }
 
 func (m *agentSubscriptionMessage) AgentEnvelope() appRuntime.AgentMessage { return m.AgentMessage }
