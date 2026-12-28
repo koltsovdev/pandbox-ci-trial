@@ -280,7 +280,7 @@ func componentVersionResult(c ComponentCatalog, query string, page, perPage int,
 	}
 	matched := rankedVersions(versions, query)
 	items, next := pageItems(matched, page, perPage)
-	out := ComponentVersionResult{HistoryProgress: CatalogHistoryProgress{Pages: c.Refresh.Continuation.Page, Scanned: c.Refresh.Continuation.ScanComplete}, ServerTime: now.UTC(), Versions: items, SavedReleaseCount: len(c.Releases), Revision: c.Revision, Complete: c.Complete, Fresh: c.Fresh(now), PublishedAt: c.PublishedAt, Latest: c.Latest, Refresh: c.Refresh, NextPage: next, RetryAfterMS: 2000}
+	out := ComponentVersionResult{HistoryProgress: CatalogHistoryProgress{Pages: c.Refresh.Continuation.Page, Scanned: c.Refresh.Continuation.ScanComplete}, ServerTime: now.UTC(), Versions: items, SavedReleaseCount: len(c.Releases), Revision: c.Revision, Complete: c.Complete && !c.HistoryLimited, Fresh: c.Fresh(now), PublishedAt: c.PublishedAt, Latest: c.Latest, Refresh: c.Refresh, NextPage: next, RetryAfterMS: 2000}
 	if c.Refresh.Failure != nil {
 		failure := *c.Refresh.Failure
 		failure.Message = trimLegacySavedReleaseClaim(failure.Message)
@@ -295,7 +295,9 @@ func componentVersionResult(c ComponentCatalog, query string, page, perPage int,
 		}
 		out.Refresh.Failure = &failure
 	}
-	if c.Complete {
+	// A history cut at the provider's ceiling is not the whole history, so it
+	// reports no total and a missing match stays inconclusive.
+	if out.Complete {
 		total := len(matched)
 		out.Total = &total
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
-	"github.com/koltsovdev/pandbox/internal/preparationlimits"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -61,7 +60,7 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 	if spec.Image != spec.LocalImage.ImageID {
 		return notDispatchedResult(&appRuntime.ProvisioningFault{Reason: "image_identity_mismatch"})
 	}
-	engineCPUs, err := r.verifyLocalImage(ctx, spec.LocalImage)
+	_, err = r.verifyLocalImage(ctx, spec.LocalImage)
 	if err != nil {
 		return notDispatchedResult(err)
 	}
@@ -72,6 +71,9 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 		}
 	}
 	if err := spec.SandboxSpec.Validate(); err != nil {
+		return notDispatchedResult(err)
+	}
+	if err := r.verifyToolVolumes(ctx, spec.LocalImage, spec.ToolUnits); err != nil {
 		return notDispatchedResult(err)
 	}
 	if spec.ClaudeAuthOwner != "" {
@@ -107,17 +109,18 @@ func (r *Runtime) EnsureSandbox(ctx context.Context, spec appRuntime.Provisionin
 			return notDispatchedResult(err)
 		}
 	}
-	if r.workspaceLimits != nil && expected.Role == appRuntime.RoleWorkspace {
-		if _, err := r.workspaceLimits.loadWorkspaceResourceLimits(ctx, &options.HostConfig.Resources); err != nil {
+	if expected.Role == appRuntime.RoleLogin {
+		r.ownerResources(ctx, &options.HostConfig.Resources)
+	}
+	admission, err := r.admitPoolCreate(ctx, options.Config.Labels)
+	if err != nil {
+		return notDispatchedResult(err)
+	}
+	options.HostConfig.CgroupParent = admission.parent
+	if expected.Role == appRuntime.RoleWorkspace {
+		if err := r.newWorkspaceResources(ctx, &options.HostConfig.Resources, admission.budget); err != nil {
 			return notDispatchedResult(err)
 		}
-	}
-	if spec.EnvironmentConfirmation {
-		maxNanoCPUs, err := preparationlimits.NanoCPUs(engineCPUs)
-		if err != nil {
-			return notDispatchedResult(&appRuntime.ProvisioningFault{Reason: "engine_cpu_capacity_unavailable", Cause: err})
-		}
-		capConfirmationWorkspaceLimits(&options.HostConfig.Resources, maxNanoCPUs)
 	}
 	if err := r.checkMutation(ctx); err != nil {
 		return notDispatchedResult(err)
@@ -203,6 +206,11 @@ func (r *Runtime) EnsureToolInstaller(ctx context.Context, spec appRuntime.ToolI
 	options.Config.Labels[stepLabel] = spec.StepID
 	options.Config.Labels[specFingerprintLabel] = spec.SpecFingerprint
 	identity := appRuntime.OperationIdentity{InstallationID: r.installationID, SessionID: spec.Workspace.SessionID, Role: toolInstallerRole, OperationID: spec.OperationID, StepID: spec.StepID, SpecFingerprint: spec.SpecFingerprint, ImageID: spec.Bundle.Image}
+	admission, err := r.admitPoolCreate(ctx, options.Config.Labels)
+	if err != nil {
+		return notDispatchedResult(err)
+	}
+	options.HostConfig.CgroupParent = admission.parent
 	if err := r.checkMutation(ctx); err != nil {
 		return appRuntime.ProvisioningResult{}, err
 	}
@@ -233,6 +241,9 @@ func (r *Runtime) EnsureToolInstaller(ctx context.Context, spec appRuntime.ToolI
 	if !observed.EverStarted {
 		if err := r.checkMutation(ctx); err != nil {
 			return appRuntime.ProvisioningResult{}, err
+		}
+		if err := r.admitPoolStart(ctx, observed.ContainerID); err != nil {
+			return notDispatchedResult(err)
 		}
 		if _, err := r.engine.ContainerStart(ctx, observed.ContainerID, client.ContainerStartOptions{}); err != nil {
 			return result(appRuntime.OutcomeUnknown, observed, "installer start outcome unknown"), err
@@ -333,6 +344,9 @@ func (r *Runtime) EnsureInitialStart(ctx context.Context, expected appRuntime.Sa
 	}
 	if err := r.checkMutation(ctx); err != nil {
 		return appRuntime.ProvisioningResult{}, err
+	}
+	if err := r.admitPoolStart(ctx, observed.ContainerID); err != nil {
+		return notDispatchedResult(err)
 	}
 	if _, err := r.engine.ContainerStart(ctx, observed.ContainerID, client.ContainerStartOptions{}); err != nil {
 		return result(appRuntime.OutcomeUnknown, observed, "workspace start outcome unknown"), err

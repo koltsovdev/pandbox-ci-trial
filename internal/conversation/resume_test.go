@@ -15,7 +15,6 @@ func TestFailedResumeMakesTheParticipantUnavailable(t *testing.T) {
 	for _, kind := range []string{"claude", "codex"} {
 		t.Run(kind, func(t *testing.T) {
 			h := newSoloHarness(t, kind)
-			h.setSettings(func(s *Settings) { s.IdleSeconds = 60 })
 			first, err := h.send("k1", Primary, "first")
 			if err != nil {
 				t.Fatal(err)
@@ -32,7 +31,7 @@ func TestFailedResumeMakesTheParticipantUnavailable(t *testing.T) {
 				f.refuse["thread/resume"] = map[string]any{"code": -32600, "message": "no rollout found for thread id " + native}
 			})
 			h.eventually("idle", func() bool {
-				h.clock.Add(61 * time.Second)
+				h.clock.Add(idleTimeout + time.Second)
 				h.onRunner(func(r *runner) { r.housekeeping() })
 				return h.snapshot().View(Primary).State == AgentIdle
 			})
@@ -102,17 +101,12 @@ func TestFailedResumeMakesTheParticipantUnavailable(t *testing.T) {
 	}
 }
 
-// Step 2: a snapshot names the idle stop in force, the owner's
-// idle_seconds as the runner last read it, while the conversation is open;
-// an ended one has none.
+// Open conversations report the fixed idle timeout. Ended conversations omit it.
 func TestSnapshotNamesTheIdleStopInForce(t *testing.T) {
 	h := newSoloHarness(t, "claude")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 42 })
-	h.clock.Add(settingsRefresh + time.Second)
-	h.eventually("read", func() bool {
-		idle := h.snapshot().Snapshot().IdleSeconds
-		return idle != nil && *idle == 42
-	})
+	if idle := h.snapshot().Snapshot().IdleSeconds; idle == nil || *idle != 900 {
+		t.Fatalf("idle_seconds = %v, want 900", idle)
+	}
 	if _, err := h.service.Stop(context.Background(), "owner", h.pair.ID); err != nil {
 		t.Fatal(err)
 	}

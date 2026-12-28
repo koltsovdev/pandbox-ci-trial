@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/mattermost"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
@@ -333,8 +334,10 @@ func TestMattermostStockRoomPresence(t *testing.T) {
 	}, answers: make(chan terminal.CloseAnswer, 1)}
 	profiles := stockWizardProfiles{started: make(chan struct{}, 2), release: make(chan struct{})}
 	var adapterLogs bytes.Buffer
+	sandboxes := seedStockPicker(t, ctx, store)
 	adapter := mattermost.New(mattermost.Dependencies{Credentials: vault, Links: store, Conversations: commands,
-		Profiles: profiles, Sandboxes: stockCommandSandboxes{}, Closer: closer, CloseOps: closer, PublicOrigin: callbackURL,
+		Connections: &chatintegrations.RoomConnections{Store: store, Sandboxes: sandboxes},
+		Profiles:    profiles, Sandboxes: sandboxes, Closer: closer, CloseOps: closer, PublicOrigin: callbackURL,
 		Logger: slog.New(slog.NewTextHandler(&adapterLogs, nil))})
 	mux := http.NewServeMux()
 	api := mattermostAPI{service: adapter}
