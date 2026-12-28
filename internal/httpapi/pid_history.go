@@ -13,7 +13,7 @@ type pidHistoryAPI struct {
 	sessions sessionAPI
 }
 
-func (api pidHistoryAPI) register(mux *http.ServeMux) {
+func (api pidHistoryAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/sessions/{id}/metrics/pids", api.sessions.authorize("sessions:read", api.list))
 }
 
