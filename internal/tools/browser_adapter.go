@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -49,7 +48,7 @@ func (a PlaywrightBrowserAdapter) FreezeRecord(ctx context.Context, choice envir
 	command.Env = append(os.Environ(), "NPM_CONFIG_USERCONFIG=/dev/null", "NPM_CONFIG_CACHE="+filepath.Join(directory, "cache"))
 	output, err := runOwnedCommand(ctx, command)
 	if err != nil {
-		return environment.BrowserChoice{}, nil, nil, fmt.Errorf("freeze Playwright npm lock: %w: %s", err, boundedCommandOutput(output))
+		return environment.BrowserChoice{}, nil, nil, classifyUpstreamCommand(err, output, "freezing_inputs", browserLockSource, ctx.Err())
 	}
 	lock, err := os.ReadFile(filepath.Join(directory, "package-lock.json"))
 	if err != nil {

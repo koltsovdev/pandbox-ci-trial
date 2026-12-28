@@ -89,3 +89,94 @@ func TestTurnEndInvalidatesWorkingWithTheSameOrderingTime(t *testing.T) {
 		t.Fatal("turn end must refresh only the summary while keeping the same activity time and live execution")
 	}
 }
+
+func TestQuestionListSignalsStoredAnswerAndDelivery(t *testing.T) {
+	rooms, _ := newQuestionRooms(t)
+	var mu sync.Mutex
+	var states []string
+	rooms.service.SetConversationChangeNotifier(func(owner, sandbox string) {
+		list, err := rooms.service.Questions(t.Context(), owner)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(list.Open) == 1 && list.Open[0].SessionID == sandbox {
+			states = append(states, list.Open[0].State)
+		}
+		if len(list.Closed) == 1 && list.Closed[0].SessionID == sandbox {
+			states = append(states, list.Closed[0].MessageState)
+		}
+	})
+	h := rooms.running("signals")
+	h.ask("q")
+	if _, err := h.answer("reply", 1, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(states) < 2 || states[0] != QuestionOpen || states[1] != MessageAccepted {
+		t.Errorf("signals before returning the answer = %v, want open then accepted", states)
+	}
+	mu.Unlock()
+	h.deliveredCount(1)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) == 0 || states[len(states)-1] != MessageDelivered {
+		t.Errorf("missing delivery signal: %v", states)
+	}
+}
+
+func TestQuestionListSignalsOnlyVisibleChanges(t *testing.T) {
+	base := Conversation{ID: "room", OwnerID: "owner", SessionID: "sandbox",
+		Questions:     []Question{{Number: 1, State: QuestionAnswered, MessageID: "answer"}},
+		Inbox:         []InboxEntry{{ID: "answer", State: MessageAccepted}, {ID: "other", State: MessageAccepted}},
+		MergeRequests: []MergeRequest{{Number: 2, Stage: MergeOpen, SHA: "old", Pipeline: &MergePipeline{Status: "success"}}, {Number: 3, Stage: MergeChecks}},
+	}
+	for _, tc := range []struct {
+		name   string
+		signal bool
+		change func(*Conversation)
+	}{
+		{"answer text", true, func(c *Conversation) { c.Questions[0].Answer = "updated" }},
+		{"answer sending", true, func(c *Conversation) { c.Inbox[0].State = MessageSending }},
+		{"ordinary message", false, func(c *Conversation) { c.Inbox[1].State = MessageSending }},
+		{"activity", false, func(c *Conversation) { c.ActivityAt = time.Now() }},
+		{"closed by room", false, func(c *Conversation) {
+			c.Questions = append(c.Questions, Question{Number: 4, State: QuestionRoomClosed})
+		}},
+		{"merge appears", true, func(c *Conversation) { c.MergeRequests[1].Stage = MergeOpen }},
+		{"merge leaves", true, func(c *Conversation) { c.MergeRequests[0].Stage = MergeChecks }},
+		{"new commit", true, func(c *Conversation) { c.MergeRequests[0].SHA = "new" }},
+		{"pipeline", true, func(c *Conversation) {
+			c.MergeRequests[0].Pipeline = &MergePipeline{Status: "success", OptionalFailed: 1}
+		}},
+		{"unchanged pipeline", false, func(c *Conversation) { c.MergeRequests[0].Pipeline = &MergePipeline{Status: "success"} }},
+		{"permission", true, func(c *Conversation) { c.MergeRequests[0].CanDecide = true }},
+		{"description", true, func(c *Conversation) { c.MergeRequests[0].Done = "new" }},
+		{"internal decision", false, func(c *Conversation) { c.MergeRequests[0].Choice = &MergeChoice{} }},
+		{"hidden merge", false, func(c *Conversation) { c.MergeRequests[1].SHA = "new" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			service := &Service{}
+			service.SetConversationChangeNotifier(func(string, string) { calls++ })
+			r := runner{service: service, confirmed: base}
+			next := base.Clone()
+			tc.change(&next)
+			r.confirmStored(next)
+			r.confirmStored(next.Clone())
+			if (calls == 1) != tc.signal || calls > 1 {
+				t.Fatalf("list notifications = %d, want signal = %v", calls, tc.signal)
+			}
+		})
+	}
+	finished := base.Clone()
+	finished.Inbox = nil
+	finished.Finished = []Message{{ID: "answer", State: MessageDelivered}}
+	archived := finished.Clone()
+	archived.Finished = nil
+	if !questionCardsChanged(base, finished) || questionCardsChanged(finished, archived) {
+		t.Fatal("only the transition to delivered should notify, not archiving the outcome")
+	}
+}

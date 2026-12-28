@@ -1,0 +1,19 @@
+{
+  "message": {
+    "id": "message-31c",
+    "to": "primary",
+    "state": "delivered",
+    "delivery": "steer",
+    "revision": 2,
+    "text": "Fix the failing test",
+    "attachments": [
+      {
+        "file": "screenshot.png"
+      }
+    ],
+    "accepted_at": "2026-12-02T12:04:00Z",
+    "sent_at": "2026-12-02T12:05:00Z",
+    "delivered_at": "2026-12-02T12:06:00Z",
+    "turn_id": "turn-9a"
+  }
+}
