@@ -87,6 +87,9 @@ func (r *Runtime) StartRetainedWorkspace(ctx context.Context, expected appRuntim
 	if err := r.checkMutation(ctx); err != nil {
 		return before, err
 	}
+	if err := r.admitPoolStart(ctx, expected.ContainerID); err != nil {
+		return before, err
+	}
 	startCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	_, err = r.engine.ContainerStart(startCtx, expected.ContainerID, client.ContainerStartOptions{})
 	cancel()

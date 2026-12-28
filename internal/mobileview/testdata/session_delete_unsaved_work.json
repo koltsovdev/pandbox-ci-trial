@@ -1,0 +1,28 @@
+{
+  "body": {
+    "close_check": {
+      "active_executions": 0,
+      "active_file_writes": 0,
+      "active_terminal": false,
+      "ahead_by": 1,
+      "clean": false,
+      "has_upstream": false,
+      "ignored_files": [],
+      "local_commits": [],
+      "modified_files": [
+        "main.go"
+      ],
+      "stashes": [],
+      "untracked_files": [
+        "notes.md"
+      ]
+    },
+    "deletion_operation_id": "delete-op-2",
+    "error": {
+      "code": "unsaved_work",
+      "message": "Session contains work that may be lost"
+    },
+    "report_truncated": false
+  },
+  "status": 409
+}
