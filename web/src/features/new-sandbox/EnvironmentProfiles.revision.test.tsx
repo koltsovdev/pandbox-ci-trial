@@ -5,6 +5,7 @@ import { MantineProvider } from '@mantine/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type EnvironmentProfile } from '../../api'
 import { EnvironmentProfiles } from './EnvironmentProfiles'
+import { loadedEnvironmentAction } from "./wizard.test-utils";
 
 vi.mock("../auth/AuthGate", () => ({useAuthControls:()=>({requestFresh:vi.fn()})}));
 beforeEach(()=>{vi.spyOn(api,"apiConnections").mockResolvedValue({api_connections:[]})});
@@ -22,7 +23,7 @@ it('reviewer: editing retains the original revision when another browser publish
   const realInterval = window.setTimeout.bind(window)
   vi.spyOn(window,'setTimeout').mockImplementation(((callback: ()=>void, delay?: number, ...args: unknown[]) => { if (delay === 2500) {poll=callback;return 12345}; return realInterval(callback,delay,...args) }) as typeof window.setTimeout)
   render(<MantineProvider><EnvironmentProfiles opened selectedID="profile-a" onSelect={()=>{}} /></MantineProvider>)
-  fireEvent.click(await screen.findByRole('button',{name:/^Edit$/}))
+  await loadedEnvironmentAction(`Edit profile ${original.name}`)
   fireEvent.change(screen.getByRole('textbox',{name:'Profile name'}),{target:{value:'My renamed profile'}})
   list.mockResolvedValue({profiles:[newer], server_time: new Date().toISOString()})
   await act(async()=>{poll!(); await Promise.resolve()})
@@ -47,7 +48,7 @@ it('expires Latest while editing and keeps it expired after selection changes un
   const realInterval = window.setTimeout.bind(window)
   vi.spyOn(window, 'setTimeout').mockImplementation(((callback: () => void, delay?: number, ...args: unknown[]) => { if (delay === 2500) { poll = callback; return 12345 }; return realInterval(callback, delay, ...args) }) as typeof window.setTimeout)
   const view = render(<MantineProvider><EnvironmentProfiles opened selectedID="profile-a" onSelect={onSelect} /></MantineProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: /^Edit$/ }))
+  await loadedEnvironmentAction(`Edit profile ${latest.name}`)
   await waitFor(() => expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({status:'preparing'})), { timeout: 2000 })
   fireEvent.click(screen.getByRole('button', { name: 'Back to New sandbox' }))
   view.rerender(<MantineProvider><EnvironmentProfiles opened selectedID="default" onSelect={onSelect} /></MantineProvider>)

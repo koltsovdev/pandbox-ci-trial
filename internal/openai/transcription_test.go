@@ -39,11 +39,11 @@ func TestTranscribeSendsFixedModelAndOwnerKey(t *testing.T) {
 			t.Errorf("audio = %q", data)
 		}
 		w.Header().Set("X-Request-Id", "req_123")
-		_, _ = io.WriteString(w, `{"text":"Привет, мир","usage":{"type":"duration"}}`)
+		_, _ = io.WriteString(w, `{"text":"Hello ø, world","usage":{"type":"duration"}}`)
 	}))
 	defer server.Close()
 	transcript, err := NewClient(server.URL).Transcribe(context.Background(), "sk-owner", Audio{Data: []byte("opus-bytes"), ContentType: "audio/webm", FileName: "audio.webm"})
-	if err != nil || transcript.Text != "Привет, мир" || transcript.RequestID != "req_123" || transcript.Status != 200 {
+	if err != nil || transcript.Text != "Hello ø, world" || transcript.RequestID != "req_123" || transcript.Status != 200 {
 		t.Fatalf("transcript = %+v, %v", transcript, err)
 	}
 }

@@ -14,7 +14,7 @@ label.form-checkbox {
 .form-checkbox:hover { background: var(--color-hover); }
 .form-checkbox:has(input:checked) { border-color: var(--color-accent-border); background: var(--color-accent-tint); }
 .form-checkbox:has(input:disabled) { color: var(--color-disabled); cursor: default; }
-.form-checkbox input[type="checkbox"] {
+:is(.form-checkbox input[type="checkbox"], .form-checkbox-mark) {
   appearance: none;
   display: grid;
   flex: 0 0 1rem;
@@ -28,8 +28,11 @@ label.form-checkbox {
   background: var(--color-input);
   cursor: inherit;
 }
-.form-checkbox input:is(:checked, :indeterminate) { border-color: var(--color-accent); background: var(--color-accent); }
-.form-checkbox input:checked::before {
+:is(.form-checkbox input:is(:checked, :indeterminate), .form-checkbox-mark[data-checked]) {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+:is(.form-checkbox input:checked, .form-checkbox-mark[data-checked])::before {
   width: .43rem;
   height: .25rem;
   border: solid var(--color-on-accent);

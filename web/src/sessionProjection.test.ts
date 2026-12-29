@@ -51,3 +51,19 @@ it("keeps a newer title when an earlier recap acknowledgement follows the rename
     title: "Latest name", recap_enabled: false, recap_setting_revision: 2, view_revision: 5,
   });
 });
+
+it.each(["REST first", "stream first"])("keeps a reverted title across coalesced updates: %s", order => {
+  const initial = {
+    id: "one", status: "ready", ready_for_work: true, title: "A", view_revision: 10,
+    provisioning: { operation_id: "provision", revision: 5 },
+  } as Session;
+  const renamed = { ...initial, title: "B", view_revision: 11 };
+  // The stream read the session only after the title changed back.
+  const reverted = { ...initial, view_revision: 12 };
+  for (const applyREST of [mergeSessionProjection, mergeSessionMetadata]) {
+    const current = order === "REST first"
+      ? mergeSessionProjection(applyREST(initial, renamed), reverted)
+      : applyREST(mergeSessionProjection(initial, reverted), renamed);
+    expect(current).toMatchObject({ title: "A", view_revision: 12 });
+  }
+});

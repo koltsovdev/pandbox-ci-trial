@@ -34,29 +34,46 @@ func TestNewerReleaseFinishesWhatTheDeployedOneSaved(t *testing.T) {
 	if flag, err = os.ReadFile(dir + "/old-knows-wait"); err != nil {
 		t.Fatal(err)
 	}
-	// What the deployed release saved of a conversation with
-	// recent-configuration fields has none (it writes the whole document):
-	// the owed success is lost, as the contract accepts, and the newer
-	// release runs both without an error and records nothing for them.
+	configFlag, err := os.ReadFile(dir + "/old-knows-configurations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := string(configFlag) == "true"
+	// A release without recent configurations drops the fields on save.
+	// Otherwise the newly active conversation was recorded on activation,
+	// while the stopped one still owes its write until housekeeping runs.
 	for _, c := range []struct {
-		name   string
-		status Status
-	}{{"old-saved-recent-owed", StatusStopped}, {"old-saved-recent-provisioning", StatusActive}} {
+		name     string
+		status   Status
+		recorded bool
+		writes   int
+	}{
+		{"old-saved-recent-owed", StatusStopped, false, 1},
+		{"old-saved-recent-provisioning", StatusActive, true, 0},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := loadHandoff(t, dir, c.name)
-				if h.pair.Configuration != nil || h.pair.SucceededAt != nil || h.pair.ConfigurationRecorded || h.pair.Status != c.status {
+				if (h.pair.Configuration != nil) != kept || (h.pair.SucceededAt != nil) != kept || h.pair.ConfigurationRecorded != (kept && c.recorded) || h.pair.Status != c.status {
 					t.Fatalf("saved by the deployed release: %+v", h.pair)
 				}
 				h.startHandoff()
 				synctest.Wait()
 				time.Sleep(2 * housekeepingPeriod)
 				synctest.Wait()
+				// The handoff carries the conversation, not the recent list.
+				wantWrites := 0
+				if kept {
+					wantWrites = c.writes
+				}
 				entries, err := h.service.RecentConfigurations(context.Background(), h.pair.OwnerID)
-				if err != nil || len(entries) != 0 || h.repo.configurationWrites != 0 {
+				if err != nil || len(entries) != wantWrites || h.repo.configurationWrites != wantWrites {
 					t.Fatalf("recent = %+v %v, writes %d", entries, err, h.repo.configurationWrites)
 				}
-				if s := h.stored(); s.Status != c.status || s.SucceededAt != nil {
+				if wantWrites == 1 && (entries[0].ConversationID != h.pair.ID || !entries[0].SucceededAt.Equal(*h.pair.SucceededAt)) {
+					t.Fatalf("wrong success recorded: %+v", entries[0])
+				}
+				if s := h.stored(); s.Status != c.status || (s.SucceededAt != nil) != kept || s.ConfigurationRecorded != kept {
 					t.Fatalf("after: %+v", s)
 				}
 			})
