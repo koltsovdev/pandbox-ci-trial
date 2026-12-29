@@ -75,10 +75,10 @@ func TestIncompatibleRetentionDurableCASNamespaceAndStartupInventory(t *testing.
 	if err != nil || outcome != session.LifecycleApplied || *next.NamespaceSlot == savedSlot || next.DisplayIdentity.Name == savedName {
 		t.Fatalf("retention released identity=%+v %s %v", next, outcome, err)
 	}
-	if outcome, err := store.RequestSessionDeletion(ctx, rec.ID, "no-confirmation", false, now); err != nil || outcome != session.LifecycleForceRequired {
+	if outcome, err := store.RequestSessionDeletion(ctx, rec.ID, "no-confirmation", session.DeleteOptions{Force: false}, now); err != nil || outcome != session.LifecycleForceRequired {
 		t.Fatalf("nonforce=%s %v", outcome, err)
 	}
-	if outcome, err := store.RequestSessionDeletion(ctx, rec.ID, "confirmed-delete", true, now); err != nil || outcome != session.LifecycleApplied {
+	if outcome, err := store.RequestSessionDeletion(ctx, rec.ID, "confirmed-delete", session.DeleteOptions{Force: true}, now); err != nil || outcome != session.LifecycleApplied {
 		t.Fatal(outcome, err)
 	}
 	stale := rec.Lifecycle.Clone()

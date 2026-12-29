@@ -1,7 +1,3 @@
-.settings-layout[data-active-tab="statistics"] {
-  --settings-gutter: clamp(1rem, 3vw, 1.5rem);
-}
-
 .statistics-design {
   --statistics-surface: var(--color-surface);
   --statistics-border: var(--color-divider);
@@ -23,7 +19,6 @@
   flex-wrap: wrap;
   gap: .8rem 1rem;
 }
-.statistics-sandboxes h3 { margin: 0; font-weight: 650; }
 .statistics-context { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .8rem; margin-top: .35rem; color: var(--statistics-muted); font-size: .84rem; }
 .statistics-series { display: inline-flex; align-items: center; gap: .35rem; color: var(--statistics-selection-color); }
 .statistics-series::before { width: .43rem; height: .43rem; border-radius: 50%; background: currentColor; content: ''; }
@@ -125,7 +120,16 @@
 
 .statistics-sandboxes { min-width: 0; }
 .statistics-sandboxes > header { min-height: 2rem; margin-bottom: .48rem; }
-.statistics-sandboxes h3 { font-size: 1.04rem; }
+.statistics-context h3 { font-size: 1.04rem; color: var(--color-text); margin: 0; font-weight: 650; }
+.statistics-selection { display: flex; align-items: center; gap: .7rem; }
+.statistics-table button.statistics-expand {
+  width: 100%;
+  background: transparent;
+  padding: .7rem;
+  border-top: 1px solid var(--statistics-border);
+  border-radius: 0 0 .75rem .75rem;
+  font-size: .82rem;
+}
 .statistics-sandboxes button.statistics-clear { padding: .25rem .4rem; background: transparent; color: var(--statistics-selection-color); font-size: .82rem; }
 .statistics-table table { width: 100%; margin: 0; table-layout: fixed; border-collapse: collapse; }
 .statistics-table :is(th, td) { padding: .48rem .85rem; border-bottom: 1px solid var(--statistics-border); text-align: end; font-variant-numeric: tabular-nums; }

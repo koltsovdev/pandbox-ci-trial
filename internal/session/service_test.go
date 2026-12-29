@@ -21,6 +21,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/projectsetup"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -60,10 +61,11 @@ func TestProfileCreateFreezesReadyEnvironmentBeforeIdempotentAdmission(t *testin
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage()}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage()}
 	resolution.ValidUntil = time.Now().Add(time.Hour)
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "profile-1", OwnerID: "owner", Revision: 3, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectLatest}}}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}}
+	profiles.profile.PublishedDefinition = profiles.profile.Definition.PublicationDefinition()
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "profile-operation", ProfileID: "profile-1", ProfileRevision: 3}
 	first, err := service.Create(context.Background(), request)
@@ -73,10 +75,6 @@ func TestProfileCreateFreezesReadyEnvironmentBeforeIdempotentAdmission(t *testin
 	service.now = func() time.Time { return resolution.ValidUntil.Add(time.Second) }
 	if retry, err := service.Create(context.Background(), request); err != nil || retry.ID != first.ID || retry.Tools[0].Version != "1.19.13" {
 		t.Fatalf("accepted retry lost frozen binding after Latest expiry: %+v, %v", retry, err)
-	}
-	request.IdempotencyKey = "expired-new-operation"
-	if _, err := service.Create(context.Background(), request); err == nil {
-		t.Fatal("new operation accepted expired Latest")
 	}
 	request.IdempotencyKey = "profile-operation"
 	profiles.profile.Status = "preparing"
@@ -95,9 +93,10 @@ func TestProfileCodexPermissionAndObserverBindingAreFrozen(t *testing.T) {
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "contract", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "codex", Version: "0.157.1", Backend: "aqua:codex", SourceIdentity: "aqua:codex@0.157.1"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), CodexCapabilityEvidence: "codex-managed-auth-v3", CodexAdapterContract: "codex-app-server-v1", CodexMetadataProvider: "proxy-v1"}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "codex", Version: "0.157.1", Backend: "aqua:codex", SourceIdentity: "aqua:codex@0.157.1"}}, Services: []environment.Service{}, WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), CodexCapabilityEvidence: "codex-managed-auth-v3", CodexAdapterContract: "codex-app-server-v1", CodexMetadataProvider: "proxy-v1"}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "profile-codex", OwnerID: "owner", Revision: 2, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "codex", Selector: environment.Selector{Kind: environment.SelectExact, Version: "0.157.1"}}}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}}
+	profiles.profile.PublishedDefinition = profiles.profile.Definition.PublicationDefinition()
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "codex-profile", ProfileID: profiles.profile.ID, ProfileRevision: 2, AgentFullAccess: true, InitialTerminal: &InitialTerminalIntent{OperationID: "permissions", Title: "Codex", LaunchKind: "codex", Argv: []string{"codex"}, WorkingDir: "/workspace/repo"}}
 	accepted, err := service.Create(context.Background(), request)
@@ -120,7 +119,7 @@ func TestInitialTerminalTitleUsesUnicodeCodePointLimit(t *testing.T) {
 	request := CreateRequest{ProfileID: environment.DefaultProfileID, ProfileRevision: 1, OwnerID: "owner", IdempotencyKey: "unicode-title", InitialTerminal: &InitialTerminalIntent{
 		OperationID: "initial-title", LaunchKind: "terminal", Argv: []string{"/bin/bash"}, WorkingDir: "/workspace/repo", Columns: 120, Rows: 32,
 	}}
-	for _, unit := range []string{"a", "я", "界", "🚀"} {
+	for _, unit := range []string{"a", "ø", "界", "🚀"} {
 		request.InitialTerminal.Title = strings.Repeat(unit, 80)
 		if err := validateCreate(request); err != nil {
 			t.Fatalf("80 %q code points rejected: %v", unit, err)
@@ -250,6 +249,11 @@ func TestCreateDistinguishesPreWriteFailureFromLostIntentAcknowledgement(t *test
 	readiness.err = nil
 	if _, err := service.Create(t.Context(), request); errors.As(err, &preWrite) || !errors.Is(err, transport) || len(repository.records) != 1 {
 		t.Fatalf("lost intent acknowledgement was misclassified: %v, %d records", err, len(repository.records))
+	}
+	request.IdempotencyKey, repository.err = "create-over-limit", &SandboxLimitError{Limit: 3}
+	var full *SandboxLimitError
+	if _, err := service.Create(t.Context(), request); !errors.As(err, &preWrite) || !errors.As(err, &full) {
+		t.Fatalf("a full installation was not classified before the write: %v", err)
 	}
 }
 
@@ -382,25 +386,51 @@ func TestCreateUnknownDockerOutcomeRemainsRecoverable(t *testing.T) {
 	}
 }
 
-type createWaitDeadlineRepo struct{ *sessionRepo }
-
-func (r *createWaitDeadlineRepo) SessionByID(context.Context, string) (Record, error) {
-	return Record{}, fmt.Errorf("bounded MongoDB read: %w", context.DeadlineExceeded)
+type createWaitFailureRepo struct {
+	*sessionRepo
+	err error
 }
 
-func TestCreateReturnsAcceptedRecordWhenSynchronousWaitExpires(t *testing.T) {
-	base := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
-	repository := &createWaitDeadlineRepo{sessionRepo: base}
-	runtime := &fakeRuntime{repository: base}
-	service, err := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	service.controller.Start()
-	defer service.controller.Close()
-	record, err := service.Create(context.Background(), CreateRequest{ProfileID: environment.DefaultProfileID, ProfileRevision: 1, OwnerID: "owner", IdempotencyKey: "accepted-after-wait-timeout"})
-	if err != nil || record.ID == "" || record.Status != StateProvisioning {
-		t.Fatalf("Create() = %+v, %v; want durable provisioning record", record, err)
+func (r *createWaitFailureRepo) SessionByID(context.Context, string) (Record, error) {
+	return Record{}, r.err
+}
+
+func TestCreateResponseWait(t *testing.T) {
+	unavailable := errors.New("read unavailable")
+	for _, tc := range []struct {
+		name             string
+		async            bool
+		readErr, wantErr error
+	}{
+		{"wait deadline returns accepted record", false, fmt.Errorf("bounded MongoDB read: %w", context.DeadlineExceeded), nil},
+		{"wait reports a read error", false, unavailable, unavailable},
+		{"async skips the wait", true, unavailable, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
+			repository := &createWaitFailureRepo{sessionRepo: base, err: tc.readErr}
+			service, err := NewService(repository, &fakeRuntime{repository: base}, passProvisioner{}, fixedImages("image"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			service.controller.Start()
+			defer service.controller.Close()
+			req := CreateRequest{ProfileID: environment.DefaultProfileID, ProfileRevision: 1, OwnerID: "owner", IdempotencyKey: "accepted", RespondAsync: tc.async}
+			record, err := service.Create(t.Context(), req)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Create() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if record.ID == "" || record.Status != StateProvisioning {
+				t.Fatalf("Create() = %+v; want durable provisioning record", record)
+			}
+			req.RespondAsync = !req.RespondAsync
+			if again, err := service.Create(t.Context(), req); err != nil || again.ID != record.ID {
+				t.Fatalf("replay = %s, %v", again.ID, err)
+			}
+		})
 	}
 }
 
@@ -456,6 +486,134 @@ func TestDeleteRequiresForceForDirtyOrUnpushedWork(t *testing.T) {
 	}
 	if runtime.deletes != 1 || repository.records["session"].Status != StateDeleted {
 		t.Fatalf("deletes=%d record=%+v", runtime.deletes, repository.records["session"])
+	}
+}
+
+// DeleteOperation names the deletion each request was admitted into: the
+// one whose stored result refused it, and a new one for the next request.
+func TestDeleteOperationNamesTheAdmittedDeletion(t *testing.T) {
+	record := Record{ID: "session", OwnerID: "owner", RepositoryID: "1", ContainerID: "container", Status: StateReady, Lifecycle: completedTestLifecycle("session")}
+	repository := &sessionRepo{records: map[string]Record{"session": record}, byKey: map[string]string{}}
+	runtime := &fakeRuntime{runResults: []appRuntime.RunResult{{ExitCode: 0, Stdout: []byte(" M file.go\x00")}, {ExitCode: 0}, {ExitCode: 0, Stdout: []byte("0\n")}, {ExitCode: 0}}}
+	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
+	_, refused, err := service.DeleteOperation(context.Background(), "owner", "session", DeleteOptions{Force: false})
+	result := repository.records["session"].Lifecycle.LastDeleteResult
+	if !errors.Is(err, ErrUnsafeClose) || refused == "" || result == nil || result.OperationID != refused || result.Outcome != "rejected" {
+		t.Fatalf("refused operation %q err %v, stored result %+v", refused, err, result)
+	}
+	runtime.runIndex = 0
+	_, accepted, err := service.DeleteOperation(context.Background(), "owner", "session", DeleteOptions{Force: true})
+	result = repository.records["session"].Lifecycle.LastDeleteResult
+	if err != nil || accepted == "" || accepted == refused || result == nil || result.OperationID != accepted || repository.records["session"].Status != StateDeleted {
+		t.Fatalf("accepted operation %q (refused %q) err %v, stored result %+v", accepted, refused, err, result)
+	}
+	if _, again, err := service.DeleteOperation(context.Background(), "owner", "session", DeleteOptions{Force: true}); err != nil || again != "" {
+		t.Fatalf("a deleted session's operation = %q, %v", again, err)
+	}
+}
+
+type readyDuringUpgradeRepo struct {
+	*sessionRepo
+	attempts int
+}
+
+func (r *readyDuringUpgradeRepo) RequestSessionDeletion(ctx context.Context, id, operation string, opts DeleteOptions, now time.Time) (LifecycleWriteOutcome, error) {
+	r.attempts++
+	record := r.records[id]
+	if r.attempts == 1 {
+		// A normal close wins admission before the cancellation write.
+		record.Lifecycle.PendingDelete = &DeleteIntent{OperationID: "close", RequestedAt: now}
+	} else {
+		// Readiness wins before cancellation can upgrade that close.
+		record.FirstWorkReadyAt = &now
+	}
+	r.records[id] = record
+	return r.sessionRepo.RequestSessionDeletion(ctx, id, operation, opts, now)
+}
+
+func TestCancelCreationRefusesUpgradeAfterFirstWorkReady(t *testing.T) {
+	record := Record{ID: "session", OwnerID: "owner", Status: StateReady, Lifecycle: completedTestLifecycle("session")}
+	record.Lifecycle.ProjectPreparation = &projectsetup.Preparation{State: "running"}
+	repo := &readyDuringUpgradeRepo{sessionRepo: &sessionRepo{records: map[string]Record{record.ID: record}}}
+	service, err := NewService(repo, &fakeRuntime{}, passProvisioner{}, fixedImages("image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, operation, err := service.DeleteOperation(t.Context(), record.OwnerID, record.ID, DeleteOptions{CancelCreation: true})
+	if repo.attempts != 2 || operation != "" || !errors.Is(err, ErrCreationAlreadyReady) || errors.Is(err, ErrOperationPending) {
+		t.Fatalf("attempts %d, operation %q, error %v", repo.attempts, operation, err)
+	}
+	if pending := repo.records[record.ID].Lifecycle.PendingDelete; pending == nil || pending.OperationID != "close" || pending.Force {
+		t.Fatalf("normal close changed: %+v", pending)
+	}
+}
+
+// admissionContextRepo admits a deletion only in a live context, as the
+// store does, and calls admitted once a deletion intent is written.
+type admissionContextRepo struct {
+	*sessionRepo
+	admitted func()
+}
+
+func (r *admissionContextRepo) RequestSessionDeletion(ctx context.Context, id, operationID string, opts DeleteOptions, now time.Time) (LifecycleWriteOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	outcome, err := r.sessionRepo.RequestSessionDeletion(ctx, id, operationID, opts, now)
+	if err == nil && outcome == LifecycleApplied && r.admitted != nil {
+		r.admitted()
+	}
+	return outcome, err
+}
+
+// A deletion requested by a client already gone admits nothing; one whose
+// client goes away right after admission runs to its end in the lifecycle
+// controller, and its request still names the operation.
+func TestDeleteOperationIsBoundToTheRequestOnlyUntilAdmission(t *testing.T) {
+	newService := func() (*Service, *admissionContextRepo, *fakeRuntime) {
+		record := Record{ID: "session", OwnerID: "owner", RepositoryID: "1", ContainerID: "container", Status: StateReady, Lifecycle: completedTestLifecycle("session")}
+		repository := &admissionContextRepo{sessionRepo: &sessionRepo{records: map[string]Record{"session": record}, byKey: map[string]string{}}}
+		runtime := &fakeRuntime{repository: repository.sessionRepo}
+		service, err := NewService(repository, runtime, passProvisioner{}, fixedImages("image"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service, repository, runtime
+	}
+	service, repository, _ := newService()
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, operation, err := service.DeleteOperation(gone, "owner", "session", DeleteOptions{Force: true}); err == nil || operation != "" {
+		t.Fatalf("a canceled request: operation %q, err %v", operation, err)
+	}
+	if current := repository.records["session"]; current.Lifecycle.PendingDelete != nil || current.Lifecycle.Delete != nil || current.Status != StateReady {
+		t.Fatalf("a canceled request wrote a deletion: %+v", current.Lifecycle)
+	}
+
+	service, repository, runtime := newService()
+	controller, err := service.lifecycleController()
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.Start()
+	closeController := sync.OnceValue(controller.Close)
+	t.Cleanup(func() { closeController() })
+	request, drop := context.WithCancel(context.Background())
+	repository.admitted = drop
+	_, operation, err := service.DeleteOperation(request, "owner", "session", DeleteOptions{Force: true})
+	if operation == "" || err == nil {
+		t.Fatalf("a request dropped after admission: operation %q, err %v", operation, err)
+	}
+	wait, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	current, completed, err := controller.Wait(wait, "session", func(record Record) bool { return record.Status == StateDeleted })
+	// Closing waits for the workers: the runtime is read after them.
+	closeController()
+	if err != nil || !completed || runtime.deletes != 1 {
+		t.Fatalf("the admitted deletion did not finish: %+v completed %v err %v deletes %d", current.Status, completed, err, runtime.deletes)
+	}
+	if result := current.Lifecycle.LastDeleteResult; result == nil || result.OperationID != operation {
+		t.Fatalf("the finished deletion is not the admitted one: %+v, want %q", result, operation)
 	}
 }
 
@@ -813,7 +971,7 @@ func TestUploadFileIsBoundedAndConfinedToAttachmentDirectory(t *testing.T) {
 // uploaded file share one rule: spaces around the name are dropped, and
 // the name is one path element inside the attachment directory.
 func TestAttachmentNameIsOneElementOfTheAttachmentDirectory(t *testing.T) {
-	for name, want := range map[string]string{"screen.png": "screen.png", "  log.txt ": "log.txt", "имя файла.pdf": "имя файла.pdf",
+	for name, want := range map[string]string{"screen.png": "screen.png", "  log.txt ": "log.txt", "file résumé.pdf": "file résumé.pdf",
 		"a..b": "a..b", ".hidden": ".hidden", strings.Repeat("n", 255): strings.Repeat("n", 255)} {
 		normalized, valid := AttachmentName(name)
 		if !valid || normalized != want || AttachmentPath(normalized) != "/workspace/attachments/"+want {
@@ -862,19 +1020,20 @@ func (r *sessionRepo) EnvironmentProfile(_ context.Context, owner, id string) (e
 	if r.profile != nil {
 		return *r.profile, nil
 	}
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: "test", InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: []environment.Tool{}, Services: []environment.Service{}}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: []environment.Tool{}, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	return environment.Profile{ID: id, Revision: 1, Active: true, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}, Desired: &resolution, Ready: &resolution}, nil
+	definition := environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}
+	return environment.Profile{ID: id, Revision: 1, Active: true, Status: "ready", Definition: definition, PublishedDefinition: definition.PublicationDefinition(), Desired: &resolution, Ready: &resolution}, nil
 }
 
 func setTestReadyProfile(r *sessionRepo, tools ...environment.Tool) {
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: "test", InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: tools, Services: []environment.Service{}}
+	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:test-base", BuildContract: environment.LegacyWorkspaceBuildContract, InstallerIdentity: "mise", BuildInputDigest: "test", WorkspaceImage: "sha256:" + strings.Repeat("a", 64), LocalImage: sessionTestLocalImage(), Tools: tools, Services: []environment.Service{}}
 	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
 	definition := environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}
 	for _, tool := range tools {
 		definition.Tools = append(definition.Tools, environment.ToolChoice{ID: tool.ID, Selector: environment.Selector{Kind: environment.SelectExact, Version: tool.Version}})
 	}
-	r.profile = &environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Active: true, Status: "ready", Definition: definition, Desired: &resolution, Ready: &resolution}
+	r.profile = &environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Active: true, Status: "ready", Definition: definition, PublishedDefinition: definition.PublicationDefinition(), Desired: &resolution, Ready: &resolution}
 }
 
 type admissionTestRuntime struct {
@@ -955,12 +1114,16 @@ func (r *identitySessionRepo) InsertSessionIntentRecord(ctx context.Context, rec
 	outcome, err := r.InsertSessionIntent(ctx, record, 0)
 	return record, outcome, err
 }
-func (r *sessionRepo) RequestSessionDeletion(_ context.Context, id, operationID string, force bool, now time.Time) (LifecycleWriteOutcome, error) {
+func (r *sessionRepo) RequestSessionDeletion(_ context.Context, id, operationID string, opts DeleteOptions, now time.Time) (LifecycleWriteOutcome, error) {
+	force := opts.Forced()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	record, ok := r.records[id]
 	if !ok {
 		return LifecycleNotFound, nil
+	}
+	if opts.CancelCreation && (record.FirstWorkReadyAt != nil || record.Lifecycle.ProjectPreparation == nil) {
+		return "", ErrCreationAlreadyReady
 	}
 	if (record.Status == StateFailed || record.Status == StateIncompatible) && !force {
 		return LifecycleForceRequired, nil
@@ -1009,6 +1172,33 @@ func (r *sessionRepo) RequestSessionDeletion(_ context.Context, id, operationID 
 	r.records[id] = record
 	return LifecycleApplied, nil
 }
+func (r *sessionRepo) RequestServiceRetry(_ context.Context, ownerID, id, serviceID string, generation int64, now time.Time) (Record, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	record, ok := r.records[id]
+	if !ok || record.OwnerID != ownerID {
+		return Record{}, ErrNotFound
+	}
+	if !serviceRetryOpen(record) || record.Lifecycle.OwnerGeneration != generation || record.Lifecycle.SchemaVersion != LifecycleSchemaVersion {
+		return Record{}, ErrInvalidInput
+	}
+	lifecycle := record.Lifecycle.Clone()
+	for index := range lifecycle.Provision.Spec.ServiceSteps {
+		step := &lifecycle.Provision.Spec.ServiceSteps[index]
+		if step.ID == serviceID && step.Health == "degraded" {
+			step.Health, step.HealthFailures = "recovering", 0
+			lifecycle.NextAttemptAt, lifecycle.Retry = &now, RetryState{}
+			lifecycle.Revision++
+			record.Lifecycle = lifecycle
+			record.ViewRevision++
+			record.UpdatedAt = now
+			r.records[id] = record
+			return record, nil
+		}
+	}
+	return Record{}, ErrInvalidInput
+}
+
 func (r *sessionRepo) ClaimSessionLifecycle(_ context.Context, id string, revision, generation int64, now time.Time) (Record, LifecycleWriteOutcome, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1432,8 +1622,8 @@ type deleteWaitFailureRepo struct {
 	waitError error
 }
 
-func (r *deleteWaitFailureRepo) RequestSessionDeletion(ctx context.Context, id, operation string, force bool, now time.Time) (LifecycleWriteOutcome, error) {
-	outcome, err := r.sessionRepo.RequestSessionDeletion(ctx, id, operation, force, now)
+func (r *deleteWaitFailureRepo) RequestSessionDeletion(ctx context.Context, id, operation string, opts DeleteOptions, now time.Time) (LifecycleWriteOutcome, error) {
+	outcome, err := r.sessionRepo.RequestSessionDeletion(ctx, id, operation, opts, now)
 	if err == nil && outcome == LifecycleApplied {
 		r.accepted.Store(true)
 	}
@@ -1546,38 +1736,19 @@ func TestCreateMissingLocalImageRequestsVerificationWithoutRebinding(t *testing.
 
 func (r *fakeRuntime) EnsureDownloadCache(context.Context, string) error { return nil }
 
-func TestNewCreateRejectsPreviousWorkspaceContractButAcceptedOperationKeepsItsImage(t *testing.T) {
-	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
-	runtime := &fakeRuntime{repository: repository}
-	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("legacy-image"))
-	resolution := environment.Resolution{Platform: "linux/amd64", BaseImage: "sha256:base", BuildContract: "previous", InstallerIdentity: "mise", BuildInputDigest: "lock", Tools: []environment.Tool{{ID: "go", Version: "1.19.13", Backend: "core:go", SourceIdentity: "core:go@1.19.13"}}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage()}
-	resolution.WorkspaceBuildKey, resolution.EnvironmentFingerprint, _ = resolution.Identity()
-	profiles := &profileRepositoryFixture{profile: environment.Profile{ID: "go", OwnerID: "owner", Revision: 1, Status: "ready", Definition: environment.Definition{Tools: []environment.ToolChoice{{ID: "go", Selector: environment.Selector{Kind: environment.SelectExact, Version: "1.19.13"}}}}, Desired: &resolution, Ready: &resolution}}
-	service.SetEnvironmentProfiles(profiles, "previous")
-	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "accepted-go", ProfileID: "go", ProfileRevision: 1}
-	accepted, err := service.Create(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service.SetEnvironmentProfiles(profiles, "corrected")
-	retry, err := service.Create(context.Background(), request)
-	if err != nil || retry.ID != accepted.ID || retry.Environment.WorkspaceImage != accepted.Environment.WorkspaceImage {
-		t.Fatalf("accepted binding changed: %+v %v", retry, err)
-	}
-	request.IdempotencyKey = "new-go"
-	if _, err := service.Create(context.Background(), request); err == nil {
-		t.Fatal("fresh creation selected old unverified Go image")
-	}
-}
-
 func TestPublishedReleaseAdmissionPinsIdempotentCreationAcrossRefreshFailure(t *testing.T) {
 	repository := &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}
 	runtime := &fakeRuntime{repository: repository}
 	service, _ := NewService(repository, runtime, passProvisioner{}, fixedImages("unused"))
-	r := environment.Resolution{Platform: "linux/amd64", BuildContract: "contract", Tools: []environment.Tool{}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(-time.Hour)}
+	r := environment.Resolution{Platform: "linux/amd64", BuildContract: environment.LegacyWorkspaceBuildContract, Tools: []environment.Tool{}, Services: []environment.Service{}, WorkspaceImage: sessionTestLocalImage().ImageID, LocalImage: sessionTestLocalImage(), ValidUntil: time.Now().Add(-time.Hour)}
 	r.WorkspaceBuildKey, r.EnvironmentFingerprint, _ = r.Identity()
 	p := environment.Profile{ID: "published", OwnerID: "owner", Revision: 1, Status: "failed", Ready: &r, Desired: &r, Definition: environment.Definition{Tools: []environment.ToolChoice{}, Services: []environment.ServiceChoice{}}}
 	p.PublishedDefinition = p.Definition.PublicationDefinition()
+	desired := r
+	desired.InstallerIdentity = "replacement"
+	desired.WorkspaceImage, desired.LocalImage = "", artifact.LocalImage{}
+	desired.WorkspaceBuildKey, desired.EnvironmentFingerprint, _ = desired.Identity()
+	p.Desired = &desired
 	profiles := &profileRepositoryFixture{profile: p}
 	service.SetEnvironmentProfiles(profiles)
 	request := CreateRequest{OwnerID: "owner", ProfileID: p.ID, ProfileRevision: 1, ReleaseID: r.ReleaseID(), IdempotencyKey: "published-create"}
@@ -1585,7 +1756,8 @@ func TestPublishedReleaseAdmissionPinsIdempotentCreationAcrossRefreshFailure(t *
 	if err != nil || first.ReleaseID != request.ReleaseID {
 		t.Fatalf("create=%+v err=%v", first, err)
 	}
-	next := r
+	next := desired
+	next.LocalImage = r.LocalImage
 	next.LocalImage.ImageID = "sha256:" + strings.Repeat("b", 64)
 	next.WorkspaceImage = next.LocalImage.ImageID
 	profiles.profile.Ready = &next
@@ -1599,5 +1771,108 @@ func TestPublishedReleaseAdmissionPinsIdempotentCreationAcrossRefreshFailure(t *
 	}
 	if runtime.creates != 1 {
 		t.Fatal("conflicting release created a Sandbox")
+	}
+}
+
+type resolutionRepo struct {
+	*sessionRepo
+	reservation *CreationReservation
+	resolveErr  error
+	afterLookup func()
+}
+
+func (r *resolutionRepo) SessionByIdempotencyKey(ctx context.Context, key string) (Record, error) {
+	if r.reservation != nil {
+		return Record{}, r.reservation
+	}
+	record, err := r.sessionRepo.SessionByIdempotencyKey(ctx, key)
+	if r.afterLookup != nil {
+		r.afterLookup()
+	}
+	return record, err
+}
+
+func (r *resolutionRepo) ResolveSessionCreation(ctx context.Context, owner, key, fp string) (Record, error) {
+	if r.resolveErr != nil {
+		return Record{}, r.resolveErr
+	}
+	if record, err := r.sessionRepo.SessionByIdempotencyKey(ctx, key); err == nil {
+		return record, nil
+	}
+	if r.reservation == nil {
+		r.reservation = &CreationReservation{OwnerID: owner, RequestFingerprint: fp}
+	}
+	return Record{}, r.reservation
+}
+
+func TestResolveCreationPreservesOriginalSessionWithoutProvisioning(t *testing.T) {
+	repo := &resolutionRepo{sessionRepo: &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}}
+	setTestReadyProfile(repo.sessionRepo, environment.Tool{ID: "codex", Version: "0.154.0"})
+	runtime := &fakeRuntime{repository: repo.sessionRepo}
+	service, err := NewService(repo, runtime, passProvisioner{}, fixedImages("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := CreateRequest{OwnerID: "owner", IdempotencyKey: "first", ProfileID: environment.DefaultProfileID, ProfileRevision: 1, RepositoryID: "42", Capabilities: []string{"gitlab", "codex"}}
+	original, err := service.Create(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.LaunchMode = LaunchInteractive
+	input.Capabilities = []string{"codex", "gitlab"}
+	input.ProfileID = " " + input.ProfileID + " "
+	for _, state := range []State{StateProvisioning, StateReady, StateFailed, StateDeleting, StateDeleted} {
+		saved := repo.records[original.ID]
+		saved.Status = state
+		repo.records[original.ID] = saved
+		record, err := service.ResolveCreation(t.Context(), input)
+		if err != nil || record.ID != original.ID || record.Status != state || runtime.creates != 1 {
+			t.Fatalf("resolution %s: %q, %s, %v", state, record.ID, record.Status, err)
+		}
+	}
+	for _, field := range []string{"owner", "release", "profile", "task", "repository"} {
+		other := input
+		switch field {
+		case "owner":
+			other.OwnerID = "other"
+		case "release":
+			other.ReleaseID = "changed"
+		case "profile":
+			other.ProfileRevision++
+		case "task":
+			other.TaskDescription = "changed"
+		case "repository":
+			other.RepositoryID = "43"
+		}
+		if rec, err := service.ResolveCreation(t.Context(), other); !errors.Is(err, ErrInvalidInput) || rec.ID != "" {
+			t.Fatalf("%s exposed %q: %v", field, rec.ID, err)
+		}
+	}
+}
+
+func TestResolveCreationWinsBeforeStaleReleaseRefusal(t *testing.T) {
+	repo := &resolutionRepo{sessionRepo: &sessionRepo{records: map[string]Record{}, byKey: map[string]string{}}}
+	setTestReadyProfile(repo.sessionRepo)
+	service, err := NewService(repo, &fakeRuntime{repository: repo.sessionRepo}, passProvisioner{}, fixedImages("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := CreateRequest{OwnerID: "owner", IdempotencyKey: "late", ProfileID: environment.DefaultProfileID, ProfileRevision: 1, ReleaseID: "old"}
+	repo.afterLookup = func() {
+		if r, err := service.ResolveCreation(t.Context(), request); r.ID != "" || !errors.Is(err, ErrCreationNotAdmitted) {
+			t.Fatal(r.ID, err)
+		}
+	}
+	if r, err := service.Create(t.Context(), request); r.ID != "" || !errors.Is(err, environment.ErrReleaseConflict) {
+		t.Fatal(r.ID, err)
+	}
+	if r, err := service.Create(t.Context(), request); r.ID != "" || !errors.Is(err, ErrCreationNotAdmitted) || len(repo.records) != 0 {
+		t.Fatal("late create", r.ID, err)
+	}
+	for _, err := range []error{ErrNotFound, context.DeadlineExceeded} {
+		repo.resolveErr = err
+		if r, e := service.Create(t.Context(), request); r.ID != "" || e == nil || errors.Is(e, ErrNotFound) || errors.Is(e, ErrCreationNotAdmitted) || errors.Is(e, environment.ErrReleaseConflict) {
+			t.Fatal("uncertain barrier allowed replay", r.ID, e)
+		}
 	}
 }

@@ -2,15 +2,18 @@ package gitlab
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/mergerequest"
 )
 
-var ErrRateLimited = errors.New("GitLab rate limit was reached")
+var ErrRateLimited = fmt.Errorf("GitLab %w", mergerequest.ErrRateLimited)
 
 type RateLimitError struct {
 	RetryAt time.Time

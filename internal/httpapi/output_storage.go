@@ -17,7 +17,7 @@ type outputStorageAPI struct {
 	auth   authAPI
 }
 
-func (api outputStorageAPI) register(mux *http.ServeMux) {
+func (api outputStorageAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/settings/execution-output", api.authorize(api.get))
 	mux.HandleFunc("PUT /v1/settings/execution-output", api.auth.mutation(api.authorize(api.update)))
 }
