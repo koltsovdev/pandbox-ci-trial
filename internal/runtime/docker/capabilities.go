@@ -18,6 +18,7 @@ import (
 	"github.com/moby/moby/client"
 	"golang.org/x/mod/semver"
 
+	"github.com/koltsovdev/pandbox/internal/resourcegroup"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -156,10 +157,9 @@ func (r *Runtime) VerifyCapabilities(parent context.Context, image string) (err 
 		return err
 	}
 	// Probe the same shared resource profile as production Sandboxes.
-	// Explicit -1 overrides any Docker daemon default PID cap.
-	pids := int64(-1)
-	init := true
-	created, err := r.engine.ContainerCreate(ctx, client.ContainerCreateOptions{Name: name, Config: &containertypes.Config{Image: image, User: "root", Entrypoint: []string{"/bin/sh"}, Cmd: []string{"-c", "sleep 75"}, Labels: labels}, HostConfig: &containertypes.HostConfig{Init: &init, NetworkMode: containertypes.NetworkMode(name), ReadonlyRootfs: true, CapDrop: []string{"ALL"}, CapAdd: []string{"SETUID", "SETGID"}, CgroupnsMode: containertypes.CgroupnsModePrivate, SecurityOpt: []string{"no-new-privileges:true", "writable-cgroups:true"}, Resources: containertypes.Resources{PidsLimit: &pids}, Tmpfs: map[string]string{"/tmp": "rw,noexec,nosuid,size=256m"}, Mounts: []mounttypes.Mount{{Type: mounttypes.TypeVolume, Source: name, Target: "/probe"}}}})
+	host := sandboxProbeHostConfig(containertypes.NetworkMode(name), "")
+	host.Mounts = []mounttypes.Mount{{Type: mounttypes.TypeVolume, Source: name, Target: "/probe"}}
+	created, err := r.engine.ContainerCreate(ctx, client.ContainerCreateOptions{Name: name, Config: &containertypes.Config{Image: image, User: "root", Entrypoint: []string{"/bin/sh"}, Cmd: []string{"-c", "sleep 75"}, Labels: labels}, HostConfig: host})
 	if err != nil {
 		return err
 	}
@@ -189,6 +189,9 @@ func (r *Runtime) VerifyCapabilities(parent context.Context, image string) (err 
 	observed, err := r.engine.ExecInspect(ctx, execution.ID, client.ExecInspectOptions{})
 	if err != nil {
 		return err
+	}
+	if !observed.Running && observed.ExitCode == resourcegroup.ProbeKillMissing {
+		return resourcegroup.ErrKillMissing
 	}
 	if observed.Running || observed.ExitCode != 0 {
 		return errors.New("docker runtime/cgroup capability probe failed")
@@ -312,6 +315,18 @@ func hasSmallIPv4Subnet(ipam networktypes.IPAM) bool {
 		found = true
 	}
 	return found
+}
+
+// sandboxProbeHostConfig is the sandbox cgroup profile of the capability
+// probe and of the pool's path probe; each sets its network and cgroup
+// parent and may add mounts or a smaller /tmp. Explicit -1 overrides any
+// Docker daemon default PID cap.
+func sandboxProbeHostConfig(network containertypes.NetworkMode, cgroupParent string) *containertypes.HostConfig {
+	pids := int64(-1)
+	init := true
+	return &containertypes.HostConfig{Init: &init, NetworkMode: network, ReadonlyRootfs: true, CapDrop: []string{"ALL"}, CapAdd: []string{"SETUID", "SETGID"},
+		CgroupnsMode: containertypes.CgroupnsModePrivate, SecurityOpt: []string{"no-new-privileges:true", "writable-cgroups:true"},
+		Resources: containertypes.Resources{PidsLimit: &pids, CgroupParent: cgroupParent}, Tmpfs: map[string]string{"/tmp": "rw,noexec,nosuid,size=256m"}}
 }
 
 func (r *Runtime) cleanupCapabilityProbe(ctx context.Context, name string, labels map[string]string) error {

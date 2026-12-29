@@ -146,3 +146,42 @@ func TestTokenNeverAppearsInErrors(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestTokenLoginNamesTheAccountOfTheGivenToken(t *testing.T) {
+	var authorization string
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+		userHandler(nil)(w, r)
+	})
+	if login, err := client.TokenLogin(context.Background(), "ghp_materialized"); err != nil || login != "octo" || authorization != "Bearer ghp_materialized" {
+		t.Fatalf("login = %q, %v (authorization %q)", login, err, authorization)
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_materialized"); err == nil {
+		t.Fatal("a response without a login was accepted")
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_revoked"); !errors.Is(err, ErrAuthorizationRejected) {
+		t.Fatalf("revoked token err = %v", err)
+	}
+}
+
+func TestRepositoryListIgnoresPullRequestPauses(t *testing.T) {
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			_, _ = w.Write([]byte(`[{"id":7}]`))
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	if err := client.Close(t.Context(), "owner", pullRef); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+	if _, err := client.graphQL(t.Context(), "token", graphQuery{}); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+	repos, _, err := client.ListRepositories(t.Context(), "owner", 1)
+	if err != nil || len(repos) != 1 || repos[0].ID != 7 {
+		t.Fatal(repos, err)
+	}
+}

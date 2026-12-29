@@ -18,8 +18,8 @@ Remove credentials and private workspace data from examples and logs.
 
 ## Local checks
 
-Use Go 1.26.11 or newer, Node.js 22.12 or newer, and npm. Run these commands
-from the repository root:
+Use Go 1.26.12 or newer, Node.js 22.22.2+ (22.x), 24.15+ (24.x) or 26+,
+and npm. Run these commands from the repository root:
 
 ```sh
 make test
