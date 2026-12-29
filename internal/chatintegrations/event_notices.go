@@ -1,8 +1,12 @@
 package chatintegrations
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
+	"time"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/conversation"
@@ -10,6 +14,52 @@ import (
 )
 
 const SandboxRecoveryRequired = "sandbox_recovery_required"
+
+const SandboxClosedNotice = "The sandbox was closed. The connection has ended."
+
+const sandboxDeleteIncompleteNotice = "The sandbox deletion did not finish. The conversation has stopped."
+
+const sandboxDeletionReadTimeout = time.Second
+
+func SandboxDeletionNotice(event conversation.Event) string {
+	if event.Type != conversation.EventConversationStatus || event.Data["status"] != string(conversation.StatusStopped) {
+		return ""
+	}
+	switch event.Data["reason"] {
+	case conversation.ReasonSandboxClosed:
+		return SandboxClosedNotice
+	case conversation.ReasonSandboxDeleteIncomplete:
+		return sandboxDeleteIncompleteNotice
+	default:
+		return ""
+	}
+}
+
+// ResolveSandboxDeletionEvent lets a successful deletion replace its stop
+// notices with one line. Until the outcome is stored, the delivery reader
+// waits at the original sequence and retries against a fresh snapshot.
+func ResolveSandboxDeletionEvent(ctx context.Context, current conversation.Conversation, event conversation.Event,
+	readConversation func(context.Context, string) (conversation.Conversation, error),
+) (resolved conversation.Event, pending bool) {
+	if event.Data["reason"] != conversation.ReasonSandboxClosed || (event.Type != conversation.EventMessageUnknown &&
+		(event.Type != conversation.EventAgentTurn || event.Data["phase"] != "completed")) {
+		return event, false
+	}
+	if !current.Status.Terminal() {
+		read, cancel := context.WithTimeout(ctx, sandboxDeletionReadTimeout)
+		defer cancel()
+		stored, err := readConversation(read, current.ID)
+		if !errors.Is(err, conversation.ErrNotFound) && (err != nil || !stored.Status.Terminal()) {
+			return event, true
+		}
+		current = stored
+	}
+	if current.Status != conversation.StatusStopped || current.StatusReason != conversation.ReasonSandboxClosed {
+		event.Data = maps.Clone(event.Data)
+		event.Data["reason"] = conversation.ReasonProcessStopped
+	}
+	return event, false
+}
 
 // AgentDisplayName describes an agent named in a notice. AuthorLabel
 // separately controls the optional author line on an outgoing message.
@@ -79,6 +129,9 @@ func DeliveryReason(reason string) string {
 }
 
 func NeedsOwnerDeliveryNotice(event conversation.Event) bool {
+	if event.Data["reason"] == conversation.ReasonSandboxClosed {
+		return false
+	}
 	return event.Type == conversation.EventMessageUnknown ||
 		event.Type == conversation.EventMessageDropped && event.Data["reason"] == SandboxRecoveryRequired
 }

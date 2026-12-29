@@ -5,6 +5,7 @@ import { MantineProvider } from '@mantine/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type EnvironmentProfile } from '../../api'
 import { EnvironmentProfiles } from './EnvironmentProfiles'
+import { loadedEnvironmentAction, setting } from "./wizard.test-utils";
 import { ProfileEditor, startEditor } from './ProfileEditor'
 
 vi.mock("../auth/AuthGate", () => ({useAuthControls:()=>({requestFresh:vi.fn()})}));
@@ -22,7 +23,7 @@ const profile = (candidate: EnvironmentProfile['candidate']): EnvironmentProfile
 async function edit(p: EnvironmentProfile) {
   vi.spyOn(api,'environmentProfiles').mockResolvedValue({profiles:[p], server_time: new Date().toISOString()})
   render(<MantineProvider><EnvironmentProfiles opened selectedID="profile-a" onSelect={()=>{}} /></MantineProvider>)
-  fireEvent.click(await screen.findByRole('button',{name:/^Edit$/}))
+  await loadedEnvironmentAction(`Edit profile ${p.name}`)
 }
 
 it('opens the pending candidate and reports that it is being verified', async () => {
@@ -40,7 +41,7 @@ it('saving the unchanged candidate sends no definition edit', async () => {
   const update = vi.spyOn(api,'updateEnvironmentProfile')
   await edit(profile({definition:pending,state:'verifying'}))
   fireEvent.click(screen.getByRole('button',{name:'Save changes'}))
-  expect(await screen.findByRole('button',{name:/^Edit$/})).toBeInTheDocument()
+  await waitFor(()=>expect(setting('Environment')).toHaveTextContent('Backend'))
   expect(update).not.toHaveBeenCalled()
 })
 

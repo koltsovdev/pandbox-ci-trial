@@ -280,12 +280,89 @@ class PublicCutoverTest(unittest.TestCase):
         operation.begin = Mock(side_effect=lambda *_: setattr(operation, 'intent', self.intent))
         with patch('public_update.published_images'), patch('public_update.record_release', return_value=self.graph_b), \
              patch('public_update.preserve_bundle'), patch.object(updater, 'verify_compose'), \
-             patch.object(updater, 'prepare_buildkit_image'), patch.object(updater, 'probe_preflight'):
+             patch.object(updater, 'probe_preflight'), patch.object(updater, 'pool_transition', return_value=False):
             with self.assertRaises(TypeError):
                 operation.update(self.graph_b['version'])
         operation.return_without_write.assert_called_once_with()
         operation.start_candidate.assert_not_called()
         self.assertEqual(operation.step, 'pre_update_backup')
+
+    def pool_update(self, rooms, steps):
+        operation = self.maintenance
+        operation.intent = None
+        operation.graph.side_effect = lambda record, **kwargs: (record, SimpleNamespace(version=self.graph_a['version']))
+        operation.observe_current = Mock(return_value={'mongo': {'Id': 'mongo'}})
+        operation.scratch = self.state
+        operation.stage = Mock(return_value=SimpleNamespace(archive_name='verified.tar'))
+        operation.trust = {}
+        operation.verify_infrastructure, operation.restore_mongo_command = Mock(), Mock()
+        operation.begin = Mock(side_effect=lambda *_: (steps.append('begin'), setattr(operation, 'intent', self.intent)))
+        operation.begin_backup = Mock(side_effect=lambda *_: steps.append('backup'))
+        operation.start_candidate = Mock(side_effect=lambda *_: steps.append('start') or 'committed')
+        operation.installation = {'platform': 'linux/amd64', 'project_name': 'proof', 'installation_id': 'fixture'}
+        self.engine.context = 'engine'
+        with patch('public_update.published_images'), patch('public_update.record_release', return_value=self.graph_b), \
+             patch('public_update.preserve_bundle'), patch.object(updater, 'verify_compose'), \
+             patch.object(updater, 'probe_preflight'), patch.object(updater, 'pool_transition', return_value=True), \
+             patch.object(updater, 'open_rooms', side_effect=lambda *args: steps.append('rooms') or rooms) as checked:
+            try:
+                return operation.update(self.graph_b['version'])
+            finally:
+                checked.assert_called_once_with(self.engine, operation.installation, 'mongo')
+
+    def test_first_pool_release_refuses_open_rooms_before_any_stop(self):
+        steps = []
+        with self.assertRaisesRegex(Refusal, 'Please close all rooms'):
+            self.pool_update((False, ['sandbox']), steps)
+        self.assertEqual(steps, ['rooms'])
+
+    def test_first_pool_release_checks_rooms_before_it_begins(self):
+        steps = []
+        self.assertEqual(self.pool_update((False, []), steps), 'committed')
+        self.assertEqual(steps, ['rooms', 'begin', 'backup', 'start'])
+
+    def test_the_slice_is_checked_before_the_intent_and_the_backup(self):
+        steps = []
+        def busy(engine, installation, graph):
+            steps.append('slice')
+            self.assertLessEqual(engine.deadline, deadline - updater.ROLLBACK_SECONDS)
+            raise Refusal(updater.ROOMS_OPEN, code=updater.ROOMS_OPEN_CODE)
+        deadline = self.engine.deadline = time.monotonic() + 600
+        with patch.object(updater, 'check_candidate_slice', side_effect=busy), \
+                self.assertRaisesRegex(Refusal, 'Please close all rooms') as caught:
+            self.pool_update((False, []), steps)
+        self.assertEqual(caught.exception.code, updater.ROOMS_OPEN_CODE)
+        self.assertEqual(steps, ['rooms', 'slice'])
+        self.assertEqual(self.engine.deadline, deadline)
+
+    def pool_backup(self, rooms, steps):
+        operation = self.maintenance
+        authority = SimpleNamespace(container=SimpleNamespace(id='mongo'), network_id='network')
+        operation.mongo = Mock(return_value=(authority, VolumeIdentity('volume', 'created')))
+        operation.quiet = Mock(side_effect=lambda *_: steps.append('quiet'))
+        operation.capture_auth = Mock(side_effect=lambda *_: steps.append('capture_auth'))
+        operation.seal_backup = Mock(side_effect=lambda *_: steps.append('seal'))
+        operation.pool_transition = True
+        copy = Mock()
+        copy.stop.side_effect = lambda *args, before_mongo_stop, **kwargs: (steps.append('stop'), before_mongo_stop(), SimpleNamespace(mongo='stopped'))[-1]
+        operation.copy_engine = Mock(return_value=copy)
+        inventory = {service: dict(Id=service, Image='image') for service in ('pandbox', 'tool-worker', 'mongo')}
+        with patch.object(updater, 'open_rooms', side_effect=lambda *args: steps.append('rooms') or rooms), \
+             patch('public_update.asdict', side_effect=vars):
+            operation.begin_backup(self.graph_a, inventory)
+
+    def test_room_opened_before_the_mongo_stop_refuses_the_backup(self):
+        steps = []
+        with self.assertRaisesRegex(Refusal, 'Please close all rooms'):
+            self.pool_backup((True, []), steps)
+        self.assertEqual(steps, ['quiet', 'stop', 'quiet', 'rooms'])
+        self.assertNotIn('source_stop', self.intent)
+
+    def test_rooms_are_rechecked_after_the_writers_stop_and_before_the_auth_capture(self):
+        steps = []
+        self.pool_backup((False, []), steps)
+        self.assertEqual(steps, ['quiet', 'stop', 'quiet', 'rooms', 'capture_auth', 'seal'])
+        self.assertEqual(self.intent['source_stop'], {'mongo': 'stopped'})
 
     def test_maintenance_auth_uses_exact_release_image_and_private_read_only_inputs(self):
         operation = self.maintenance

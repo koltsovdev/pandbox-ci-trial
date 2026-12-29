@@ -1,3 +1,4 @@
+import { streamDisconnected } from "./browserPerformance";
 import {
   receivedWorkspaceFrame,
   browserTraffic,
@@ -433,6 +434,7 @@ export class WorkspaceCoordinator {
       this.livenessTimer = 0;
       this.socket = null;
       if (this.stopped) return;
+      streamDisconnected("workspace");
       if (event.code === 1008) {
         this.setState("auth_required");
         void this.confirmAccess(generation);

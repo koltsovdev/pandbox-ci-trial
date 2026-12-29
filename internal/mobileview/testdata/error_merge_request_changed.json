@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "merge_request_changed",
+      "message": "The merge request changed or its pipeline runs again"
+    }
+  },
+  "status": 409
+}
