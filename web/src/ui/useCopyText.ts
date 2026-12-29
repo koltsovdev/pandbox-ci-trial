@@ -1,12 +1,18 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-export function useCopyText<T extends HTMLElement>(value: string) {
+export function useCopyText<T extends HTMLElement>(value?: string, resetMs?: number) {
   const copyTarget = useRef<T>(null);
   const [copyStatus, setCopyStatus] = useState<"copied" | "manual">();
 
+  useEffect(() => {
+    if (!copyStatus || !resetMs) return;
+    const timer = window.setTimeout(() => setCopyStatus(undefined), resetMs);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus, resetMs]);
+
   async function copy() {
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(value ?? copyTarget.current?.textContent ?? "");
       setCopyStatus("copied");
     } catch {
       const target = copyTarget.current;

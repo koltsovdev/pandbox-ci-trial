@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/koltsovdev/pandbox/internal/recap"
 	"github.com/koltsovdev/pandbox/internal/session"
@@ -29,7 +28,7 @@ func (p recapPatch) valid() bool {
 	return p.Enabled != nil && p.Revision != nil && *p.Revision >= 0
 }
 
-func registerRecapDefaults(mux *http.ServeMux, auth authAPI, store RecapDefaultsStore) {
+func registerRecapDefaults(mux routes, auth authAPI, store RecapDefaultsStore) {
 	setting := ownerSetting[recap.Setting]{
 		path: "/v1/settings/session-recap", title: "Session summary defaults", savedName: "default",
 		unavailableCode: "session_recap_defaults_unavailable", conflictMessage: "The session summary default changed.",
@@ -100,7 +99,7 @@ func sessionAudit(r *http.Request, message, event string, outcome *string) func(
 func (api sessionAPI) updateSessionRecap(w http.ResponseWriter, r *http.Request, owner string) {
 	outcome := "origin_forbidden"
 	defer sessionAudit(r, "Session recap setting", "session_recap_setting", &outcome)()
-	if !api.recapWriteAllowed(w, r) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
 	var patch struct {
@@ -148,7 +147,7 @@ func (api sessionAPI) updateSessionRecap(w http.ResponseWriter, r *http.Request,
 func (api sessionAPI) renameSession(w http.ResponseWriter, r *http.Request, owner string) {
 	outcome := "origin_forbidden"
 	defer sessionAudit(r, "Session rename", "session_rename", &outcome)()
-	if !api.recapWriteAllowed(w, r) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
 	var patch struct {
@@ -199,14 +198,6 @@ func (api sessionAPI) invalidateWorkspace(owner string) {
 	if api.workspace != nil {
 		api.workspace.Invalidate(owner)
 	}
-}
-
-func (api sessionAPI) recapWriteAllowed(w http.ResponseWriter, r *http.Request) bool {
-	if strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") || api.auth.validOrigin(r) {
-		return true
-	}
-	writeAPIError(w, http.StatusForbidden, "origin_forbidden", "Request origin is not trusted")
-	return false
 }
 
 func writeInvalidRecapPatch(w http.ResponseWriter) {
