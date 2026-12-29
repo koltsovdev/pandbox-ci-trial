@@ -22,6 +22,8 @@ const (
 )
 
 type preparationPool struct {
+	WorkerID           string                  `bson:"instance_id"`
+	HeartbeatAt        time.Time               `bson:"heartbeat_at"`
 	Effective          int                     `bson:"preparation_effective_concurrency"`
 	ConfiguredRevision int64                   `bson:"preparation_configured_revision"`
 	EffectiveRevision  int64                   `bson:"preparation_effective_revision"`
@@ -119,7 +121,8 @@ func (s *Store) ReleasePreparationSlot(ctx context.Context, slot tools.Preparati
 		if a.Attempt != nil && a.Attempt.Dispatched && !a.Attempt.Finished && a.Attempt.Candidate == nil && (a.Status != tools.ArtifactFailed || a.CleanupPending) {
 			slot.Stage = "recovering"
 			slot.LeaseUntil = time.Now().UTC().Add(uncertainBuildReservationGrace)
-			if a.Status == tools.ArtifactBuilding && a.LeaseExpiresAt != nil && slot.LeaseUntil.Before(*a.LeaseExpiresAt) {
+			if a.Status == tools.ArtifactBuilding && a.LeaseExpiresAt != nil && slot.LeaseUntil.Before(*a.LeaseExpiresAt) &&
+				(slot.RecoveryClaimant == "" || a.Claimant == slot.WorkerID) {
 				slot.LeaseUntil = a.LeaseExpiresAt.Add(time.Second)
 			}
 			// This is release by the exact operation, including after its deadline.
@@ -133,28 +136,26 @@ func (s *Store) ReleasePreparationSlot(ctx context.Context, slot tools.Preparati
 			}
 		}
 	}
+	if slot.Kind == "unit" && slot.BuildKey != "" {
+		rows, err := s.ListToolUnits(ctx, []string{slot.BuildKey})
+		if err != nil {
+			return err
+		}
+		row := rows[slot.BuildKey]
+		if row.Generation == slot.Generation && row.Attempt != nil {
+			slot.Stage = "recovering"
+			slot.LeaseUntil = time.Now().UTC().Add(uncertainBuildReservationGrace)
+			if row.NextAttempt != nil && row.NextAttempt.After(slot.LeaseUntil) {
+				slot.LeaseUntil = *row.NextAttempt
+			}
+			_, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID,
+				"preparation_slots.operation_id": slot.OperationID}, bson.M{"$set": bson.M{"preparation_slots.$": slot}, "$inc": bson.M{"preparation_revision": int64(1)}})
+			return err
+		}
+	}
 	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_slots.operation_id": slot.OperationID}, bson.M{"$pull": bson.M{"preparation_slots": bson.M{"operation_id": slot.OperationID, "worker_id": slot.WorkerID}}, "$inc": bson.M{"preparation_revision": int64(1)}})
 	if err == nil && result.MatchedCount > 0 && slot.Kind != "dispatch" {
 		slog.Info("Preparation slot released", "event", "preparation_slot_release", "operation_id", slot.OperationID, "worker_id", slot.WorkerID, "artifact_key", slot.BuildKey, "stage", slot.Stage, "configured_concurrency", tools.PreparationConcurrency)
 	}
-	return err
-}
-
-// Builder/materializer canaries use one installation-owned alias, so their
-// *probe* is serialized globally while ordinary independent artifacts run in
-// parallel. A stale probe cannot release a replacement's lease.
-func (s *Store) AcquirePreparationProbe(ctx context.Context, worker string, lease time.Duration) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	now := time.Now().UTC()
-	result, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "$or": bson.A{bson.M{"preparation_probe_until": bson.M{"$exists": false}}, bson.M{"preparation_probe_until": bson.M{"$lte": now}}}}, bson.M{"$set": bson.M{"preparation_probe_worker": worker, "preparation_probe_until": now.Add(lease)}})
-	return err == nil && result.MatchedCount == 1, err
-}
-func (s *Store) ReleasePreparationProbe(ctx context.Context, worker string) error {
-	if err := s.checkMutation(); err != nil {
-		return err
-	}
-	_, err := s.database.Collection(ToolWorkerStateCollection).UpdateOne(ctx, bson.M{"_id": tools.WorkerStateID, "preparation_probe_worker": worker}, bson.M{"$unset": bson.M{"preparation_probe_worker": "", "preparation_probe_until": ""}})
 	return err
 }

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4540,
+  "range": {
+    "from_seq": 4510,
+    "through_seq": 4519
+  },
+  "items": [
+    {
+      "id": "q:7",
+      "origin_seq": 4510,
+      "rev": 4534,
+      "kind": "question",
+      "role": "peer",
+      "agent": "codex",
+      "generation": 2,
+      "turn_id": "turn-6",
+      "at": "2026-12-02T12:20:10Z",
+      "updated_at": "2026-12-02T12:20:34Z",
+      "visibility": {
+        "all_of": [
+          "peer"
+        ]
+      },
+      "state": "merged",
+      "data": {
+        "number": 7,
+        "card_kind": "merge_request",
+        "text": "!4 Add the export button"
+      },
+      "fallback_text": "Merge request #7 merged"
+    }
+  ],
+  "before": "f1.cDF8YmVmb3JlfDQ1MTA",
+  "after": "f1.cDF8YWZ0ZXJ8NDUxOQ"
+}

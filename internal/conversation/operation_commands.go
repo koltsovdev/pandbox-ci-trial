@@ -237,9 +237,9 @@ func (r *runner) operationAdmissible(role Role, kind, expectedTurn string) error
 
 // finishedCount is the outcomes not archived yet: messages and operations
 // share the bound of new admissions (finishedAdmission).
-func (r *runner) finishedCount() int {
-	return len(r.conv.Finished) + len(r.conv.FinishedOperations)
-}
+func (r *runner) finishedCount() int { return r.conv.finishedCount() }
+
+func (c *Conversation) finishedCount() int { return len(c.Finished) + len(c.FinishedOperations) }
 
 // acceptOperation saves an admitted operation with its target and its
 // operation.state event; one that has nothing to act on finishes in the

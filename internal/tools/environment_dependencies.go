@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/koltsovdev/pandbox/internal/environment"
 	"os/exec"
 	"regexp"
-	"strings"
 )
 
 type workspaceBaseInputs struct{ Prerequisite, Protocol, Contract string }
@@ -62,43 +60,4 @@ func parseWorkspaceBaseMetadata(image string, data []byte) (workspaceBaseInputs,
 	}
 
 	return result, nil
-}
-
-func workspaceInstallationInputs(resolution *environment.Resolution) ([]byte, error) {
-	// These are installation metadata, not successful verification receipts.
-	type installationInput struct {
-		ID      string `json:"id"`
-		Backend string `json:"backend"`
-		Version string `json:"version"`
-	}
-	inputs := make([]installationInput, 0, len(resolution.Tools))
-	for _, check := range workspaceChecks(resolution) {
-		if check.Backend != "" {
-			inputs = append(inputs, installationInput{ID: check.ID, Backend: check.Backend, Version: check.Version})
-		}
-	}
-	return json.Marshal(inputs)
-}
-
-func workspaceDependencyKey(platform, prerequisite, installer string, input MiseFrozenInput, installation []byte, goPrerequisites string) (string, error) {
-	if platform != "linux/amd64" && platform != "linux/arm64" {
-		return "", errors.New("unsupported dependency platform")
-	}
-	if !immutableDependencyReference.MatchString(prerequisite) && !immutableDependencyID.MatchString(prerequisite) {
-		return "", errors.New("dependency prerequisite identity is not immutable")
-	}
-	if strings.TrimSpace(installer) == "" || !json.Valid(installation) {
-		return "", errors.New("dependency installer inputs are incomplete")
-	}
-	// JSON gives unambiguous field boundaries and stable ordering for lock maps.
-	encoded, err := json.Marshal(struct {
-		Platform, Prerequisite, Installer, Recipe, GoPrerequisites string
-		Input                                                      MiseFrozenInput
-		Installation                                               json.RawMessage
-		MetadataRecipe                                             []byte
-	}{platform, prerequisite, installer, workspaceDependencyDockerfile, goPrerequisites, input, installation, workspaceInstallation})
-	if err != nil {
-		return "", err
-	}
-	return sha256Hex(encoded), nil
 }
