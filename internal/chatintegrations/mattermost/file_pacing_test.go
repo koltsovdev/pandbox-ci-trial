@@ -249,8 +249,7 @@ func TestMattermostAttachRetriesATemporaryDispatchCheckWithSameUpload(t *testing
 
 func checkAttachAfterDispatchTimeout(t *testing.T, loseFirstReply bool) {
 	t.Helper()
-	const address = "https://mattermost.invalid"
-	w, source, store := newFileReplayWorker(t, address, nil)
+	w, source, store := newFileReplayWorker(t, nil, nil)
 	source.events = source.events[:1]
 	source.current.EventSeq = 1
 	timedOut := make(chan struct{})

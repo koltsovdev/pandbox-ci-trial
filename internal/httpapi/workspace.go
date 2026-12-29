@@ -20,12 +20,23 @@ type workspaceAPI struct {
 	statistics *statisticsFeed
 }
 
-func (api workspaceAPI) register(mux *http.ServeMux) {
+func (api workspaceAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/workspace/stream", api.stream)
 }
 
 func (api workspaceAPI) stream(w http.ResponseWriter, r *http.Request) {
-	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && !api.sessions.auth.validOrigin(r) {
+	switch principal, call := mobileCaller(r); call {
+	case mobileCallVerified:
+		api.mobileStream(w, r, principal)
+		return
+	case mobileCallInconsistent:
+		refuseInconsistentMobile(w, r)
+		return
+	}
+	// Only a service token is exempt from the browser's origin check: the
+	// same classification authorize uses, under which a cookie never counts.
+	credential := workspaceCredentialOf(r)
+	if credential != workspaceServiceCredential && !api.sessions.auth.validOrigin(r) {
 		writeAPIError(w, http.StatusForbidden, "origin_forbidden", "WebSocket origin is not trusted")
 		return
 	}
@@ -67,7 +78,7 @@ func (api workspaceAPI) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer subscription.Close()
 	var statistics *workspaceStatistics
-	if api.statistics != nil && !deadline.IsZero() && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+	if api.statistics != nil && !deadline.IsZero() && credential == workspaceBrowserCredential {
 		statistics = newWorkspaceStatistics(ctx, api.statistics, subscription, ownerID)
 		defer statistics.replaceRequest(statisticsRequest{}, true)
 	}
@@ -190,8 +201,28 @@ func workspaceStreamContext(r *http.Request) (context.Context, context.CancelFun
 	return context.WithCancel(context.WithoutCancel(r.Context()))
 }
 
+// workspaceCredential is the kind of credential a browser or service request
+// is authorized with. A device is decided earlier, by the mobile gate.
+type workspaceCredential int
+
+const (
+	workspaceBrowserCredential workspaceCredential = iota
+	workspaceServiceCredential
+)
+
+// workspaceCredentialOf: a Bearer authorization is a service token, and a
+// cookie beside it is refused as ambiguous; anything else is the browser
+// session cookie, whatever other Authorization value comes with it.
+func workspaceCredentialOf(r *http.Request) workspaceCredential {
+	if strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") {
+		return workspaceServiceCredential
+	}
+	return workspaceBrowserCredential
+}
+
 func (api workspaceAPI) authorize(r *http.Request) (string, func(context.Context) error, time.Time, error) {
-	if authorization := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authorization, "Bearer ") {
+	if workspaceCredentialOf(r) == workspaceServiceCredential {
+		authorization := strings.TrimSpace(r.Header.Get("Authorization"))
 		if _, cookieErr := r.Cookie(auth.SessionCookieName); cookieErr == nil {
 			return "", nil, time.Time{}, errors.New("ambiguous credentials")
 		}

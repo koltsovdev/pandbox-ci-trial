@@ -3,6 +3,7 @@
 package mongodb
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"slices"
@@ -14,8 +15,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-func TestPairSessionsEventsAndSettingsPersist(t *testing.T) {
-	store := pairMongoStore(t)
+func TestPairSessionsAndEventsPersist(t *testing.T) {
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	p := conversation.Conversation{ID: "pair-1", OwnerID: "owner", IdempotencyKey: "key", Fingerprint: strings.Repeat("f", 64), SessionID: "sandbox",
@@ -54,7 +55,7 @@ func TestPairSessionsEventsAndSettingsPersist(t *testing.T) {
 		t.Fatalf("open = %+v %v", open, err)
 	}
 	for seq := uint64(1); seq <= 3; seq++ {
-		if err := store.InsertConversationEvent(ctx, conversation.Event{ConversationID: "pair-1", Seq: seq, Type: conversation.EventMessage, Role: conversation.Primary, At: now, Data: map[string]any{"text": "Сообщение", "n": int(seq)}}); err != nil {
+		if err := store.InsertConversationEvent(ctx, conversation.Event{ConversationID: "pair-1", Seq: seq, Type: conversation.EventMessage, Role: conversation.Primary, At: now, Data: map[string]any{"text": "Message ø", "n": int(seq)}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,31 +63,13 @@ func TestPairSessionsEventsAndSettingsPersist(t *testing.T) {
 		t.Fatal("event sequence must be unique per pair")
 	}
 	events, err := store.ConversationEventsAfter(ctx, "pair-1", 1, 10)
-	if err != nil || len(events) != 2 || events[0].Seq != 2 || events[1].Data["text"] != "Сообщение" {
+	if err != nil || len(events) != 2 || events[0].Seq != 2 || events[1].Data["text"] != "Message ø" {
 		t.Fatalf("events = %+v %v", events, err)
 	}
 	if _, err := store.ConversationByID(ctx, "missing"); !errors.Is(err, conversation.ErrNotFound) {
 		t.Fatalf("missing = %v", err)
 	}
 
-	settings, err := store.LoadSettings(ctx, "owner")
-	if err != nil || settings != conversation.DefaultSettings() {
-		t.Fatalf("default settings = %+v %v", settings, err)
-	}
-	settings.IdleSeconds = 0 // stop at the first safe moment
-	saved, err := store.SaveSettings(ctx, "owner", settings, 0)
-	if err != nil || saved.Revision != 1 {
-		t.Fatalf("save = %+v %v", saved, err)
-	}
-	if _, err := store.SaveSettings(ctx, "owner", settings, 0); !errors.Is(err, conversation.ErrSettingsConflict) {
-		t.Fatalf("stale settings save = %v", err)
-	}
-	if loaded, err := store.LoadSettings(ctx, "owner"); err != nil || loaded.IdleSeconds != 0 || loaded.Revision != 1 {
-		t.Fatalf("loaded settings = %+v %v", loaded, err)
-	}
-	if other, err := store.LoadSettings(ctx, "another"); err != nil || other != conversation.DefaultSettings() {
-		t.Fatalf("settings are per owner: %+v %v", other, err)
-	}
 }
 
 // pairMongoStore owns one isolated, initialized database with an
@@ -104,7 +87,7 @@ func pairMongoStore(t *testing.T) *Store {
 // limit still loads. Recovery sees LegacyPaused and the next write drops
 // the retired fields.
 func TestPausedPairDocumentFromBeforeTheMessageLimitRemovalLoads(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx, sessions := t.Context(), store.database.Collection(ConversationsCollection)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	if _, err := sessions.InsertOne(ctx, bson.M{"_id": "paused-pair", "owner_id": "owner", "idempotency_key": "old", "fingerprint": strings.Repeat("f", 64), "session_id": "sandbox",
@@ -133,28 +116,12 @@ func TestPausedPairDocumentFromBeforeTheMessageLimitRemovalLoads(t *testing.T) {
 	}
 }
 
-// Owner settings saved with the removed message_limit still load
-// and stay valid.
-func TestPairSettingsWithTheRemovedMessageLimitLoad(t *testing.T) {
-	store := pairMongoStore(t)
-	key := conversationSettingsField + "." + pairSettingsKey("owner")
-	if _, err := store.database.Collection(InstallationsCollection).UpdateOne(t.Context(), bson.M{"_id": "installation"}, bson.M{"$set": bson.M{key: bson.M{
-		"revision": 3, "message_limit": 30, "idle_minutes": 45, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10,
-	}}}); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := store.LoadSettings(t.Context(), "owner")
-	if err != nil || !settings.Valid() || settings.IdleSeconds != 45*60 || settings.Revision != 3 {
-		t.Fatalf("settings = %+v %v", settings, err)
-	}
-}
-
 // A conversation with one participant is stored and loads with
 // exactly one; the validator still refuses none or three. A
 // participant in a handshake retry keeps its reason, phase, spent restarts
 // and the retry's Ending with its phase and request, and the wait of a start.
 func TestConversationWithOneParticipantPersists(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	retry := conversation.Ending{Generation: 2, ExecutionID: "exec-2", Action: "restart", Reason: "handshake_timeout", At: now, Phase: "thread_resume", Request: 4, Retry: true}
@@ -191,7 +158,7 @@ func TestConversationWithOneParticipantPersists(t *testing.T) {
 // a cursor inside an output chunk. An ended conversation with an outbox is
 // still listed for recovery; one with an empty outbox is not.
 func TestConversationOutboxAndSaveIDPersist(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	c := conversation.Conversation{ID: "ended", OwnerID: "owner", IdempotencyKey: "ended", Fingerprint: strings.Repeat("f", 64), SessionID: "sandbox",
@@ -229,41 +196,27 @@ func TestConversationOutboxAndSaveIDPersist(t *testing.T) {
 	}
 }
 
-// Owner settings saved in minutes are converted to seconds once,
-// at startup; the revision stays, and the conversion runs only once.
-func TestPairIdleMinutesAreMigratedToSecondsOnce(t *testing.T) {
-	store := pairMongoStore(t)
-	ctx := t.Context()
-	installations := store.database.Collection(InstallationsCollection)
-	old := bson.M{"revision": 4, "idle_minutes": 1440, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10}
-	current := bson.M{"revision": 2, "idle_seconds": 30, "max_message_chars": 20000, "queue_limit": 10, "messages_per_minute": 10}
-	if _, err := installations.UpdateOne(ctx, bson.M{"_id": "installation"}, bson.M{"$set": bson.M{
-		conversationSettingsField + "." + pairSettingsKey("old"): old, conversationSettingsField + "." + pairSettingsKey("current"): current}}); err != nil {
+func seedRetiredPairSettings(t *testing.T, store *Store, owner string, seconds int) bson.D {
+	t.Helper()
+	settings := bson.D{{Key: "revision", Value: int64(1)}, {Key: "idle_seconds", Value: seconds},
+		{Key: "max_message_chars", Value: 20_000}, {Key: "queue_limit", Value: 10}, {Key: "messages_per_minute", Value: 10}}
+	path := conversationSettingsField + "." + pairSettingsKey(owner)
+	if _, err := store.database.Collection(InstallationsCollection).UpdateOne(t.Context(), bson.M{"_id": "installation"}, bson.M{"$set": bson.M{path: settings}}); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := store.Initialize(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var raw struct {
-		PairSettings map[string]bson.M `bson:"conversation_settings"`
-	}
-	if err := installations.FindOne(ctx, bson.M{"_id": "installation"}).Decode(&raw); err != nil {
+	return settings
+}
+
+func assertRetiredPairSettings(t *testing.T, store *Store, owner string, settings bson.D) {
+	t.Helper()
+	var raw bson.Raw
+	if err := store.database.Collection(InstallationsCollection).FindOne(t.Context(), bson.M{"_id": "installation"}).Decode(&raw); err != nil {
 		t.Fatal(err)
 	}
-	migrated := raw.PairSettings[pairSettingsKey("old")]
-	if _, kept := migrated["idle_minutes"]; kept || migrated["idle_seconds"] != int64(86400) && migrated["idle_seconds"] != int32(86400) {
-		t.Fatalf("migrated = %v", migrated)
-	}
-	for owner, want := range map[string]int{"old": 86400, "current": 30} {
-		settings, err := store.LoadSettings(ctx, owner)
-		if err != nil || !settings.Valid() || settings.IdleSeconds != want {
-			t.Fatalf("%s = %+v %v", owner, settings, err)
-		}
-	}
-	if settings, _ := store.LoadSettings(ctx, "old"); settings.Revision != 4 {
-		t.Fatalf("the conversion must keep the revision: %+v", settings)
+	want, err := bson.Marshal(settings)
+	got, ok := raw.Lookup(conversationSettingsField, pairSettingsKey(owner)).DocumentOK()
+	if err != nil || !ok || !bytes.Equal(got, want) {
+		t.Fatalf("stored settings changed: %v", err)
 	}
 }
 
@@ -272,11 +225,11 @@ func TestPairIdleMinutesAreMigratedToSecondsOnce(t *testing.T) {
 // get its expiry; an ended conversation with outcomes or an expiry not
 // stored is still run by a Manager.
 func TestConversationMessagesPersist(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	payload := conversation.MessagePayload{ConversationID: "c1", MessageID: "m1", Ref: "r1", To: conversation.Primary, Delivery: conversation.DeliverySteer,
-		Text: "Посмотри тест", IdempotencyKey: "post-1", Fingerprint: strings.Repeat("a", 64), CreatedAt: now}
+		Text: "Review the ø test", IdempotencyKey: "post-1", Fingerprint: strings.Repeat("a", 64), CreatedAt: now}
 	if inserted, err := store.InsertMessagePayload(ctx, payload); err != nil || !inserted {
 		t.Fatalf("insert = %v %v", inserted, err)
 	}
@@ -301,7 +254,7 @@ func TestConversationMessagesPersist(t *testing.T) {
 	}
 	// A payload with attachments keeps the composed text and its
 	// files, in order with repeats, through the store; one without has none.
-	files := []conversation.FileAttachment{{File: "screen.png", Path: "/workspace/attachments/screen.png"}, {File: "имя.txt", Path: "/workspace/attachments/имя.txt"},
+	files := []conversation.FileAttachment{{File: "screen.png", Path: "/workspace/attachments/screen.png"}, {File: "résumé.txt", Path: "/workspace/attachments/résumé.txt"},
 		{File: "screen.png", Path: "/workspace/attachments/screen.png"}}
 	withFiles := conversation.MessagePayload{ConversationID: "c9", MessageID: "m5", Ref: "r5", To: conversation.Primary, Delivery: conversation.DeliverySteer,
 		Text: "look\n\n[Attached files — read them to see the content]\n- /workspace/attachments/screen.png\n", Files: files, IdempotencyKey: "post-5",
@@ -405,7 +358,7 @@ func TestConversationMessagesPersist(t *testing.T) {
 // the way, and a duplicate idempotency key stays a replay. The pre-check
 // also finds an open conversation stored before the claim existed.
 func TestOneOpenConversationPerSandbox(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	open := func(id, key, sandbox string, status conversation.Status) conversation.Conversation {
@@ -453,7 +406,7 @@ func TestOneOpenConversationPerSandbox(t *testing.T) {
 }
 
 func TestCanonicalConversationClaimOutlivesTheOpenClaim(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	makeConversation := func(id string) conversation.Conversation {
 		now := time.Now().UTC().Truncate(time.Millisecond)
 		return conversation.Conversation{
@@ -495,7 +448,7 @@ func TestCanonicalConversationClaimOutlivesTheOpenClaim(t *testing.T) {
 	if inserted, err := store.InsertConversation(t.Context(), reopened); err != nil || !inserted {
 		t.Fatalf("insert the record written by the prior Manager: %t %v", inserted, err)
 	}
-	service := conversation.NewService(store, store, nil, nil, nil)
+	service := conversation.NewService(store, nil, nil, nil)
 	defer service.Close()
 	if err := service.Start(t.Context()); err != nil {
 		t.Fatal(err)
@@ -527,7 +480,7 @@ func TestCanonicalConversationClaimOutlivesTheOpenClaim(t *testing.T) {
 // tells which, and its outcome is stored once and expires with the
 // conversation's messages.
 func TestConversationOperationsPersist(t *testing.T) {
-	store := pairMongoStore(t)
+	store := historyMongoStore(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	payload := conversation.MessagePayload{ConversationID: "c1", MessageID: "m1", Ref: "r1", To: conversation.Primary, Delivery: conversation.DeliverySteer,
