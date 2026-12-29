@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "audio_too_large",
+      "message": "The recording exceeds 25 MB"
+    }
+  },
+  "status": 413
+}

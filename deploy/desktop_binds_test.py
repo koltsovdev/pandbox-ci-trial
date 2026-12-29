@@ -7,8 +7,36 @@ import unittest
 from unittest.mock import Mock, patch
 
 import desktop_binds
+import desktop_cpu
 from desktop_binds import (CONTEXT_HOST_FORMAT, DESKTOP_SOCKET_ALIAS, DOCKER_SOCKET, Refusal,
                            SocketAliasProof, local_desktop, normalize_worker_binds, worker_socket_command)
+
+
+class MacCPUObservation(unittest.TestCase):
+    def setUp(self):
+        desktop_cpu.mac_physical_cpus.cache_clear()
+        self.addCleanup(desktop_cpu.mac_physical_cpus.cache_clear)
+
+    @patch('desktop_cpu.subprocess.check_output')
+    def test_read_once_on_the_host(self, read):
+        with patch('desktop_cpu.sys.platform', 'darwin'):
+            read.return_value = '8\n'
+            self.assertEqual(desktop_cpu.mac_physical_cpus(), '8')
+            self.assertEqual(desktop_cpu.mac_physical_cpus(), '8')
+            read.assert_called_once_with(['/usr/sbin/sysctl', '-n', 'hw.physicalcpu'], timeout=3, text=True)
+
+    @patch('desktop_cpu.subprocess.check_output')
+    def test_invalid_or_missing_reading(self, read):
+        with patch('desktop_cpu.sys.platform', 'darwin'):
+            for value in ('0', '-1', '8\n9', '', 'not known'):
+                read.return_value = value
+                with self.assertRaises(Refusal):
+                    desktop_cpu.mac_physical_cpus()
+            read.side_effect = OSError()
+            with self.assertRaises(Refusal):
+                desktop_cpu.mac_physical_cpus()
+        with patch('desktop_cpu.sys.platform', 'linux'):
+            self.assertEqual(desktop_cpu.mac_physical_cpus(), '')
 
 
 class DesktopBindsTest(unittest.TestCase):

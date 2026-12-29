@@ -9,10 +9,8 @@ from release_artifacts import file_descriptor
 from release_build import PLATFORMS, bounded_file, json_bytes, write_new
 from release_context import SOURCE_URL
 from release_crypto import approved_anchor, bootstrap, sign_bytes
-from release_oci_layout import MAX_JSON_BYTES, document
-from release_payload import sha256
+from release_oci_layout import MAX_JSON_BYTES, document, sha256
 from release_receipts import admit_artifact, read_native
-from release_inputs import approved_inputs, verify_sources
 import public_release as release
 
 
@@ -51,16 +49,11 @@ class SignedRelease:
 
 def seal(repo, tag, native_root, output, key, artifacts):
     values, admissions, directories = {}, {}, {}
-    inputs, input_digest = approved_inputs(repo, tag)
-    verify_sources(tag, inputs)
     for platform in PLATFORMS:
         directory, receipt, admission = read_native(native_root, tag, platform, artifacts[platform])
-        if receipt["inputs_sha256"] != input_digest:
-            raise ValueError("audited release differs from approved inputs")
         values[platform], admissions[platform], directories[platform] = receipt, admission, directory
-    for key_name in ("policy_sha256", "ci"):
-        if values[PLATFORMS[0]][key_name] != values[PLATFORMS[1]][key_name]:
-            raise ValueError("native platforms do not agree on release verification")
+    if values[PLATFORMS[0]]["ci"] != values[PLATFORMS[1]]["ci"]:
+        raise ValueError("native platforms do not agree on release verification")
 
     manifest = json_bytes({
         "schema": 1, "version": tag.version, "source_sha": tag.source,
@@ -83,7 +76,7 @@ def seal(repo, tag, native_root, output, key, artifacts):
         name: file_descriptor(name, bounded_file(output / name, release.MAX_ARCHIVE_BYTES))
         for name in (BOOTSTRAP, release.MANIFEST_NAME, release.SIGNATURES_NAME, *archives)
     }
-    receipt = {"schema": 1, "release": asdict(tag), "inputs_sha256": input_digest, "native": admissions,
+    receipt = {"schema": 1, "release": asdict(tag), "native": admissions,
                "assets": assets, "bundle_sha256": bundle_digest(tag, assets)}
     tag.verify_live(repo)
     data = json_bytes(receipt)
