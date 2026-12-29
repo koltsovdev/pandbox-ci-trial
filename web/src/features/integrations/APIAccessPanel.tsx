@@ -207,7 +207,7 @@ export function APIAccessPanel() {
     <section className="pandbox-api-design" aria-label="Pandbox API">
       <header className="token-heading">
         <h2>Pandbox API</h2>
-        <Button type="button" className="token-create" onClick={() => {
+        <Button type="button" variant="secondary" className="token-create" onClick={() => {
           setName("");
           setScopes(["sessions:read"]);
           setError("");

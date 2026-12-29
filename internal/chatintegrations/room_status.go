@@ -33,7 +33,7 @@ func ParticipantStatusFields(p conversation.ParticipantSnapshot, sandbox string,
 			}
 		}
 	}
-	model, effort, speed := statusSelection(p)
+	model, effort, speed := StatusSelection(p)
 	if model == "" {
 		model = "Model unavailable"
 	}
@@ -55,7 +55,8 @@ func ParticipantStatusFields(p conversation.ParticipantSnapshot, sandbox string,
 	add("Connection to Pandbox", "connected", true)
 }
 
-func statusSelection(p conversation.ParticipantSnapshot) (model, effort, speed string) {
+// StatusSelection uses the current process selection when available.
+func StatusSelection(p conversation.ParticipantSnapshot) (model, effort, speed string) {
 	values := conversation.Selection{Model: p.Agent.Model, Effort: p.Agent.Effort, ServiceTier: p.Agent.ServiceTier}
 	var confirmed []string
 	if running := p.Selection; running != nil {

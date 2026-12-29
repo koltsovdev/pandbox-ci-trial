@@ -3,6 +3,7 @@ deploy/LICENSE
 deploy/compose.yaml
 deploy/coordination.py
 deploy/desktop_binds.py
+deploy/desktop_cpu.py
 deploy/host-adapter.py
 deploy/host-adapter.sh
 deploy/install.sh
@@ -13,6 +14,7 @@ deploy/public_update.py
 deploy/public_update_backup.py
 deploy/release-assets.sh
 deploy/release.py
+deploy/systemd_pool.py
 deploy/third-party-notices.txt
 deploy/update_diagnostics.py
 deploy/update_engine.py

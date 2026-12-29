@@ -1,0 +1,22 @@
+{
+  "type": "snapshot.chunk",
+  "snapshot_id": "m9Qx2kVt",
+  "kind": "session",
+  "id": "session-2b91",
+  "data": {
+    "id": "session-2b91",
+    "title": "Shell",
+    "status": "ready",
+    "launch_mode": "interactive",
+    "session_mode": "solo",
+    "view_revision": 5,
+    "created_at": "2026-12-02T12:01:00Z",
+    "updated_at": "2026-12-02T12:01:30Z",
+    "chat_available": false,
+    "presentation": {
+      "state": "unknown",
+      "code": "status_unavailable",
+      "live": false
+    }
+  }
+}
