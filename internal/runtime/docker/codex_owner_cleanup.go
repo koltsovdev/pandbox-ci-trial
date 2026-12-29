@@ -79,7 +79,7 @@ func disposableOwnerMount(m containertypes.MountPoint) bool {
 		return false
 	}
 	switch m.Destination {
-	case "/workspace", "/opt/pandbox/tools", "/var/lib/pandbox-runtime":
+	case "/workspace", "/opt/pandbox/tools", "/var/lib/pandbox-runtime", "/run/pandbox":
 		return true
 	}
 	return false

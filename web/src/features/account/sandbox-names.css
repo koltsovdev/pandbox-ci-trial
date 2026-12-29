@@ -1,0 +1,4 @@
+.sandbox-names .ui-select { flex: none; width: 13rem; max-width: 60%; }
+.sandbox-name-examples { text-transform: capitalize; }
+/* All five sets show at once. */
+.sandbox-names .ui-select-options { max-height: min(20rem, 60dvh); }

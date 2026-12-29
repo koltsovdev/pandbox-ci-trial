@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "turn_changed",
+      "message": "The running turn is not the expected one"
+    }
+  },
+  "status": 409
+}

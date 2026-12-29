@@ -61,16 +61,22 @@ type PreparedWrite struct {
 // another read. Account-wide limits and Retry-After release the buffer.
 func (p *Pacer) WritePrepared(ctx context.Context, prepare func(context.Context) (PreparedWrite, error)) error {
 	return p.retryRateLimits(ctx, func() error {
-		for {
-			if err := p.waitUntil(ctx, p.availableAt()); err != nil {
-				return err
-			}
-			sent, err := p.tryPrepared(ctx, prepare)
-			if sent || err != nil {
-				return err
-			}
-		}
+		return p.AttemptPrepared(ctx, prepare)
 	})
+}
+
+// AttemptPrepared dispatches a prepared request once. The caller handles
+// provider retry and backoff after releasing any prepared resources.
+func (p *Pacer) AttemptPrepared(ctx context.Context, prepare func(context.Context) (PreparedWrite, error)) error {
+	for {
+		if err := p.waitUntil(ctx, p.availableAt()); err != nil {
+			return err
+		}
+		sent, err := p.tryPrepared(ctx, prepare)
+		if sent || err != nil {
+			return err
+		}
+	}
 }
 
 func (p *Pacer) tryPrepared(ctx context.Context, prepare func(context.Context) (PreparedWrite, error)) (bool, error) {
