@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
 func TestServiceImageResolutionKeepsExactPlatformDigest(t *testing.T) {
@@ -42,6 +44,20 @@ func TestServiceImageResolutionKeepsExactPlatformDigest(t *testing.T) {
 		manifest := environment.Service{Version: release.Version, PlatformDigest: release.PlatformDigest, Image: "docker.io/library/mongo@" + release.IndexDigest}
 		if err != nil || manifest.Version != "4.4.29" || manifest.PlatformDigest != arm64 || manifest.Image != "docker.io/library/mongo@"+index {
 			t.Fatalf("resolution for %+v = %+v, %v", selector, manifest, err)
+		}
+	}
+}
+
+func TestServiceImageCredentialFaultsKeepTheirSpecificCode(t *testing.T) {
+	for _, reason := range []string{appRuntime.RegistryCredentialsInvalid, appRuntime.RegistryCredentialsMissing} {
+		resolver := ServiceImageResolver{EnsureImage: func(context.Context, string, string) (string, error) {
+			return "", &appRuntime.ProvisioningFault{Reason: reason, Cause: errors.New("the Docker config.json is not a valid Docker configuration")}
+		}}
+		err := resolver.Materialize(t.Context(), environment.Service{Image: "docker.io/library/mongo@sha256:new"}, "linux/amd64")
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Code != reason || classified.Class != FailureConfiguration || classified.Stage != "service_images" ||
+			classified.Details != "the Docker config.json is not a valid Docker configuration" {
+			t.Fatalf("%s was not kept as a specific diagnostic: %#v", reason, err)
 		}
 	}
 }

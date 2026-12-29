@@ -148,7 +148,7 @@ func TestCadenceAndIdleRefresh(t *testing.T) {
 	}
 }
 func TestBoundedUnicodeAndPrivateState(t *testing.T) {
-	text := Normalize("\n" + strings.Repeat("Я🤖", 150) + "\x00")
+	text := Normalize("\n" + strings.Repeat("Ø🤖", 150) + "\x00")
 	if utf8.RuneCountInString(text) != 200 || !utf8.ValidString(text) {
 		t.Fatal("bad unicode limit")
 	}

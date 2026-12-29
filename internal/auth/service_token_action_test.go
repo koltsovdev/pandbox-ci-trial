@@ -17,6 +17,7 @@ func TestTokenActionFactorConfirmationDoesNotRefreshPasswordOrExpiry(t *testing.
 	repository := newMemoryRepository()
 	cipher, _ := cryptoutil.NewAEAD(make([]byte, 32))
 	service, _ := NewServiceWithCipher(repository, cipher)
+	useTestPasswords(service)
 	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return now }
 	bootstrap, _ := service.Bootstrap(ctx, "alice")

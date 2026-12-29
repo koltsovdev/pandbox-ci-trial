@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "reset": {
+    "reason_code": "below_floor"
+  }
+}

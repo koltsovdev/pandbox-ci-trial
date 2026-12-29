@@ -16,6 +16,25 @@ import (
 	"github.com/pquerna/otp/totp"
 )
 
+func testPasswordHash(password string) string {
+	return "test$" + hashPurpose("test-password", password)
+}
+
+func useTestPasswords(s *Service) {
+	s.hashPassword = func(password string) (string, error) {
+		if err := validatePassword(password); err != nil {
+			return "", err
+		}
+		return testPasswordHash(password), nil
+	}
+	s.verifyPasswordHash = func(hash, password string) bool {
+		return equalHash(hash, testPasswordHash(password))
+	}
+	s.dummyHash = sync.OnceValues(func() (string, error) {
+		return s.hashPassword("test password stand-in")
+	})
+}
+
 func TestBootstrapPasswordLoginResetAndServiceToken(t *testing.T) {
 	repository := newMemoryRepository()
 	cipher, err := cryptoutil.NewAEAD(make([]byte, 32))
@@ -26,6 +45,7 @@ func TestBootstrapPasswordLoginResetAndServiceToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	useTestPasswords(service)
 	now := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return now }
 
@@ -103,6 +123,7 @@ func TestMFAEnrollmentLoginReplayAndRecoveryCode(t *testing.T) {
 	repository := newMemoryRepository()
 	cipher, _ := cryptoutil.NewAEAD(make([]byte, 32))
 	service, _ := NewServiceWithCipher(repository, cipher)
+	useTestPasswords(service)
 	now := time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return now }
 	bootstrap, _ := service.Bootstrap(context.Background(), "alice")
@@ -209,6 +230,7 @@ func TestMFARecheckRotatesTokenWithoutExtendingAbsoluteLifetime(t *testing.T) {
 	repository := newMemoryRepository()
 	cipher, _ := cryptoutil.NewAEAD(make([]byte, 32))
 	service, _ := NewServiceWithCipher(repository, cipher)
+	useTestPasswords(service)
 	now := time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC)
 	service.now = func() time.Time { return now }
 	bootstrap, _ := service.Bootstrap(context.Background(), "alice")
@@ -241,6 +263,12 @@ func TestPasswordValidation(t *testing.T) {
 	hash, err := HashPassword("correct horse battery staple")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.HasPrefix(hash, "$argon2id$v=19$m=65536,t=3,p=2$") {
+		t.Fatal("unexpected password hash parameters")
+	}
+	if VerifyPassword(testPasswordHash("correct horse battery staple"), "correct horse battery staple") {
+		t.Fatal("production verifier accepted a test hash")
 	}
 	if !VerifyPassword(hash, "correct horse battery staple") || VerifyPassword(hash, "wrong password") {
 		t.Fatal("password verification mismatch")
@@ -282,6 +310,8 @@ func TestPasswordFailureBudgetIsDurableAcrossServices(t *testing.T) {
 	repository := newMemoryRepository()
 	first, _ := NewService(repository)
 	second, _ := NewService(repository)
+	useTestPasswords(first)
+	useTestPasswords(second)
 	now := time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC)
 	first.now = func() time.Time { return now }
 	second.now = func() time.Time { return now }
@@ -307,6 +337,7 @@ func TestPasswordFailureBudgetIsDurableAcrossServices(t *testing.T) {
 func TestAuditEventsContainMetadataOnly(t *testing.T) {
 	repository := newMemoryRepository()
 	service, _ := NewService(repository)
+	useTestPasswords(service)
 	var events []AuditEvent
 	service.SetAuditRecorder(func(event AuditEvent) { events = append(events, event) })
 	bootstrap, _ := service.Bootstrap(context.Background(), "audit-owner")
@@ -393,6 +424,7 @@ func (m *memoryRepository) ResetOwnerPassword(_ context.Context, id, hash string
 	m.owner.PasswordHash = hash
 	m.owner.SetupState = SetupActive
 	m.owner.SessionVersion++
+	m.owner.Revision++
 	m.owner.UpdatedAt = now
 	return nil
 }

@@ -126,8 +126,8 @@ func TestTurnFailureFitsItsLimitWithTheCutMark(t *testing.T) {
 	}{
 		{"ascii of 2000 bytes", strings.Repeat("a", 2000), strings.Repeat("a", 2000)},
 		{"ascii of 2001 bytes", strings.Repeat("a", 2001), strings.Repeat("a", 1997) + "…"},
-		{"multibyte of 2000 bytes", strings.Repeat("я", 1000), strings.Repeat("я", 1000)},
-		{"multibyte cut inside a rune", strings.Repeat("a", 1996) + strings.Repeat("я", 10), strings.Repeat("a", 1996) + "…"},
+		{"multibyte of 2000 bytes", strings.Repeat("ø", 1000), strings.Repeat("ø", 1000)},
+		{"multibyte cut inside a rune", strings.Repeat("a", 1996) + strings.Repeat("ø", 10), strings.Repeat("a", 1996) + "…"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := usageHarness(t, agents.Claude, nil)
