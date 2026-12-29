@@ -1,9 +1,14 @@
 package conversation
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/koltsovdev/pandbox/internal/projectsetup"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
+	"github.com/koltsovdev/pandbox/internal/session"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -105,7 +110,16 @@ func TestStartIsRecordedOnceTheRuntimeConfirmsIt(t *testing.T) {
 			}
 			h.restart()
 			if !admitBeforeRestart {
+				// The new Manager recovers first, while the execution is
+				// still dispatching (a runner command runs only after
+				// recovery); the runtime then admits it, and housekeeping,
+				// the path that looks again, observes the acceptance.
+				h.onRunner(func(*runner) {})
+				if n := len(h.processEvents(Primary, 2)); n != 0 {
+					t.Fatalf("%d start records while the execution was still dispatching", n)
+				}
 				h.executions.admit(pending.ExecutionID)
+				h.housekeep(1)
 			}
 			h.eventually("start recorded", func() bool { return len(h.processEvents(Primary, 2)) == 1 })
 			h.restart()
@@ -120,6 +134,108 @@ func TestStartIsRecordedOnceTheRuntimeConfirmsIt(t *testing.T) {
 			}
 			if wire := records[0].Wire(); len(wire.Data) != 1 || wire.Data["reason"] == nil {
 				t.Fatalf("short view = %+v", wire.Data)
+			}
+		})
+	}
+}
+
+// The ready event promises instructions only when every participant will get
+// them, and only the history serves the promise.
+func TestReadyAnnouncesTheInstructionsToCome(t *testing.T) {
+	question := roomRequest("owner", "questions", false)
+	question.AskQuestions = true
+	codexWithout := roomRequest("owner", "codex", false)
+	codexWithout.Primary = AgentSpec{Kind: "codex", Model: catalogModel("codex"), Effort: "high"}
+	pair := roomRequest("owner", "pair", false)
+	pair.Peer = &AgentSpec{Kind: "codex", Model: catalogModel("codex"), Effort: "high"}
+	pairQuestions := pair
+	pairQuestions.IdempotencyKey, pairQuestions.AskQuestions = "pair-questions", true
+	service := CreateRequest{OwnerID: "owner", IdempotencyKey: "service", SessionID: "sandbox-9", Primary: question.Primary, ServiceControlled: true}
+	adoptedPair := (&harness{}).adoptRequest("adopted")
+	adoptedSolo := adoptedPair
+	adoptedSolo.Peer, adoptedSolo.PeerNative = nil, ""
+	const follow, questions = "instructions_follow", "asks_questions"
+	for _, test := range []struct {
+		name    string
+		request CreateRequest
+		want    []string
+	}{
+		{"a single agent without tools", codexWithout, nil},
+		{"a single agent with the messenger", roomRequest("owner", "messenger", true), []string{follow}},
+		{"a single agent with questions", question, []string{follow, questions}},
+		{"a pair", pair, []string{follow}},
+		{"a pair with questions", pairQuestions, []string{follow, questions}},
+		{"a service-controlled conversation", service, nil},
+		{"a resumed Codex thread keeps its own", adoptedPair, nil},
+		{"a resumed Claude session without tools", adoptedSolo, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rs, _ := newQuestionRooms(t)
+			sandbox := adoptableSandbox()
+			sandbox.RuntimeIncarnation = "incarnation"
+			rs.sandboxes.existing = map[string]session.Record{sandbox.ID: sandbox}
+			room := rs.open(test.request)
+			ready := room.eventsOf(EventConversationStatus)
+			if len(ready) != 1 || ready[0].Data["reason"] != "sandbox_ready" {
+				t.Fatalf("ready events = %+v", ready)
+			}
+			want := map[string]any{"status": "active", "reason": "sandbox_ready"}
+			stream := ready[0].ShortView().Data
+			for _, field := range test.want {
+				want[field] = true
+				if stream[field] != nil {
+					t.Fatalf("the stream serves %s: %v", field, stream)
+				}
+			}
+			if got := ready[0].historyWire().Data; !maps.Equal(got, want) {
+				t.Fatalf("history = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestReadyPairChecksOnlyQuestions(t *testing.T) {
+	rs := newMergeRooms(t)
+	rs.service.SetChatFileExports(chatFileReaderFunc(rs.sandboxes.ReadWorkspaceFile), nil)
+	request := roomRequest("owner", "pair", false)
+	request.Peer = &AgentSpec{Kind: "codex", Model: catalogModel("codex"), Effort: "high"}
+	request.AskQuestions = true
+	room := rs.open(request)
+	want := []string{room.pair.SessionID + " " + appRuntime.CapabilityUserQuestionsV1}
+	room.fault(func(_ *memoryRepository, f *fakeExecutions) {
+		if !slices.Equal(f.capabilityAsks, want) {
+			t.Errorf("runtime checks before the first message = %v, want %v", f.capabilityAsks, want)
+		}
+	})
+}
+
+// The ready event keeps the guide the sandbox had then, for the history only.
+func TestReadyKeepsTheEnvironmentGuide(t *testing.T) {
+	const guide = "You are working in a Pandbox workspace.\nAvailable commands: git."
+	for _, test := range []struct {
+		name, guide string
+		service     bool
+		want        any
+	}{
+		{"prepared", guide, false, guide},
+		{"an older runtime returned none", "", false, nil},
+		{"a service-controlled agent does not read it", guide, true, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rs := newRooms(t)
+			sandbox := adoptableSandbox()
+			sandbox.RuntimeIncarnation = "incarnation"
+			sandbox.Lifecycle.Provision.Spec.Preparation.ResultConfirmed = true
+			sandbox.Lifecycle.ProjectPreparation = &projectsetup.Preparation{State: "succeeded", ContextConfirmed: true, FeatureAvailable: true, EnvironmentGuide: test.guide}
+			rs.sandboxes.existing = map[string]session.Record{sandbox.ID: sandbox}
+			request := roomRequest("owner", "guide", false)
+			request.ProfileID, request.ProfileRevision, request.SessionID, request.ServiceControlled = "", 0, sandbox.ID, test.service
+			ready := rs.open(request).eventsOf(EventConversationStatus)
+			if len(ready) != 1 || ready[0].historyWire().Data["environment_guide"] != test.want {
+				t.Fatalf("ready events = %+v", ready)
+			}
+			if stream := ready[0].ShortView().Data; !maps.Equal(stream, map[string]any{"status": "active", "reason": "sandbox_ready"}) {
+				t.Fatalf("stream = %v", stream)
 			}
 		})
 	}

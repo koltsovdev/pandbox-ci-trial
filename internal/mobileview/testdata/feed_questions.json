@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4515,
+  "range": {
+    "from_seq": 4501,
+    "through_seq": 4515
+  },
+  "items": [
+    {
+      "id": "q:6",
+      "origin_seq": 4502,
+      "rev": 4502,
+      "kind": "question",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-19",
+      "at": "2026-12-02T12:20:02Z",
+      "updated_at": "2026-12-02T12:20:02Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "state": "asked",
+      "data": {
+        "number": 6,
+        "card_kind": "question",
+        "text": "Keep the CSV export?"
+      },
+      "fallback_text": "Question #6 asked"
+    },
+    {
+      "id": "q:7",
+      "origin_seq": 4510,
+      "rev": 4515,
+      "kind": "question",
+      "role": "peer",
+      "agent": "codex",
+      "generation": 2,
+      "turn_id": "turn-6",
+      "at": "2026-12-02T12:20:10Z",
+      "updated_at": "2026-12-02T12:20:15Z",
+      "visibility": {
+        "all_of": [
+          "peer"
+        ]
+      },
+      "state": "open",
+      "data": {
+        "number": 7,
+        "card_kind": "merge_request",
+        "text": "!4 Add the export button"
+      },
+      "fallback_text": "Merge request #7 open for review"
+    }
+  ],
+  "changes": "f1.cDF8Y2hhbmdlc3w0NTE1"
+}

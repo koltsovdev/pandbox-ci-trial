@@ -128,8 +128,15 @@ func (g *Group) checkKernelFiles() error {
 	if typeValue != cgroup2.Domain {
 		return fmt.Errorf("resource cgroup type is %q, want domain", typeValue)
 	}
+	return checkInterfaces(g.path)
+}
+
+func checkInterfaces(path string) error {
 	for _, name := range []string{"cgroup.events", "cgroup.procs", "cgroup.kill"} {
-		if _, err := os.Stat(filepath.Join(g.path, name)); err != nil {
+		if _, err := os.Stat(filepath.Join(path, name)); err != nil {
+			if name == "cgroup.kill" && errors.Is(err, os.ErrNotExist) {
+				return ErrKillMissing
+			}
 			return fmt.Errorf("required kernel cgroup interface %s: %w", name, err)
 		}
 	}
