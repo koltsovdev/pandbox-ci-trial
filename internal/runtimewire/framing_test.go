@@ -8,7 +8,7 @@ import (
 
 func TestFrameRoundTripPreservesUnicode(t *testing.T) {
 	var encoded bytes.Buffer
-	input := map[string]any{"type": "test", "value": "Привет 🌍"}
+	input := map[string]any{"type": "test", "value": "Hello ø 🌍"}
 	if err := WriteFrame(&encoded, input); err != nil {
 		t.Fatal(err)
 	}

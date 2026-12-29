@@ -1,0 +1,9 @@
+{
+  "type": "resource.upsert",
+  "sequence": 16,
+  "kind": "voice",
+  "id": "owner",
+  "data": {
+    "available": false
+  }
+}

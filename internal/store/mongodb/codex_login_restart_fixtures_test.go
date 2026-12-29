@@ -26,10 +26,10 @@ type codexRestartCatalog struct {
 	once      sync.Once
 }
 
-func (c *codexRestartCatalog) ReadyForRole(ctx context.Context, _, _ string) (artifact.LocalImage, artifact.Ref, error) {
+func (c *codexRestartCatalog) ReadyMountedCodex(ctx context.Context) (artifact.LocalImage, *artifact.ToolUnit, error) {
 	c.once.Do(func() { close(c.requested) })
 	<-ctx.Done()
-	return artifact.LocalImage{}, artifact.Ref{}, ctx.Err()
+	return artifact.LocalImage{}, nil, ctx.Err()
 }
 
 type codexRestartRuntime struct {

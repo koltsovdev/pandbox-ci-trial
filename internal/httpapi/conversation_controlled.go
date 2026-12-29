@@ -21,7 +21,7 @@ type controlledConversationService interface {
 	ControlledTurnResult(context.Context, string, string, string) ([]byte, error)
 }
 
-func (api conversationAPI) registerControlledTurns(mux *http.ServeMux) {
+func (api conversationAPI) registerControlledTurns(mux routes) {
 	mux.HandleFunc("POST /v1/conversations/controlled", api.authorizeControl("sessions:write", api.createControlled))
 	mux.HandleFunc("PUT /v1/conversations/{id}/controlled-turns/{key}", api.authorizeControl("sessions:write", api.startControlledTurn))
 	mux.HandleFunc("GET /v1/conversations/{id}/controlled-turns/{key}", api.authorizeControl("sessions:read", api.getControlledTurn))

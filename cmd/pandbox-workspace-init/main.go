@@ -19,6 +19,6 @@ func main() {
 	flag.Parse()
 	if err := workspaceinit.Run(context.Background(), request); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		os.Exit(workspaceinit.ExitCode(err))
 	}
 }
