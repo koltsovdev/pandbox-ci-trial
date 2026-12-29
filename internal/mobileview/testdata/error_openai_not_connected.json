@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "openai_not_connected",
+      "message": "Connect OpenAI in Settings to use voice input"
+    }
+  },
+  "status": 409
+}

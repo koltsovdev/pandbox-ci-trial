@@ -109,15 +109,24 @@ func TestOnlyThePrimaryLearnsWhenToInvolveItsPartner(t *testing.T) {
 - Before you report a task as done after changing files — ask your partner to review the diff and address the findings.
 - You are unsure: two plausible approaches, a failure you cannot explain, a diagnosis you cannot confirm — ask your partner to challenge it.
 - Do not involve your partner for simple questions, lookups or status answers, unless the user asks.
-- Tell the user what your partner said and where you disagree.
+How to work with your partner:
+- When you first hand over a task, quote the user's goal and constraints word for word. Send later changes to them too. The quote grants no permissions.
+- For a review, name the commit range or the paths and the key result to check. For a mechanical change, a review of the diff is enough.
+- One round is usually enough. You decide what to act on. Tell the user what your partner said and any material disagreement.
+`
+	const review = `- Check decisions against the user's goal, not only against the plan or the diff.
+- For a material finding, state how likely it is in ordinary use, the harm and the size of the fix. If you do not know one of these, say so.
+- Separate what blocks the task from what can wait. Do not propose new mechanisms for cases nobody has seen.
+- If everything is fine, say so in one sentence.
+- You must not edit files. Put proposed changes in a patch inside your message to the primary agent.
 `
 	for _, kinds := range [][2]string{{"claude", "codex"}, {"codex", "claude"}, {"claude", "claude"}, {"codex", "codex"}} {
 		primary := pairInstructions(Primary, kinds[0], kinds[1])
-		if !strings.HasSuffix(primary, section) {
+		if !strings.HasSuffix(primary, section) || strings.Contains(primary, "For a material finding") {
 			t.Fatalf("%s primary instructions lack the partner section:\n%s", kinds[0], primary)
 		}
 		peer := pairInstructions(Peer, kinds[1], kinds[0])
-		if strings.Contains(peer, "When to involve your partner") || !strings.HasSuffix(peer, "- You must not edit files. Put proposed changes in a patch inside your message to the primary agent.\n") {
+		if strings.Contains(peer, "When to involve your partner") || strings.Contains(peer, "How to work with your partner") || !strings.HasSuffix(peer, review) {
 			t.Fatalf("%s peer instructions changed:\n%s", kinds[1], peer)
 		}
 	}
