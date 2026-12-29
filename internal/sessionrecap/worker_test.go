@@ -92,7 +92,7 @@ func TestWorkerRestartsAndRejectsStaleResults(t *testing.T) {
 			return []recap.Source{source}, nil
 		}, generateSummary: func(context.Context, session.Record, recap.Source, *recap.Record) (string, error) {
 			generations++
-			return strings.Repeat("я", 300), nil
+			return strings.Repeat("ø", 300), nil
 		}}
 	}
 	w := makeWorker()

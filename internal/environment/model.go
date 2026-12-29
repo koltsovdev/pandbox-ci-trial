@@ -86,6 +86,7 @@ func DefaultDefinition() Definition {
 		{ID: agents.Claude, Selector: Selector{Kind: SelectLatest}},
 		{ID: "gitlab-cli", Selector: Selector{Kind: SelectLatest}},
 		{ID: "github-cli", Selector: Selector{Kind: SelectLatest}},
+		{ID: "python", Selector: Selector{Kind: SelectLatest}},
 	}, Services: []ServiceChoice{}}
 }
 
@@ -175,6 +176,34 @@ type Service struct {
 	MongoMode      string `bson:"mongo_mode,omitempty" json:"mongo_mode,omitempty"`
 }
 
+// ServiceImageStatus is one service's image state as the Worker last saw it:
+// available, pulling, waiting_for_download (another image is downloading),
+// waiting (a scheduled retry), blocked (needs an operator change) or unknown
+// (no current observation by the live Worker).
+type ServiceImageStatus struct {
+	ID            string     `json:"id"`
+	Version       string     `json:"version"`
+	Image         string     `json:"image"`
+	State         string     `json:"state"`
+	ReasonCode    string     `json:"reason_code,omitempty"`
+	Reason        string     `json:"reason,omitempty"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`
+	// LastStart is the viewer's own last sandbox start of this service in
+	// this release. Absent when it was not read.
+	LastStart *ServiceStartMark `json:"last_start,omitempty"`
+}
+
+// ServiceStartMark observes a launch: started, failed, or not_checked before
+// any sandbox of the release started the service. It is display only.
+type ServiceStartMark struct {
+	Outcome    string     `json:"outcome"`
+	Stage      string     `json:"stage,omitempty"`
+	ReasonCode string     `json:"reason_code,omitempty"`
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	At         *time.Time `json:"at,omitempty"`
+}
+
 type Resolution struct {
 	ObservedDesiredAt          *time.Time `bson:"-" json:"-"`
 	ObservedDesiredFingerprint string     `bson:"-" json:"-"`
@@ -203,6 +232,7 @@ type Resolution struct {
 	CodexMetadataProvider   string              `bson:"codex_metadata_provider,omitempty" json:"codex_metadata_provider,omitempty"`
 	Services                []Service           `bson:"services" json:"services"`
 	EnvironmentFingerprint  string              `bson:"environment_fingerprint" json:"environment_fingerprint"`
+	Composition             *ToolComposition    `bson:"composition,omitempty" json:"-"`
 
 	// ArtifactGeneration is the managed artifact generation that produced
 	// LocalImage. Zero means the release was published before it was recorded.
@@ -212,6 +242,9 @@ type Resolution struct {
 // Identity excludes profile metadata and service state. Canonical ordering
 // lets two owners reuse the same immutable workspace artifact.
 func (r Resolution) Identity() (buildKey, fingerprint string, err error) {
+	if r.Composition != nil {
+		return r.toolCompositionIdentity()
+	}
 	type buildTool struct {
 		ID, Version, Backend, SourceIdentity, SourceDigest string
 	}
@@ -250,6 +283,8 @@ func hash(value any) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
+const FreezingInputsWorkStage = "freezing_inputs"
+
 type PreparationWork struct {
 	Stage          string     `bson:"stage"`
 	Target         string     `bson:"target"`
@@ -281,6 +316,10 @@ type Profile struct {
 	RetryFingerprint        string           `bson:"retry_fingerprint,omitempty" json:"-"`
 	RetryCatalogGenerations map[string]int64 `bson:"retry_catalog_generations,omitempty" json:"-"`
 	RetryWorkFence          int64            `bson:"retry_work_fence,omitempty" json:"-"`
+	PreparationRequestedAt  time.Time        `bson:"preparation_requested_at,omitempty" json:"-"`
+	PreparationRetryAt      time.Time        `bson:"preparation_retry_at,omitempty" json:"-"`
+	// PreparationFailure is the worker's backoff record for this target.
+	PreparationFailure *PreparationFailure `bson:"preparation_failure,omitempty" json:"-"`
 
 	Preparation *Preparation `bson:"-" json:"preparation,omitempty"`
 	ID          string       `bson:"_id" json:"id"`
@@ -295,6 +334,8 @@ type Profile struct {
 	Candidate         *Candidate  `bson:"-" json:"candidate,omitempty"`
 	Desired           *Resolution `bson:"desired,omitempty" json:"desired,omitempty"`
 	Ready             *Resolution `bson:"ready,omitempty" json:"ready,omitempty"`
+	UnitDesired       *Resolution `bson:"unit_desired,omitempty" json:"-"`
+	UnitReady         *Resolution `bson:"unit_ready,omitempty" json:"-"`
 	Status            string      `bson:"status" json:"status"`
 	Failure           string      `bson:"failure,omitempty" json:"failure,omitempty"`
 	RetryRequested    bool        `bson:"retry_requested,omitempty" json:"-"`
@@ -302,6 +343,11 @@ type Profile struct {
 	ArchivedAt        *time.Time  `bson:"archived_at,omitempty" json:"archived_at,omitempty"`
 	CreatedAt         time.Time   `bson:"created_at" json:"created_at"`
 	UpdatedAt         time.Time   `bson:"updated_at" json:"updated_at"`
+
+	// ServiceImages shows the Worker's latest image observation for each
+	// service of the release sessions start from. Display only: admission,
+	// preparation and session start never read it.
+	ServiceImages []ServiceImageStatus `bson:"-" json:"service_images,omitempty"`
 }
 
 // Candidate is the public view of a pending definition edit.
@@ -318,6 +364,62 @@ func (p Profile) TargetDefinition() Definition {
 		return *p.PendingDefinition
 	}
 	return p.Definition
+}
+
+// PreparationOrder is shared by profile preparation and the build queue. A
+// zero requested time marks automatic work. The caller supplies the stable ID
+// of the profile or distinct BuildKey being ordered.
+type PreparationOrder struct {
+	RequestedAt time.Time
+	QueuedAt    time.Time
+	ID          string
+}
+
+func (a PreparationOrder) Compare(b PreparationOrder) int {
+	if a.RequestedAt.IsZero() != b.RequestedAt.IsZero() {
+		if a.RequestedAt.IsZero() {
+			return 1
+		}
+		return -1
+	}
+	if !a.RequestedAt.IsZero() {
+		if byRequest := a.RequestedAt.Compare(b.RequestedAt); byRequest != 0 {
+			return byRequest
+		}
+	} else if byQueue := a.QueuedAt.Compare(b.QueuedAt); byQueue != 0 {
+		return byQueue
+	}
+	return strings.Compare(a.ID, b.ID)
+}
+
+func (p Profile) PreparationOrder() PreparationOrder {
+	order := PreparationOrder{RequestedAt: p.PreparationRequestedAt, QueuedAt: p.CreatedAt, ID: p.ID}
+	target := p.Desired
+	if p.UnitDesired != nil {
+		target = p.UnitDesired
+	}
+	if target != nil {
+		order.QueuedAt = target.ResolvedAt
+	}
+	if p.RetryFingerprint == "" || target != nil && target.EnvironmentFingerprint == p.RetryFingerprint {
+		if !p.PreparationRetryAt.IsZero() {
+			order.RequestedAt = p.PreparationRetryAt
+			return order
+		}
+		if p.RetryRequested {
+			order.RequestedAt = p.UpdatedAt // Retry intents written before the timestamp was stored.
+			return order
+		}
+	}
+	if order.RequestedAt.IsZero() && p.ID != DefaultProfileID {
+		switch {
+		case p.PendingDefinition != nil:
+			order.RequestedAt = order.QueuedAt
+		case p.Ready == nil && p.UnitReady == nil:
+			order.RequestedAt = p.CreatedAt
+		}
+	}
+	return order
 }
 
 // ReadyForCreate uses the same decision as the public API and session admission.
@@ -340,13 +442,27 @@ func (d Definition) HasLatest() bool {
 }
 
 func (p Profile) PublicAt(now time.Time) Profile {
+	p = p.WithCompatibleLegacyReady()
 	decision := p.DecideAdmission(now)
 	p.Admission = &decision
+	if desired := p.UnitDesired; desired != nil {
+		p.Desired = desired
+	}
+	if p.UnitReady != nil {
+		p.Ready = p.PublishedComposition()
+	}
+	failed := p.UnitDesired == nil && p.Status == "failed" || p.Preparation != nil && p.Preparation.State == "failed"
+	if p.UnitDesired != nil && p.Preparation != nil {
+		p.Failure = ""
+		if failed {
+			p.Failure = p.Preparation.Reason
+		}
+	}
 	// The candidate view is taken before admission summarizes Status; a
 	// repeated projection keeps the first observation.
 	if p.PendingDefinition != nil && p.Candidate == nil {
 		p.Candidate = &Candidate{Definition: *p.PendingDefinition, State: "verifying"}
-		if p.Status == "failed" || p.Preparation != nil && p.Preparation.State == "failed" {
+		if failed {
 			p.Candidate.State, p.Candidate.Reason = "failed", p.Failure
 			if p.Preparation != nil && p.Preparation.Reason != "" {
 				p.Candidate.Reason = p.Preparation.Reason
@@ -354,7 +470,11 @@ func (p Profile) PublicAt(now time.Time) Profile {
 		}
 	}
 	if decision.State == AdmissionAdmitted {
-		p.Status = "ready"
+		p.Status, p.Failure = "ready", ""
+	} else if p.UnitDesired != nil && decision.State == AdmissionWaiting {
+		p.Status, p.Failure = "preparing", ""
+	} else if p.UnitDesired != nil && failed && decision.State == AdmissionRejected && decision.ReasonCode != "profile_archived" {
+		p.Status = "failed"
 	} else if p.Status == "ready" {
 		p.Status = "preparing"
 	}

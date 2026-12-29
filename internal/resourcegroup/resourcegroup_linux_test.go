@@ -2,7 +2,28 @@
 
 package resourcegroup
 
-import "testing"
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestProbeDistinguishesMissingKillInterface(t *testing.T) {
+	group := t.TempDir()
+	for _, file := range []string{"cgroup.events", "cgroup.procs", "cgroup.kill"} {
+		err := checkInterfaces(group)
+		if err == nil || errors.Is(err, ErrKillMissing) != (file == "cgroup.kill") {
+			t.Fatalf("missing %s: %v", file, err)
+		}
+		if err := os.WriteFile(filepath.Join(group, file), nil, 0200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkInterfaces(group); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestValidNameRejectsPathsOutsideDelegatedRoot(t *testing.T) {
 	tests := []struct {
