@@ -61,6 +61,9 @@ func attachmentFiles(names []string) []FileAttachment {
 	return files
 }
 
+// AttachmentHeader separates the original text from the paths Pandbox adds.
+const AttachmentHeader = "\n\n[Attached files — read them to see the content]\n"
+
 // composedText is the text the agent gets: the user's text, then the block
 // that names each file's path, byte for byte the block of `new`
 // (server/internal/mattermost/message_shared.go, AppendAttachmentReferences),
@@ -71,13 +74,28 @@ func composedText(text string, files []FileAttachment) string {
 	}
 	var block strings.Builder
 	block.WriteString(text)
-	block.WriteString("\n\n[Attached files — read them to see the content]\n")
+	block.WriteString(AttachmentHeader)
 	for _, file := range files {
 		block.WriteString("- ")
 		block.WriteString(file.Path)
 		block.WriteString("\n")
 	}
 	return block.String()
+}
+
+// SplitComposedText is the inverse of composedText: the user's text of a
+// text composed with files, and true. It is false, with text unchanged,
+// when text does not end with exactly the block of files; without files
+// the text is the user's. A block the user wrote stays: only the last
+// one, V1's, is removed.
+func SplitComposedText(text string, files []FileAttachment) (string, bool) {
+	if len(files) == 0 {
+		return text, true
+	}
+	if user, found := strings.CutSuffix(text, composedText("", files)); found {
+		return user, true
+	}
+	return text, false
 }
 
 // contentFiles is a copy of the payload's attachments for a view.

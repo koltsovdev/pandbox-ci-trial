@@ -34,6 +34,7 @@ type room struct {
 	wizardBlockedID string
 	newHintSent     bool
 	output          delivery.RoomOutput[deliveryMarks]
+	freshGeneration string // confirmed by this worker's link insertion, under mu
 	presence        *roomPresence
 	inboxOnce       sync.Once
 	inbox           chan roomUpdate
@@ -305,6 +306,9 @@ func (w *worker) handleMessage(m message, input *roomInput, albumItems ...messag
 	defer r.mu.Unlock()
 	ctx, cancel := w.inputContext(input, 0)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := w.pendingChatMigration(r.id); err != nil {
 		return err
 	}
@@ -341,12 +345,23 @@ func (w *worker) handleMessage(m message, input *roomInput, albumItems ...messag
 	if command.ignore {
 		return nil
 	}
+	if command.sandbox != "" {
+		handled, err := w.namedConnect(ctx, r, link, commandMessage, command)
+		if handled || err != nil {
+			return err
+		}
+		command = roomCommand{} // An unmatched bare name is ordinary input.
+	}
 	if link == (Link{}) {
 		if command.kind == "new" {
 			if err := w.checkAccess(ctx, r, link); err != nil {
 				return err
 			}
 			w.openWizard(ctx, r)
+		} else if command.kind == "connect" && w.service.deps.Connections != nil {
+			w.openConnect(ctx, r, m.From.ID)
+		} else if command.kind == "disconnect" && w.service.deps.Connections != nil {
+			w.say(ctx, r, "This chat is not connected. Send /connect to choose a session.")
 		} else if m.Chat.Type == chatPrivate {
 			w.home(ctx, r, link)
 		}
@@ -535,7 +550,9 @@ func (w *worker) checkLinkedChat(chatID int64) {
 	link, err := w.link(ctx, r)
 	if err == nil && link != (Link{}) {
 		w.startPresence(ctx, r, link)
-		_ = w.followOutput(ctx, r, link)
+		if w.followOutput(ctx, r, link) == nil {
+			w.retireFinishedRoom(ctx, r, link)
+		}
 	} else if err == nil {
 		r.stopPresence()
 	}
