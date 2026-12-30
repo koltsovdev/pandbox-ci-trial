@@ -1,0 +1,26 @@
+{
+  "type": "snapshot.chunk",
+  "snapshot_id": "m9Qx2kVt",
+  "kind": "environment_profile",
+  "id": "profile-1a2b",
+  "data": {
+    "id": "profile-1a2b",
+    "name": "Go and Mongo",
+    "revision": 3,
+    "status": "preparing",
+    "updated_at": "2026-12-02T12:08:00Z",
+    "admission": {
+      "state": "admitted"
+    },
+    "preparation": {
+      "identity": "prep-9c1d",
+      "state": "running",
+      "stage": "service_images",
+      "percentage": 60,
+      "can_retry": false
+    },
+    "candidate": {
+      "state": "verifying"
+    }
+  }
+}

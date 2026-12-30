@@ -66,6 +66,11 @@ export function observeIntegrations(
   return observed;
 }
 
+/** Whether an accepted login is saved, whatever its state now. The workspace stream leaves the explicit field out. */
+export function codexCredentialsSaved(codex: CodexConnectionStatus) {
+  return codex.credentials_saved ?? (codex.state === "connected" || Boolean(codex.last_success_at));
+}
+
 export type CodexConnectionAction =
   | "connect"
   | "reconnect"

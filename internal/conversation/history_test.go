@@ -39,7 +39,14 @@ func TestEvictedEventIsNotPublishedAgainAfterARestart(t *testing.T) {
 	})
 	h.tick(housekeepingPeriod) // the saved outbox is published again
 	h.tick(housekeepingPeriod) // and trimmed
-	h.eventually("outbox trimmed", func() bool { return len(h.stored().Outbox) == 0 })
+	// Events stored after the ticks (the participants attaching again after
+	// the restart) wait in the outbox for the next housekeeping: run it
+	// while waiting rather than rely on the automatic tick, whose period
+	// equals the wait.
+	h.eventually("outbox trimmed", func() bool {
+		h.onRunner(func(r *runner) { r.housekeeping() })
+		return len(h.stored().Outbox) == 0
+	})
 	h.repo.mu.Lock()
 	for _, e := range h.repo.events[h.pair.ID] { // what is stored, not what a read serves
 		if e.Seq <= removed {

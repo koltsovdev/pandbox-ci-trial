@@ -1,0 +1,76 @@
+{
+  "body": {
+    "error": {
+      "code": "environment_failed",
+      "message": "Environment profile preparation failed"
+    },
+    "profile": {
+      "admission": {
+        "reason_code": "tool_download_failed",
+        "state": "rejected"
+      },
+      "created_at": "2026-12-02T12:00:00Z",
+      "definition": {
+        "services": [],
+        "tools": [
+          {
+            "id": "codex",
+            "selector": {
+              "kind": "latest"
+            }
+          },
+          {
+            "id": "claude",
+            "selector": {
+              "kind": "latest"
+            }
+          },
+          {
+            "id": "gitlab-cli",
+            "selector": {
+              "kind": "latest"
+            }
+          },
+          {
+            "id": "github-cli",
+            "selector": {
+              "kind": "latest"
+            }
+          },
+          {
+            "id": "python",
+            "selector": {
+              "kind": "latest"
+            }
+          }
+        ]
+      },
+      "id": "profile-1a2b",
+      "name": "profile-1a2b",
+      "preparation": {
+        "attempt": 2,
+        "can_retry": false,
+        "identity": "prep-7",
+        "max_attempts": 3,
+        "percentage": null,
+        "profile_revision": 3,
+        "reason_code": "tool_download_failed",
+        "stage": "tools",
+        "state": "failed"
+      },
+      "ready": {
+        "services": [],
+        "tools": [
+          {
+            "id": "go",
+            "version": "1.26"
+          }
+        ]
+      },
+      "revision": 3,
+      "status": "failed",
+      "updated_at": "2026-12-02T12:00:00Z"
+    }
+  },
+  "status": 409
+}
