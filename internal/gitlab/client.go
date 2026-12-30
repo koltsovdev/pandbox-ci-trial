@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -11,20 +12,27 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/apiconnections"
+	"github.com/koltsovdev/pandbox/internal/hostrequest"
+	"github.com/koltsovdev/pandbox/internal/mergerequest"
 )
 
 var (
-	ErrAuthorizationRejected = errors.New("GitLab authorization was rejected")
-	ErrResourceNotFound      = errors.New("GitLab resource was not found")
+	ErrAuthorizationRejected = fmt.Errorf("GitLab %w", mergerequest.ErrAuthorizationRejected)
+	ErrResourceNotFound      = fmt.Errorf("GitLab %w", mergerequest.ErrResourceNotFound)
 	ErrProjectNotCloneable   = errors.New("GitLab project has no cloneable default branch")
-	ErrInvalidRequest        = errors.New("GitLab request was rejected")
+	ErrInvalidRequest        = fmt.Errorf("GitLab %w", mergerequest.ErrInvalidRequest)
+	// ErrChanged: the resource is not what the request expected.
+	ErrChanged = fmt.Errorf("GitLab %w", mergerequest.ErrChanged)
 )
 
-const requestTimeout = 15 * time.Second
+const requestTimeout = hostrequest.Timeout
 
 var repositoryRequestsInFlight atomic.Int64
 
@@ -33,6 +41,18 @@ type repositoryRequest struct {
 	hasSearch     bool
 	page, perPage int
 }
+
+// apiCall is one request to GitLab. path is escaped; body is sent as JSON.
+type apiCall struct {
+	method, path string
+	readOnly     bool
+	query        url.Values
+	body         any
+	// redirect takes the address GitLab sends to instead of an answer.
+	// Without it a redirect is an error.
+	redirect *string
+}
+
 type safeError struct {
 	message string
 	cause   error
@@ -58,6 +78,7 @@ type TokenSource interface {
 type Client struct {
 	baseURL  *url.URL
 	http     *http.Client
+	storage  *http.Client // follows a link of GitLab to another server
 	tokens   TokenSource
 	projects projectReads
 	cooldown repositoryCooldown
@@ -80,12 +101,14 @@ func NewClient(rawURL string, tokens TokenSource) (*Client, error) {
 	if tokens == nil {
 		return nil, errors.New("GitLab token source is required")
 	}
-	return &Client{baseURL: parsed, http: &http.Client{
-		Timeout: requestTimeout,
-		// Never forward PRIVATE-TOKEN through redirects. GitLab base URL
-		// changes must be configured explicitly by the owner.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, tokens: tokens}, nil
+	// Never forward PRIVATE-TOKEN through redirects. GitLab base URL
+	// changes must be configured explicitly by the owner.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = apiconnections.DestinationPolicy{}.DialContext
+	return &Client{baseURL: parsed, tokens: tokens,
+		http:    &http.Client{Timeout: requestTimeout, CheckRedirect: stay},
+		storage: &http.Client{Timeout: requestTimeout, CheckRedirect: stay, Transport: transport}}, nil
 }
 
 func (c *Client) ListProjects(ctx context.Context, ownerID string) ([]Project, error) {
@@ -178,27 +201,26 @@ func (c *Client) fetchProject(ctx context.Context, token string, projectID int64
 	return project, nil
 }
 
+type accessToken struct {
+	Active  bool     `json:"active"`
+	Revoked bool     `json:"revoked"`
+	Scopes  []string `json:"scopes"`
+}
+
 func (c *Client) ValidateToken(ctx context.Context, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" || strings.ContainsAny(token, "\r\n \t") {
 		return errors.New("GitLab token is invalid")
 	}
-	var accessToken struct {
-		Active  bool     `json:"active"`
-		Revoked bool     `json:"revoked"`
-		Scopes  []string `json:"scopes"`
-	}
+	var accessToken accessToken
 	if _, err := c.getWithToken(ctx, token, "/api/v4/personal_access_tokens/self", nil, &accessToken); err != nil {
 		return err
 	}
 	if !accessToken.Active || accessToken.Revoked {
 		return errors.New("GitLab token is not active")
 	}
-	scopes := make(map[string]bool, len(accessToken.Scopes))
-	for _, scope := range accessToken.Scopes {
-		scopes[scope] = true
-	}
-	if !scopes["api"] && (!scopes["read_api"] || !scopes["write_repository"]) {
+	has := func(scope string) bool { return slices.Contains(accessToken.Scopes, scope) }
+	if !has("api") && (!has("read_api") || !has("write_repository")) {
 		return errors.New("GitLab token requires read_api and write_repository scopes")
 	}
 	return nil
@@ -232,7 +254,17 @@ func (c *Client) repositoryToken(ctx context.Context, ownerID string, requestInf
 	return token, nil
 }
 
-func (c *Client) getRepository(ctx context.Context, token, path string, query url.Values, destination any, requestInfo repositoryRequest) (next string, resultErr error) {
+func (c *Client) getRepository(ctx context.Context, token, path string, query url.Values, destination any, requestInfo repositoryRequest) (string, error) {
+	return c.callRepository(ctx, token, apiCall{method: http.MethodGet, path: path, query: query}, destination, requestInfo)
+}
+
+type repositoryAttempt struct {
+	timing *traceTiming
+	status int
+	probe  bool
+}
+
+func (c *Client) callRepository(ctx context.Context, token string, call apiCall, destination any, requestInfo repositoryRequest) (next string, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -241,17 +273,18 @@ func (c *Client) getRepository(ctx context.Context, token, path string, query ur
 		return "", err
 	}
 	observer := repositoryObserver(ctx)
-	timing := newTraceTiming()
+	last := &repositoryAttempt{timing: newTraceTiming(), probe: probe}
+	started := last.timing.started
 	active := repositoryRequestsInFlight.Add(1)
 	if observer != nil {
 		observer(RepositoryRequestEvent{Stage: "start", Operation: requestInfo.operation, HasSearch: requestInfo.hasSearch, Page: requestInfo.page, PerPage: requestInfo.perPage, InFlight: active})
 	}
-	status := 0
 	defer func() {
+		status := last.status
 		c.cooldown.finish(probe, resultErr, status, time.Now())
 		remaining := repositoryRequestsInFlight.Add(-1)
-		phase, reused, dns, connect, tls, write, firstByte, readBody := timing.snapshot()
-		event := RepositoryRequestEvent{Stage: "complete", Operation: requestInfo.operation, HasSearch: requestInfo.hasSearch, Page: requestInfo.page, PerPage: requestInfo.perPage, Duration: time.Since(timing.started), Outcome: repositoryOutcome(ctx, resultErr, status), Status: status, InFlight: remaining, Reused: reused, DNS: dns, Connect: connect, TLS: tls, Write: write, FirstByte: firstByte, ReadBody: readBody}
+		phase, reused, dns, connect, tls, write, firstByte, readBody := last.timing.snapshot()
+		event := RepositoryRequestEvent{Stage: "complete", Operation: requestInfo.operation, HasSearch: requestInfo.hasSearch, Page: requestInfo.page, PerPage: requestInfo.perPage, Duration: time.Since(started), Outcome: repositoryOutcome(ctx, resultErr, status), Status: status, InFlight: remaining, Reused: reused, DNS: dns, Connect: connect, TLS: tls, Write: write, FirstByte: firstByte, ReadBody: readBody}
 		if event.Outcome == "deadline_transport_timeout" {
 			event.TimeoutAt = phase
 		}
@@ -259,89 +292,145 @@ func (c *Client) getRepository(ctx context.Context, token, path string, query ur
 			observer(event)
 		}
 	}()
-	return c.getWithTokenObserved(ctx, token, path, query, destination, timing, &status)
+	return c.callObserved(ctx, token, call, destination, requestInfo.operation, last)
 }
 
 func (c *Client) getWithToken(ctx context.Context, token, path string, query url.Values, destination any) (string, error) {
-	return c.getWithTokenObserved(ctx, token, path, query, destination, nil, nil)
+	return c.callObserved(ctx, token, apiCall{method: http.MethodGet, path: path, query: query}, destination, "token", nil)
 }
 
-func (c *Client) getWithTokenObserved(ctx context.Context, token, path string, query url.Values, destination any, timing *traceTiming, upstreamStatus *int) (string, error) {
-	endpoint := c.baseURL.ResolveReference(&url.URL{Path: path})
-	if query != nil {
-		endpoint.RawQuery = query.Encode()
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+// callObserved runs one logical request. A nil destination ignores the answer.
+func (c *Client) callObserved(ctx context.Context, token string, call apiCall, destination any, operation string, last *repositoryAttempt) (string, error) {
+	path, err := url.Parse(call.path)
 	if err != nil {
 		return "", err
 	}
+	endpoint := c.baseURL.ResolveReference(path)
+	if call.query != nil {
+		endpoint.RawQuery = call.query.Encode()
+	}
+	var body io.Reader
+	if call.body != nil {
+		encoded, err := json.Marshal(call.body)
+		if err != nil {
+			return "", err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(ctx, call.method, endpoint.String(), body)
+	if err != nil {
+		return "", err
+	}
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	request.Header.Set("PRIVATE-TOKEN", token)
 	request.Header.Set("Accept", "application/json")
-	if timing != nil {
-		trace := &httptrace.ClientTrace{
-			DNSStart: func(httptrace.DNSStartInfo) {
-				timing.mu.Lock()
-				timing.dnsStart = time.Now()
-				timing.phase = "dns"
-				timing.mu.Unlock()
-			},
-			DNSDone: func(httptrace.DNSDoneInfo) {
-				timing.mu.Lock()
-				if !timing.dnsStart.IsZero() {
-					timing.dns = durationPtr(time.Since(timing.dnsStart))
+	var prepare hostrequest.Prepare
+	if last != nil {
+		prepare = func(ctx context.Context, retry bool) (context.Context, error) {
+			if retry {
+				if err := c.cooldown.checkRetry(last.probe); err != nil {
+					return nil, err
 				}
-				timing.mu.Unlock()
-			},
-			ConnectStart: func(_, _ string) {
-				timing.mu.Lock()
-				timing.connectStart = time.Now()
-				timing.phase = "connect"
-				timing.mu.Unlock()
-			},
-			ConnectDone: func(_, _ string, _ error) {
-				timing.mu.Lock()
-				if !timing.connectStart.IsZero() {
-					timing.connect = durationPtr(time.Since(timing.connectStart))
-				}
-				timing.mu.Unlock()
-			},
-			TLSHandshakeStart: func() { timing.mu.Lock(); timing.tlsStart = time.Now(); timing.phase = "tls"; timing.mu.Unlock() },
-			TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
-				timing.mu.Lock()
-				if !timing.tlsStart.IsZero() {
-					timing.tls = durationPtr(time.Since(timing.tlsStart))
-				}
-				timing.mu.Unlock()
-			},
-			GotConn: func(info httptrace.GotConnInfo) {
-				timing.mu.Lock()
-				timing.reused = info.Reused
-				timing.phase = "write_request"
-				timing.mu.Unlock()
-			},
-			WroteRequest: func(httptrace.WroteRequestInfo) {
-				timing.mu.Lock()
-				timing.wrote = time.Now()
-				timing.write = durationPtr(time.Since(timing.started))
-				timing.phase = "wait_headers"
-				timing.mu.Unlock()
-			},
-			GotFirstResponseByte: func() {
-				timing.mu.Lock()
-				timing.firstByte = time.Now()
-				if !timing.wrote.IsZero() {
-					timing.waitFirstByte = durationPtr(timing.firstByte.Sub(timing.wrote))
-				}
-				timing.mu.Unlock()
-			},
+				last.timing = newTraceTiming()
+			}
+			return last.timing.observe(ctx), nil
 		}
-		request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
 	}
-	response, err := c.http.Do(request)
-	if err != nil {
-		return "", safeTransportError(err)
+	readOnly := call.method == http.MethodGet || (call.method == http.MethodPost && call.readOnly)
+	return hostrequest.Do(c.http, request, "gitlab", operation, readOnly, prepare, func(response *http.Response, err error) (string, error) {
+		var timing *traceTiming
+		if last != nil {
+			timing = last.timing
+			last.status = 0
+			if response != nil {
+				last.status = response.StatusCode
+			}
+		}
+		if err != nil {
+			return "", safeTransportError(err)
+		}
+		return call.readResponse(response, destination, timing)
+	})
+}
+
+// A retry belongs to the original admission, including a recovery probe.
+func (g *repositoryCooldown) checkRetry(probe bool) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if now.Before(g.retryAt) {
+		return &RateLimitError{RetryAt: g.retryAt}
 	}
-	defer response.Body.Close()
+	if !probe && g.probing {
+		return &RateLimitError{RetryAt: now.Add(time.Second)}
+	}
+	return nil
+}
+
+func (timing *traceTiming) observe(ctx context.Context) context.Context {
+	trace := &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			timing.mu.Lock()
+			timing.dnsStart = time.Now()
+			timing.phase = "dns"
+			timing.mu.Unlock()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			timing.mu.Lock()
+			if !timing.dnsStart.IsZero() {
+				timing.dns = durationPtr(time.Since(timing.dnsStart))
+			}
+			timing.mu.Unlock()
+		},
+		ConnectStart: func(_, _ string) {
+			timing.mu.Lock()
+			timing.connectStart = time.Now()
+			timing.phase = "connect"
+			timing.mu.Unlock()
+		},
+		ConnectDone: func(_, _ string, _ error) {
+			timing.mu.Lock()
+			if !timing.connectStart.IsZero() {
+				timing.connect = durationPtr(time.Since(timing.connectStart))
+			}
+			timing.mu.Unlock()
+		},
+		TLSHandshakeStart: func() { timing.mu.Lock(); timing.tlsStart = time.Now(); timing.phase = "tls"; timing.mu.Unlock() },
+		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+			timing.mu.Lock()
+			if !timing.tlsStart.IsZero() {
+				timing.tls = durationPtr(time.Since(timing.tlsStart))
+			}
+			timing.mu.Unlock()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			timing.mu.Lock()
+			timing.reused = info.Reused
+			timing.phase = "write_request"
+			timing.mu.Unlock()
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			timing.mu.Lock()
+			timing.wrote = time.Now()
+			timing.write = durationPtr(time.Since(timing.started))
+			timing.phase = "wait_headers"
+			timing.mu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			timing.mu.Lock()
+			timing.firstByte = time.Now()
+			if !timing.wrote.IsZero() {
+				timing.waitFirstByte = durationPtr(timing.firstByte.Sub(timing.wrote))
+			}
+			timing.mu.Unlock()
+		},
+	}
+	return httptrace.WithClientTrace(ctx, trace)
+}
+
+func (call apiCall) readResponse(response *http.Response, destination any, timing *traceTiming) (string, error) {
 	if timing != nil {
 		timing.startBody()
 		defer func() {
@@ -352,27 +441,32 @@ func (c *Client) getWithTokenObserved(ctx context.Context, token, path string, q
 			timing.mu.Unlock()
 		}()
 	}
-	if upstreamStatus != nil {
-		*upstreamStatus = response.StatusCode
-	}
 	if response.StatusCode == http.StatusTooManyRequests {
 		return "", &RateLimitError{RetryAt: parseRetryAt(response.Header.Get("Retry-After"), time.Now())}
 	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if location := response.Header.Get("Location"); call.redirect != nil && response.StatusCode/100 == 3 && location != "" {
+			*call.redirect = location
+			return "", nil
+		}
 		switch response.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "", fmt.Errorf("%w: status %d", ErrAuthorizationRejected, response.StatusCode)
 		case http.StatusNotFound:
 			return "", fmt.Errorf("%w: status %d", ErrResourceNotFound, response.StatusCode)
-		case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusConflict, http.StatusUnprocessableEntity:
+		case http.StatusConflict:
+			return "", fmt.Errorf("%w: status %d", ErrChanged, response.StatusCode)
+		case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
 			return "", fmt.Errorf("%w: status %d", ErrInvalidRequest, response.StatusCode)
 		default:
 			return "", fmt.Errorf("GitLab returned status %d", response.StatusCode)
 		}
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 4<<20))
-	if err := decoder.Decode(destination); err != nil {
+	answer := io.LimitReader(response.Body, 4<<20)
+	if destination == nil {
+		_, _ = io.Copy(io.Discard, answer)
+	} else if err := json.NewDecoder(answer).Decode(destination); err != nil {
 		return "", fmt.Errorf("decode GitLab response: %w", err)
 	}
 	if timing != nil {

@@ -55,6 +55,24 @@ host_chmod_owned() {
 host_read_owned() {
  if [ "$INSTALL_HOST" = Darwin ]; then sudo -n cat "$1"; else cat "$1"; fi
 }
+atomic_write_owned() { destination=$1; mode=$2; owner=$3; temporary=$(mktemp "${destination}.tmp.XXXXXX"); cat >"$temporary"; host_chown "$owner" "$temporary"; host_chmod_owned "$mode" "$temporary"; mv -f "$temporary" "$destination"; }
+host_prepare_diagnostics() {
+ local directory=$1
+ [ ! -L "$directory" ] || fail "diagnostics state must not be a symlink"
+ host_chown 65532:65532 "$directory"
+ host_chmod_owned 0700 "$directory"
+ # Desktop's user must create and rename the lease after ownership changes.
+ if [ "$INSTALL_HOST" = Darwin ]; then
+  sudo -n chmod -h +a "user:$(id -un) allow list,search,add_file,delete_child,readattr,readextattr,readsecurity" "$directory" || {
+   INSTALL_REASON_CODE=diagnostics_access_denied
+   fail "cannot grant Docker Desktop access to the diagnostics directory"
+  }
+ fi
+ [ ! -L "$directory/lease" ] || fail "diagnostics lease must not be a symlink"
+ if [ ! -e "$directory/lease" ]; then
+  printf '' | atomic_write_owned "$directory/lease" 0600 65532:65532
+ fi
+}
 host_allow_user_read() {
  # Desktop's host file server runs as its owning user. Keep the container's
  # numeric owner/mode. Desktop must stat the direct bind source as well as

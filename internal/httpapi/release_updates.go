@@ -14,7 +14,7 @@ type ReleaseUpdates interface {
 	SetEnabled(context.Context, string, int64, bool) (publicrelease.Settings, error)
 }
 
-func registerReleaseUpdates(mux *http.ServeMux, auth authAPI, updates ReleaseUpdates) {
+func registerReleaseUpdates(mux routes, auth authAPI, updates ReleaseUpdates) {
 	setting := ownerSetting[publicrelease.Settings]{
 		path: "/v1/settings/updates", title: "Release update settings",
 		load: updates.Settings, unavailableCode: "release_updates_unavailable",

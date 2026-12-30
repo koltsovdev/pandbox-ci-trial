@@ -1,0 +1,10 @@
+{
+  "body": {
+    "error": {
+      "code": "unauthorized",
+      "message": "Sign in on this device again",
+      "reason": "revoked"
+    }
+  },
+  "status": 401
+}

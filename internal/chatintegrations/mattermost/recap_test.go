@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -164,10 +165,14 @@ func TestQueuedFullHeaderCannotDispatchARecapAfterOff(t *testing.T) {
 }
 
 func TestFullHeaderObservesRecapWithoutConversationEvents(t *testing.T) {
+	synctest.Test(t, checkFullHeaderObservesRecapWithoutConversationEvents)
+}
+
+func checkFullHeaderObservesRecapWithoutConversationEvents(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	patches := make(chan string, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v4/channels/channel":
 			_ = json.NewEncoder(w).Encode(channel{ID: "channel"})
@@ -189,7 +194,7 @@ func TestFullHeaderObservesRecapWithoutConversationEvents(t *testing.T) {
 	visible.Store(true)
 	var policy channelHeaderSetting
 	presence := &roomPresence{
-		client: newClient(server.URL, "token"), channelID: "channel", logger: slog.Default(),
+		client: pipeClient(server, "token"), channelID: "channel", logger: slog.Default(),
 		pacer: delivery.NewPacer(0, nil), wake: make(chan struct{}, 1),
 		checkLink:  func(context.Context) error { return nil },
 		headerMode: func() channelHeaderPolicy { return policy.current(ctx, credentials.ChannelHeaderFull) },
@@ -223,6 +228,10 @@ func TestFullHeaderObservesRecapWithoutConversationEvents(t *testing.T) {
 }
 
 func TestFullHeaderRemovesRecapAppliedBeforeLostAcknowledgement(t *testing.T) {
+	synctest.Test(t, checkFullHeaderRemovesRecapAppliedBeforeLostAcknowledgement)
+}
+
+func checkFullHeaderRemovesRecapAppliedBeforeLostAcknowledgement(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	snapshot := headerTestSnapshot()
 	snapshot.Status = string(conversation.StatusActive)
@@ -233,7 +242,7 @@ func TestFullHeaderRemovesRecapAppliedBeforeLostAcknowledgement(t *testing.T) {
 	var remote atomic.Value
 	remote.Store("")
 	var readsWithRecap atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v4/channels/channel":
 			header := remote.Load().(string)
@@ -279,7 +288,7 @@ func TestFullHeaderRemovesRecapAppliedBeforeLostAcknowledgement(t *testing.T) {
 	stopRecapDispatch := make(chan context.CancelFunc, 1)
 	var policy channelHeaderSetting
 	presence := &roomPresence{
-		client: newClient(server.URL, "token"), channelID: "channel", logger: slog.Default(),
+		client: pipeClient(server, "token"), channelID: "channel", logger: slog.Default(),
 		pacer: delivery.NewPacer(0, nil), wake: make(chan struct{}, 1),
 		checkLink:         func(context.Context) error { return nil },
 		headerMode:        func() channelHeaderPolicy { return policy.current(ctx, credentials.ChannelHeaderFull) },

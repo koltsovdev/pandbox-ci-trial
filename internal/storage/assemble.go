@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/system"
@@ -177,6 +178,9 @@ func (a *attribution) volume(v volume.Volume) (string, string) {
 	case a.project != "" && labels[labelComposeProject] == a.project:
 		return CategoryService, "service_volumes"
 	case a.o.installationID != "" && labels[labelInstallation] == a.o.installationID:
+		if labels[labelRole] == artifact.ToolUnitVolumeRole && labels[artifact.ToolUnitVolumeLabel] != "" {
+			return CategoryToolUnits, "tool_installations"
+		}
 		if session := scopedSandboxID(a.o.installationID, labels); session != "" {
 			if a.o.liveSessions != nil && !a.o.liveSessions[session] {
 				return CategorySandboxes, "volumes_of_deleted_sandboxes"
@@ -417,7 +421,7 @@ func diskObjects(o *observation, a *attribution, store string, observed time.Tim
 
 const imageSizeLimit = 500
 
-var categoryOrder = []string{CategoryService, CategoryDatabase, CategoryImages, CategorySandboxes, CategoryBuildCache, CategoryLogs, CategoryStateFiles, CategoryCompanion, CategorySharedData, CategoryUnassigned, CategoryOther}
+var categoryOrder = []string{CategoryService, CategoryDatabase, CategoryImages, CategoryToolUnits, CategorySandboxes, CategoryBuildCache, CategoryLogs, CategoryStateFiles, CategoryCompanion, CategorySharedData, CategoryUnassigned, CategoryOther}
 
 // category derives a category's state and its measured bytes from items of
 // its main kind. Detail items describe the same space and are never added;
