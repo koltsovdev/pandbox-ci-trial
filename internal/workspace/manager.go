@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/observability"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
@@ -62,6 +63,8 @@ type Manager struct {
 	activity activityMarks
 	// publications counts snapshot publications, for tests.
 	publications uint64
+	// mobileDevices is the one stream each mobile device holds.
+	mobileDevices map[string]*Subscription
 }
 
 type Stats struct {
@@ -96,6 +99,16 @@ type ownerProjection struct {
 	integrationsDirty bool
 	publication       *snapshotPublication
 
+	// mobile is the mobile publication, nil while no device watches.
+	mobile              *mobilePublication
+	mobileClients       int
+	mobileBootstrapping int
+	// profilesAttempted: a profile read has finished, whatever its outcome.
+	profilesAttempted bool
+	// inventoryFreshUntil is the freshness deadline of the last successful
+	// inventory load, read by mobile streams without the lock.
+	inventoryFreshUntil inventoryFreshness
+
 	conversationChanges map[string]struct{}
 	sessionModeRetries  int
 	sessionModeRead     *sessionModeRead
@@ -114,8 +127,10 @@ type snapshotPublication struct {
 }
 
 type projectionLoad struct {
-	done chan struct{}
-	err  error
+	// Scoped changes covered by this load still need a read if it fails.
+	summaryFallback map[string]struct{}
+	done            chan struct{}
+	err             error
 }
 
 type metricsLoad struct{}
@@ -139,6 +154,13 @@ type Subscription struct {
 	snapshotNext    int
 	queuedBytes     int
 	closed          bool
+
+	audience            audience
+	deviceID            string
+	evicted             chan struct{}
+	mobileSnapshot      *mobileSnapshot
+	mobileNext          int
+	inventoryFreshUntil *inventoryFreshness
 }
 
 func NewManager(parent context.Context, source Source, cfg Config) (*Manager, error) {
@@ -167,7 +189,7 @@ func NewManager(parent context.Context, source Source, cfg Config) (*Manager, er
 		cfg.Now = time.Now
 	}
 	ctx, cancel := context.WithCancel(parent)
-	m := &Manager{ctx: ctx, cancel: cancel, source: source, cfg: cfg, epoch: randomEpoch(), owners: map[string]*ownerProjection{}, done: make(chan struct{})}
+	m := &Manager{ctx: ctx, cancel: cancel, source: source, cfg: cfg, epoch: randomEpoch(), owners: map[string]*ownerProjection{}, done: make(chan struct{}), mobileDevices: map[string]*Subscription{}}
 	go m.run()
 	return m, nil
 }
@@ -306,10 +328,14 @@ func (m *Manager) startLoadLocked(ownerID string, owner *ownerProjection, trigge
 	if owner.sessionModeRead != nil {
 		owner.sessionModeRead.superseded = true
 	}
-	if owner.summaryRead != nil {
-		owner.summaryRead.superseded = true
-	}
 	operation := &projectionLoad{done: make(chan struct{})}
+	if owner.summaryRead != nil && !owner.summaryRead.superseded {
+		owner.summaryRead.superseded = true
+		operation.summaryFallback = make(map[string]struct{}, len(owner.summaryRead.ids))
+		for _, id := range owner.summaryRead.ids {
+			operation.summaryFallback[id] = struct{}{}
+		}
+	}
 	owner.load = operation
 	previous := cloneSnapshot(owner.snapshot)
 	m.loads.Add(1)
@@ -327,6 +353,7 @@ func (m *Manager) startLoadLocked(ownerID string, owner *ownerProjection, trigge
 			}
 			if err == nil {
 				initial := !owner.loaded
+				owner.inventoryFreshUntil.Store(m.cfg.Now().Add(inventoryFreshRefreshes * m.cfg.RefreshEvery).UnixNano())
 				if !snapshot.sessionModesPending {
 					owner.sessionModeRetries = 0
 				} else if !owner.snapshot.sessionModesPending {
@@ -344,6 +371,11 @@ func (m *Manager) startLoadLocked(ownerID string, owner *ownerProjection, trigge
 				m.publishHealthLocked(owner, "degraded", "projection_refresh_failed")
 			}
 			if !owner.dirty || (len(owner.clients) == 0 && owner.bootstrapping == 0) {
+				if (err != nil || snapshot.sessionModesPending) && len(owner.clients) > 0 {
+					for sessionID := range operation.summaryFallback {
+						m.requeueSessionSummaryLocked(owner, sessionID)
+					}
+				}
 				operation.err = err
 				owner.load = nil
 				close(operation.done)
@@ -362,9 +394,11 @@ func (m *Manager) startLoadLocked(ownerID string, owner *ownerProjection, trigge
 // history is optional and must never share the inventory deadline: terminal
 // inventory can be published immediately while a finite MongoDB read remains
 // alive and later publishes an ordered delta through the same owner stream.
+// Only a browser or service client shows PID samples: an owner watched by
+// devices alone reads none.
 func (m *Manager) startMetricsLocked(ownerID string, owner *ownerProjection) {
 	pidSource, ok := m.source.(PIDSource)
-	if !ok || !owner.loaded || (len(owner.clients) == 0 && owner.bootstrapping == 0) || m.closed || m.ctx.Err() != nil {
+	if !ok || !owner.loaded || !webViewersLocked(owner) || m.closed || m.ctx.Err() != nil {
 		return
 	}
 	if owner.metrics != nil {
@@ -721,13 +755,21 @@ func projectSession(r session.Record) Session {
 	if r.IsHeadless() {
 		sessionMode = ""
 	}
-	return Session{SessionMode: sessionMode, Recap: r.VisibleRecap(), RecapEnabled: r.RecapEnabled, RecapSettingRevision: r.RecapSettingRevision, Title: r.Title, TaskDescription: r.TaskDescription, ReadyForWork: r.IsReadyForWork(), ProjectPreparation: r.ProjectPreparation, Incompatibility: r.PublicIncompatibility(), ID: r.ID, DisplayIdentity: r.DisplayIdentity, RepositoryID: r.RepositoryID, RepositoryPath: session.SafeRepositoryPath(r.RepositoryPath), LaunchMode: mode, AgentSelection: r.AgentSelection, AgentSelectionRevision: r.AgentSelectionRevision, ViewRevision: r.ViewRevision, FirstWorkReadyAt: r.FirstWorkReadyAt, Capabilities: r.Capabilities, Tools: r.Tools, Status: r.Status, Failure: r.Failure, ProvisioningPhase: r.ProvisioningPhase, RuntimeReachable: r.RuntimeReachable, ActiveExecutions: r.ActiveExecutions, executionObservation: r.ExecutionObservation, InitialTerminal: initial, Provisioning: r.Provisioning, DeletionRequestedAt: r.DeletionRequestedAt, DeletionPhase: r.DeletionPhase, DeletionError: r.DeletionError, OperationID: r.OperationID, UpdatedAt: r.UpdatedAt, CreatedAt: r.CreatedAt}
+	mobile := mobileview.NewSessionBase(r)
+	return Session{mobile: &mobile, creationOrigin: r.CreationOrigin, SessionMode: sessionMode, Recap: r.VisibleRecap(), RecapEnabled: r.RecapEnabled, RecapSettingRevision: r.RecapSettingRevision, Title: r.Title, DisplayTitle: session.DisplayTitle(r), TaskDescription: r.TaskDescription, ReadyForWork: r.IsReadyForWork(), ProjectPreparation: r.ProjectPreparation, Incompatibility: r.PublicIncompatibility(), ID: r.ID, DisplayIdentity: r.DisplayIdentity, RepositoryID: r.RepositoryID, RepositoryPath: session.SafeRepositoryPath(r.RepositoryPath), LaunchMode: mode, AgentSelection: r.AgentSelection, AgentSelectionRevision: r.AgentSelectionRevision, ViewRevision: r.ViewRevision, FirstWorkReadyAt: r.FirstWorkReadyAt, Capabilities: r.Capabilities, Tools: r.Tools, Status: r.Status, Failure: r.Failure, ProvisioningPhase: r.ProvisioningPhase, RuntimeReachable: r.RuntimeReachable, ActiveExecutions: r.ActiveExecutions, executionObservation: r.ExecutionObservation, InitialTerminal: initial, Provisioning: r.Provisioning, DeletionRequestedAt: r.DeletionRequestedAt, DeletionPhase: r.DeletionPhase, DeletionError: r.DeletionError, OperationID: r.OperationID, UpdatedAt: r.UpdatedAt, CreatedAt: r.CreatedAt}
 }
 func projectTerminal(r terminal.Record) Terminal {
 	return Terminal{RecapRevision: r.RecapRevision, Recap: r.VisibleRecap(), RecapEnabled: r.RecapEnabled, RecapSettingRevision: r.RecapSettingRevision, ID: r.ID, SessionID: r.SessionID, OperationID: r.OperationID, Generation: r.Generation, Title: r.Title, TitleRevision: r.TitleRevision, TitleUpdatedAt: r.TitleUpdatedAt, LaunchKind: r.LaunchKind, Agent: r.Agent, State: r.State, ControllerEpoch: r.ControllerEpoch, DisplayState: r.DisplayState, DisplayReason: r.DisplayReason, EndReason: r.EndReason, StartFailureStage: r.StartFailureStage, ExitCode: r.ExitCode, CloseOperationID: r.CloseOperationID, StopRequestedAt: r.StopRequestedAt, CleanupStatus: r.CleanupStatus, CleanupReason: r.CleanupReason, ForceCloseRequested: r.ForceCloseRequested, ClosedAt: r.ClosedAt, RuntimeIncarnation: r.RuntimeIncarnation}
 }
 
 func (m *Manager) Subscribe(ctx context.Context, ownerID string) (*Subscription, error) {
+	return m.subscribe(ctx, ownerID, "")
+}
+
+// subscribe serves a browser or service client, or with a device id a
+// mobile one.
+func (m *Manager) subscribe(ctx context.Context, ownerID, deviceID string) (*Subscription, error) {
+	mobile := deviceID != ""
 	m.mu.Lock()
 	owner := m.owners[ownerID]
 	if owner != nil && !owner.detached.IsZero() {
@@ -735,15 +777,24 @@ func (m *Manager) Subscribe(ctx context.Context, ownerID string) (*Subscription,
 	}
 	owner = m.ensureOwnerLocked(ownerID)
 	owner.bootstrapping++
+	if mobile {
+		owner.mobileBootstrapping++
+	}
 	m.mu.Unlock()
+	// The count belongs to the projection it was taken on, whatever owner
+	// the subscription ends up joining.
+	counted := owner
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.owners[ownerID] == owner {
-			owner.bootstrapping--
-			if len(owner.clients) == 0 && owner.bootstrapping == 0 {
-				owner.detached = m.cfg.Now()
+		if m.owners[ownerID] == counted {
+			counted.bootstrapping--
+			if mobile {
+				counted.mobileBootstrapping--
 			}
+			// The same detach as Close: a projection left without
+			// clients drops its pending refresh too.
+			m.markDetachedLocked(counted)
 		}
 	}()
 	for {
@@ -772,14 +823,14 @@ func (m *Manager) Subscribe(ctx context.Context, ownerID string) (*Subscription,
 		}
 	}
 	m.mu.Lock()
-	if m.connections >= m.cfg.MaxConnections {
+	owner = m.ensureOwnerLocked(ownerID)
+	if !mobile && (m.connections >= m.cfg.MaxConnections || len(owner.clients) >= m.cfg.MaxOwnerConnections) {
 		m.mu.Unlock()
 		return nil, ErrCapacity
 	}
-	owner = m.ensureOwnerLocked(ownerID)
-	if len(owner.clients) >= m.cfg.MaxOwnerConnections {
+	if !owner.loaded {
 		m.mu.Unlock()
-		return nil, ErrCapacity
+		return nil, errors.New("workspace projection unavailable")
 	}
 	queueItems := m.cfg.ClientQueueBytes / 1024
 	if queueItems < 64 {
@@ -788,19 +839,40 @@ func (m *Manager) Subscribe(ctx context.Context, ownerID string) (*Subscription,
 	if queueItems > 4096 {
 		queueItems = 4096
 	}
-	s := &Subscription{diagnosticStreamID: diagnostics.RequestID(ctx), manager: m, ownerID: ownerID, queue: make(chan Frame, queueItems), statisticsReady: make(chan struct{}, 1)}
-	owner.clients[s] = struct{}{}
-	m.connections++
-	if owner.loaded {
-		m.enqueueSnapshotLocked(owner, s)
-		slog.Info("Workspace subscription delivery mode", "event", "codex_workspace_subscription", "owner_id", diagnostics.ID(ownerID), "stream_id", diagnostics.RequestID(ctx), "outcome", "snapshot", "workspace_sequence", owner.sequence)
-		m.observeIntegration(ownerID, owner, "subscribe", "snapshot", nil)
+	s := &Subscription{diagnosticStreamID: diagnostics.RequestID(ctx), manager: m, ownerID: ownerID, queue: make(chan Frame, queueItems), statisticsReady: make(chan struct{}, 1), audience: audienceWeb}
+	if mobile {
+		// A stream that ended meanwhile must not replace the device's live
+		// one: the old one would be told not to reconnect.
+		if m.closed || m.ctx.Err() != nil {
+			m.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		s.audience, s.deviceID, s.evicted, s.inventoryFreshUntil = audienceMobile, deviceID, make(chan struct{}), &owner.inventoryFreshUntil
+		if err := m.admitMobileLocked(owner, s); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.enqueueMobileSnapshotLocked(owner, s)
+		slog.Info("Workspace subscription delivery mode", "event", "codex_workspace_subscription", "owner_id", diagnostics.ID(ownerID), "stream_id", diagnostics.RequestID(ctx), "outcome", "mobile_snapshot", "mobile_sequence", owner.mobile.sequence)
 		m.mu.Unlock()
 		return s, nil
 	}
+	// The first browser of an owner devices already watch starts the
+	// metrics they did not read.
+	devicesAlone := owner.mobileClients > 0 && len(owner.clients) == owner.mobileClients
+	m.addClientLocked(owner, s)
+	if devicesAlone && owner.metrics == nil {
+		m.startMetricsLocked(ownerID, owner)
+	}
+	m.enqueueSnapshotLocked(owner, s)
+	slog.Info("Workspace subscription delivery mode", "event", "codex_workspace_subscription", "owner_id", diagnostics.ID(ownerID), "stream_id", diagnostics.RequestID(ctx), "outcome", "snapshot", "workspace_sequence", owner.sequence)
+	m.observeIntegration(ownerID, owner, "subscribe", "snapshot", nil)
 	m.mu.Unlock()
-	s.Close()
-	return nil, errors.New("workspace projection unavailable")
+	return s, nil
 }
 
 func cloneSnapshot(source Snapshot) Snapshot {
@@ -916,6 +988,11 @@ func (m *Manager) publishLocked(ownerID string, owner *ownerProjection, next Sna
 	m.updateFreshnessLocked(owner, next)
 	nextHashes := snapshotHashes(next)
 	integrationChanged := owner.hashes["integrations:owner"] != nextHashes["integrations:owner"]
+	previousSessions := make(map[string]*Session, len(owner.snapshot.Sessions))
+	for i := range owner.snapshot.Sessions {
+		old := &owner.snapshot.Sessions[i]
+		previousSessions["session:"+old.ID] = old
+	}
 	resources := map[string]Message{}
 	for _, value := range next.Sessions {
 		key := "session:" + value.ID
@@ -944,7 +1021,17 @@ func (m *Manager) publishLocked(ownerID string, owner *ownerProjection, next Sna
 		resources["preparation:installation"] = Message{Type: "resource.upsert", Kind: "preparation", ID: "installation", Data: next.Preparation}
 	}
 	for key, hash := range nextHashes {
-		if owner.hashes[key] != hash {
+		changed := owner.hashes[key] != hash
+		if old := previousSessions[key]; !changed && old != nil && old.ReadyForWork {
+			current := resources[key].Data.(Session)
+			// A change and its reversal can fall between reads. Send the
+			// latest revision to fence a late REST response from the gap.
+			changed = current.ViewRevision-old.ViewRevision > 1
+			if !changed && sessionClocksChanged(old, &current) {
+				diagnostics.CountTraffic(trafficEvent, "session_frames_suppressed", int64(len(owner.clients)-owner.mobileClients))
+			}
+		}
+		if changed {
 			m.broadcastLocked(owner, resources[key])
 			if value, ok := resources[key].Data.(Terminal); ok && value.Agent != nil {
 				var before *terminal.AgentMetadata
@@ -972,6 +1059,9 @@ func (m *Manager) publishLocked(ownerID string, owner *ownerProjection, next Sna
 		if owner.snapshot.SourceHealth[source] != status {
 			m.broadcastLocked(owner, Message{Type: "source.health", Kind: source, Data: map[string]any{"status": status, "observed_at": observedAt}})
 		}
+	}
+	if owner.mobile != nil {
+		m.publishMobileLocked(owner, next)
 	}
 	owner.snapshot = next
 	owner.hashes = nextHashes
@@ -1016,9 +1106,24 @@ func removedResource(snapshot Snapshot, kind, id string) any {
 	return nil
 }
 
+func sessionClocksChanged(a, b *Session) bool {
+	return a.ViewRevision != b.ViewRevision || !a.UpdatedAt.Equal(b.UpdatedAt) ||
+		(a.Provisioning != nil && b.Provisioning != nil && a.Provisioning.Revision != b.Provisioning.Revision)
+}
+
 func snapshotHashes(snapshot Snapshot) map[string][32]byte {
 	result := map[string][32]byte{}
 	for _, value := range snapshot.Sessions {
+		// A healthy runtime poll advances these fields alone. Keep their
+		// current values in both snapshots and updates sent to the client.
+		if value.ReadyForWork {
+			value.ViewRevision, value.UpdatedAt = 0, time.Time{}
+			if value.Provisioning != nil {
+				provisioning := *value.Provisioning
+				provisioning.Revision = 0
+				value.Provisioning = &provisioning
+			}
+		}
 		payload, _ := json.Marshal(wireProjection(value))
 		result["session:"+value.ID] = sha256.Sum256(payload)
 	}
@@ -1081,6 +1186,7 @@ func (m *Manager) publishHealthLocked(owner *ownerProjection, status, reason str
 	owner.snapshot.SourceHealth["projection"] = status
 	owner.publication = nil
 	m.broadcastLocked(owner, Message{Type: "source.health", Kind: "projection", Data: map[string]string{"status": status}, Reason: reason})
+	m.publishMobileHealthLocked(owner, owner.snapshot)
 }
 func (m *Manager) broadcastLocked(owner *ownerProjection, message Message) {
 	diagnostics.CountTraffic("workspace_stream_stats", "publications", 1)
@@ -1092,11 +1198,8 @@ func (m *Manager) broadcastLocked(owner *ownerProjection, message Message) {
 	message.Data = wireProjection(message.Data)
 	frame := encodeFrame(message)
 	for client := range owner.clients {
-		if !client.enqueueLocked(frame, m.cfg.ClientQueueBytes) {
-			delete(owner.clients, client)
-			m.connections--
-			m.markDetachedLocked(owner)
-			m.slowClients++
+		if client.audience == audienceWeb && !client.enqueueLocked(frame, m.cfg.ClientQueueBytes) {
+			m.dropClientLocked(owner, client, true)
 		}
 	}
 }
@@ -1171,12 +1274,26 @@ func (s *Subscription) Next(ctx context.Context) ([]byte, error) {
 	return frame.Payload, err
 }
 
+// NextFrame is the common exit of every frame a subscription delivers:
+// initial, queued and statistics frames alike pass the audience barrier.
 func (s *Subscription) NextFrame(ctx context.Context) (Frame, error) {
 	for {
 		frame, err := s.nextFrame(ctx)
-		if err != nil || frame.Type != "" {
-			return frame, err
+		if err != nil {
+			return Frame{}, err
 		}
+		if frame.Type == "" {
+			continue
+		}
+		// The label is checked as the frame left its source, before a
+		// lazy mobile frame is encoded.
+		if err := s.checkAudience(frame); err != nil {
+			return Frame{}, err
+		}
+		if s.audience == audienceMobile {
+			return s.renderMobileClock(frame)
+		}
+		return frame, nil
 	}
 }
 
@@ -1186,8 +1303,14 @@ func (s *Subscription) nextFrame(ctx context.Context) (Frame, error) {
 		s.mu.Unlock()
 		return Frame{}, context.Canceled
 	}
-	frame, ready := s.initialFrameLocked()
+	frame, ready, err := s.initialFrameLocked()
+	if err != nil {
+		s.closeNoLock()
+	}
 	s.mu.Unlock()
+	if err != nil {
+		return Frame{}, err
+	}
 	if ready {
 		return frame, nil
 	}
@@ -1219,8 +1342,13 @@ func (s *Subscription) takeQueuedFrame(frame Frame, ok bool) (Frame, error) {
 		return Frame{}, context.Canceled
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.queuedBytes -= len(frame.Payload)
-	s.mu.Unlock()
+	// A closed channel still yields its buffer; a closed mobile stream,
+	// replaced or dropped, delivers none of it.
+	if s.closed && s.audience == audienceMobile {
+		return Frame{}, context.Canceled
+	}
 	return frame, nil
 }
 
@@ -1230,17 +1358,20 @@ func (s *Subscription) SetStatisticsFrame(kind string, payload []byte, storageVe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.statistics = nil
-	if s.closed || len(payload) == 0 || s.queuedBytes+len(payload) > s.manager.cfg.ClientQueueBytes {
+	if s.closed || s.audience != audienceWeb || len(payload) == 0 || s.queuedBytes+len(payload) > s.manager.cfg.ClientQueueBytes {
 		return
 	}
-	s.statistics = &Frame{Payload: payload, Type: kind, StatisticsStorageVersion: storageVersion, trafficType: frameTrafficType(kind)}
+	s.statistics = &Frame{Payload: payload, Type: kind, StatisticsStorageVersion: storageVersion, audience: audienceWeb, trafficType: frameTrafficType(kind)}
 	select {
 	case s.statisticsReady <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Subscription) initialFrameLocked() (Frame, bool) {
+func (s *Subscription) initialFrameLocked() (Frame, bool, error) {
+	if s.audience == audienceMobile {
+		return s.mobileInitialFrameLocked()
+	}
 	if s.initialNext < len(s.initial) {
 		frame := s.initial[s.initialNext]
 		s.initialNext++
@@ -1248,10 +1379,10 @@ func (s *Subscription) initialFrameLocked() (Frame, bool) {
 			s.initial = nil
 		}
 		frame.Payload = append([]byte(nil), frame.Payload...)
-		return frame, true
+		return frame, true, nil
 	}
 	if s.snapshot == nil {
-		return Frame{}, false
+		return Frame{}, false, nil
 	}
 	publication := s.snapshot
 	message := publication.frames[s.snapshotNext]
@@ -1259,7 +1390,7 @@ func (s *Subscription) initialFrameLocked() (Frame, bool) {
 	if s.snapshotNext == len(publication.frames) {
 		s.snapshot = nil
 	}
-	return encodeSnapshotFrame(publication, message), true
+	return encodeSnapshotFrame(publication, message), true, nil
 }
 func (s *Subscription) Close() {
 	m := s.manager
@@ -1267,13 +1398,9 @@ func (s *Subscription) Close() {
 	owner := m.owners[s.ownerID]
 	if owner != nil {
 		if _, ok := owner.clients[s]; ok {
-			delete(owner.clients, s)
-			m.connections--
-			if len(owner.clients) == 0 {
-				owner.detached = m.cfg.Now()
-				owner.pending = nil
-				owner.dirty = false
-			}
+			m.forgetClientLocked(owner, s)
+			// A subscription still entering keeps the projection attached.
+			m.markDetachedLocked(owner)
 		}
 	}
 	s.closeLocked()
@@ -1283,6 +1410,7 @@ func (s *Subscription) closeLocked() { s.mu.Lock(); defer s.mu.Unlock(); s.close
 func (s *Subscription) closeNoLock() {
 	s.initial = nil
 	s.snapshot = nil
+	s.mobileSnapshot = nil
 	s.statistics = nil
 	if !s.closed {
 		s.closed = true

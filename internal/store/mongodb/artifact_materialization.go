@@ -79,42 +79,6 @@ func (s *Store) ReportUnavailable(ctx context.Context, key string, local artifac
 	return err
 }
 
-// RequestArtifactVerificationFromCapabilityRetry atomically transfers a live
-// capability claim to verification of the same published generation. An
-// admission request already waiting on that claim keeps its budget and epoch.
-func (s *Store) RequestArtifactVerificationFromCapabilityRetry(ctx context.Context, a tools.Artifact) (bool, error) {
-	if err := s.checkMutation(); err != nil {
-		return false, err
-	}
-	if a.LocalImage.Validate() != nil || a.Image != a.LocalImage.ImageID || a.Platform != a.LocalImage.Platform ||
-		a.BuildKey == "" || a.CapabilityRetryClaimant == "" || a.CapabilityRetryGeneration <= 0 {
-		return false, errors.New("invalid capability verification handoff")
-	}
-	now := time.Now().UTC()
-	filter := bson.M{
-		"_id": a.BuildKey, "status": tools.ArtifactReady, "generation": a.Generation,
-		"local_image": a.LocalImage, "image": a.Image, "platform": a.Platform,
-		"capability_retry_claimant": a.CapabilityRetryClaimant, "capability_retry_generation": a.CapabilityRetryGeneration,
-		"capability_retry_lease_expires_at": bson.M{"$gt": now},
-	}
-	requested := bson.M{"$eq": bson.A{"$verification_requested", true}}
-	update := mongo.Pipeline{
-		bson.D{{Key: "$set", Value: bson.M{
-			"verification_requested": true,
-			"verification_attempts":  bson.M{"$cond": bson.A{requested, "$verification_attempts", int64(0)}},
-			"verification_revision": bson.M{"$add": bson.A{
-				bson.M{"$ifNull": bson.A{"$verification_revision", int64(0)}},
-				bson.M{"$cond": bson.A{requested, int64(0), int64(1)}},
-			}},
-			"verification_next_attempt_at": bson.M{"$cond": bson.A{requested, "$verification_next_attempt_at", "$$REMOVE"}},
-			"updated_at":                   now,
-		}}},
-		bson.D{{Key: "$unset", Value: bson.A{"capability_retry_claimant", "capability_retry_lease_expires_at"}}},
-	}
-	result, err := s.database.Collection(ToolArtifactsCollection).UpdateOne(ctx, filter, update)
-	return err == nil && result.MatchedCount == 1, err
-}
-
 // ArtifactVerificationCandidate atomically reserves a bounded verification attempt.
 func (s *Store) ArtifactVerificationCandidate(ctx context.Context) (tools.Artifact, bool, error) {
 	if err := s.checkMutation(); err != nil {

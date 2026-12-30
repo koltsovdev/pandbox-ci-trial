@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/conversation"
+	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/session"
 )
 
@@ -19,12 +21,17 @@ type conversationAPI struct {
 	service         ConversationService
 	sessions        sessionAPI
 	mattermostLinks func(context.Context, string) (map[string]bool, error)
-	telegramLinks   func(context.Context, string) (map[string]bool, error)
+	// profiles is read only for a device's recent configurations.
+	profiles      profileLister
+	telegramLinks func(context.Context, string) (map[string]bool, error)
 	// keepalive and revalidate are shortened by tests.
 	keepalive, revalidate time.Duration
+	// streams bounds the event streams per mobile device; nil is the
+	// process-wide mobileStreamSlots.
+	streams *deviceSlots
 }
 
-func (api conversationAPI) register(mux *http.ServeMux) {
+func (api conversationAPI) register(mux routes) {
 	api.registerHistory(mux)
 	api.registerControlledTurns(mux)
 	mux.HandleFunc("POST /v1/conversations", api.sessions.authorize("sessions:write", api.create))
@@ -39,9 +46,7 @@ func (api conversationAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/conversations/{id}/participants/{role}/cancel", api.sessions.authorize("sessions:write", api.cancelTurn))
 	mux.HandleFunc("PATCH /v1/conversations/{id}/participants/{role}/selection", api.sessions.authorize("sessions:write", api.changeParticipantSelection))
 	mux.HandleFunc("PATCH /v1/conversations/{id}/messenger", api.sessions.authorize("sessions:write", api.changeMessenger))
-	settings := outputStorageAPI{auth: api.sessions.auth}
-	mux.HandleFunc("GET /v1/settings/pair", settings.authorize(api.getSettings))
-	mux.HandleFunc("PUT /v1/settings/pair", api.sessions.auth.mutation(settings.authorize(api.saveSettings)))
+
 }
 
 func (api conversationAPI) changeParticipantSelection(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -85,8 +90,8 @@ func (api conversationAPI) changeMessenger(w http.ResponseWriter, r *http.Reques
 	if !decodeJSON(w, r, &input) {
 		return
 	}
-	if !input.Mode.Enabled() || !input.Expected.Enabled() {
-		writeAPIError(w, http.StatusBadRequest, "invalid_request", "Mode and expected must be all or project")
+	if !input.Mode.Known() || !input.Expected.Known() {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "Mode and expected must be off, project or all")
 		return
 	}
 	result, err := api.service.ChangeMessenger(r.Context(), ownerID, r.PathValue("id"), input.Mode, input.Expected)
@@ -125,12 +130,18 @@ func writeConversationCommandError(w http.ResponseWriter, r *http.Request, opera
 
 // cancelTurn accepts a cancel of the participant's running turn (step 3):
 // 202 with the operation, whose operation.state events tell the rest. The
-// body ({"expected_turn_id"}) is optional.
+// body ({"expected_turn_id"}) is optional, except from a device.
 func (api conversationAPI) cancelTurn(w http.ResponseWriter, r *http.Request, ownerID string) {
 	var input struct {
 		ExpectedTurnID string `json:"expected_turn_id"`
 	}
 	if !decodeOptionalJSON(w, r, &input) {
+		return
+	}
+	// Without a turn the cancel takes whatever turn runs now: a device's
+	// button drawn from an older snapshot would cancel the next turn.
+	if _, call := mobileCaller(r); call == mobileCallVerified && strings.TrimSpace(input.ExpectedTurnID) == "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "expected_turn_id is required from the mobile app")
 		return
 	}
 	key := r.Header.Get("Idempotency-Key")
@@ -144,7 +155,7 @@ func (api conversationAPI) cancelTurn(w http.ResponseWriter, r *http.Request, ow
 		writeOperationError(w, r, "cancel turn", err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"operation": o})
+	writeJSON(w, http.StatusAccepted, map[string]any{"operation": operationForCaller(r, o)})
 }
 
 // writeOperationError answers an operation command.
@@ -185,11 +196,16 @@ func decodeMessageJSON(w http.ResponseWriter, r *http.Request, destination any) 
 }
 
 func (api conversationAPI) sendMessage(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.sessions.writeOriginAllowed(w, r) {
+		return
+	}
 	var input struct {
 		To          conversation.Role `json:"to"`
 		Text        string            `json:"text"`
 		Delivery    string            `json:"delivery"`
 		Attachments []attachmentInput `json:"attachments"`
+		// ClientRef is read the same way for every credential kind.
+		ClientRef string `json:"client_ref"`
 	}
 	if !decodeMessageJSON(w, r, &input) {
 		return
@@ -200,7 +216,8 @@ func (api conversationAPI) sendMessage(w http.ResponseWriter, r *http.Request, o
 		return
 	}
 	m, err := api.service.SendMessage(r.Context(), conversation.SendRequest{OwnerID: ownerID, ConversationID: r.PathValue("id"),
-		IdempotencyKey: key, To: input.To, Text: input.Text, Delivery: input.Delivery, Attachments: attachmentNames(input.Attachments)})
+		IdempotencyKey: key, To: input.To, Text: input.Text, Delivery: input.Delivery, Attachments: attachmentNames(input.Attachments),
+		ClientRef: input.ClientRef, FromWeb: quotedAsWeb(r)})
 	if errors.Is(err, conversation.ErrUnconfirmed) {
 		w.Header().Set("Retry-After", "2")
 		writeAPIError(w, http.StatusServiceUnavailable, "conversation_unconfirmed", "The outcome is not known yet; repeat the request with the same Idempotency-Key")
@@ -210,7 +227,27 @@ func (api conversationAPI) sendMessage(w http.ResponseWriter, r *http.Request, o
 		writeMessageError(w, r, "send message", m, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"message": messageJSON(m)})
+	writeJSON(w, http.StatusAccepted, map[string]any{"message": messageForCaller(r, m)})
+}
+
+// mobileInputQuotedAsWeb: the owner types a device's message as in the
+// web, so a linked Telegram or Mattermost chat quotes it the same way;
+// otherwise the chat would show the agent's answer to a message it never
+// saw.
+const mobileInputQuotedAsWeb = true
+
+// quotedAsWeb is whether a message is the owner's own input to quote in a
+// linked chat: the kind comes from the authenticated context, never from
+// the request.
+func quotedAsWeb(r *http.Request) bool {
+	switch requestAuthKind(r.Context()) {
+	case authBrowser:
+		return true
+	case authMobile:
+		_, call := mobileCaller(r)
+		return call == mobileCallVerified && mobileInputQuotedAsWeb
+	}
+	return false
 }
 
 func (api conversationAPI) getMessage(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -219,7 +256,7 @@ func (api conversationAPI) getMessage(w http.ResponseWriter, r *http.Request, ow
 		writeMessageError(w, r, "load message", m, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"message": messageJSON(m)})
+	writeJSON(w, http.StatusOK, map[string]any{"message": messageForCaller(r, m)})
 }
 
 func (api conversationAPI) editMessage(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -281,7 +318,7 @@ func messageJSON(m conversation.Message) conversation.Message {
 // happened.
 func writeMessageError(w http.ResponseWriter, r *http.Request, operation string, m conversation.Message, err error) {
 	refuse := func(status int, code, text string) {
-		writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": text}, "message": messageJSON(m)})
+		writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": text}, "message": messageForCaller(r, m)})
 	}
 	switch {
 	case errors.Is(err, conversation.ErrMessageNotPending):
@@ -315,6 +352,9 @@ func writeMessageError(w http.ResponseWriter, r *http.Request, operation string,
 }
 
 func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.sessions.writeOriginAllowed(w, r) {
+		return
+	}
 	var input struct {
 		ProfileID       string `json:"profile_id"`
 		ProfileRevision int64  `json:"profile_revision"`
@@ -330,8 +370,16 @@ func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerI
 		// with session_id it is absent, whatever its value.
 		Messenger      json.RawMessage `json:"messenger"`
 		MessengerScope json.RawMessage `json:"messenger_scope"`
+		// AskQuestions is an option of a new sandbox too; absent is off.
+		AskQuestions bool `json:"ask_questions"`
 	}
 	if !decodeJSON(w, r, &input) {
+		return
+	}
+	// Linking a chat is not done from a phone: any messenger field, even
+	// false or null, is refused, before the rest of the form.
+	if _, call := mobileCaller(r); call == mobileCallVerified && (input.Messenger != nil || input.MessengerScope != nil) {
+		writeAPIError(w, http.StatusForbidden, "mobile_option_forbidden", "Messenger options are not available from the mobile app")
 		return
 	}
 	var legacy *bool
@@ -341,6 +389,10 @@ func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerI
 	}
 	if (legacy != nil || input.MessengerScope != nil) && input.SessionID != "" {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "messenger is an option of a new sandbox; an adoption takes the choice of its sandbox")
+		return
+	}
+	if input.AskQuestions && input.SessionID != "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "ask_questions is an option of a new sandbox")
 		return
 	}
 	messenger := legacy != nil && *legacy
@@ -357,9 +409,10 @@ func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerI
 		return
 	}
 	request := conversation.CreateRequest{OwnerID: ownerID, IdempotencyKey: key, ProfileID: input.ProfileID,
+		RespondAsync:    input.SessionID == "" && strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async"),
 		ProfileRevision: input.ProfileRevision, ReleaseID: input.ReleaseID, RepositoryID: input.RepositoryID,
 		TaskDescription: input.TaskDescription, AgentFullAccess: input.AgentFullAccess, SessionID: input.SessionID,
-		Messenger: messenger, MessengerScope: scope}
+		Messenger: messenger, MessengerScope: scope, AskQuestions: input.AskQuestions}
 	if err := request.SetParticipants(input.Participants); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "participants must be primary, or primary and peer")
 		return
@@ -368,6 +421,7 @@ func (api conversationAPI) create(w http.ResponseWriter, r *http.Request, ownerI
 }
 
 func (api conversationAPI) createResponse(w http.ResponseWriter, r *http.Request, request conversation.CreateRequest) {
+	request.CreationOrigin = sandboxCreationOrigin(r.Context())
 	c, err := api.service.Create(r.Context(), request)
 	switch {
 	case errors.Is(err, conversation.ErrInvalidInput):
@@ -391,8 +445,16 @@ func (api conversationAPI) createResponse(w http.ResponseWriter, r *http.Request
 	case err != nil:
 		writeSessionCreateError(w, r, err)
 	default:
-		writeJSON(w, http.StatusAccepted, map[string]any{"conversation": c.Snapshot()})
+		if request.RespondAsync {
+			w.Header().Set("Preference-Applied", "respond-async")
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"conversation": api.conversationForCaller(r, request.OwnerID, c)})
 	}
+}
+
+// profileLister reads an owner's live environment profiles.
+type profileLister interface {
+	ListEnvironmentProfiles(context.Context, string) ([]environment.Profile, error)
 }
 
 // recentConfigurations lists the owner's last successful configurations,
@@ -406,13 +468,52 @@ func (api conversationAPI) recentConfigurations(w http.ResponseWriter, r *http.R
 	if entries == nil {
 		entries = []conversation.RecentConfiguration{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"configurations": entries})
+	result := map[string]any{"configurations": entries}
+	var models []session.RecentAgentModel
+	if reader, ok := api.service.(interface {
+		RecentAgentModels(context.Context, string) ([]session.RecentAgentModel, error)
+	}); ok {
+		models, err = reader.RecentAgentModels(r.Context(), ownerID)
+		if err != nil {
+			writeConversationError(w, r, "list recent agent models", err)
+			return
+		}
+		if models != nil {
+			result["models"] = models
+		}
+	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		// A device repeats a configuration on the profile's current state:
+		// whether the profile is still there is read here, once, and a
+		// failed read is no refusal. Without a configuration that needs
+		// them, the profiles are not read.
+		var profiles []environment.Profile
+		if mobileview.NeedsProfiles(entries) {
+			if api.profiles == nil {
+				writeAPIError(w, http.StatusServiceUnavailable, "profiles_unavailable", "Environment profiles are unavailable")
+				return
+			}
+			profiles, err = api.profiles.ListEnvironmentProfiles(r.Context(), ownerID)
+			if err != nil {
+				logRequestError(r, "list environment profiles", err)
+				writeAPIError(w, http.StatusServiceUnavailable, "profiles_unavailable", "Environment profiles are unavailable")
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, mobileview.FromRecentConfigurations(entries, models, profiles))
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (api conversationAPI) get(w http.ResponseWriter, r *http.Request, ownerID string) {
 	c, err := api.service.Get(r.Context(), ownerID, r.PathValue("id"))
 	if err != nil {
 		writeConversationError(w, r, "load conversation", err)
+		return
+	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		writeJSON(w, http.StatusOK, map[string]any{"conversation": mobileview.DetailedConversation(c, api.linkedChat(r, ownerID, c.ID))})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conversation": c.Snapshot()})
@@ -424,7 +525,7 @@ func (api conversationAPI) stop(w http.ResponseWriter, r *http.Request, ownerID 
 		writeConversationError(w, r, "stop conversation", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"conversation": c.Snapshot()})
+	writeJSON(w, http.StatusOK, map[string]any{"conversation": api.conversationForCaller(r, ownerID, c)})
 }
 
 func writeConversationError(w http.ResponseWriter, r *http.Request, operation string, err error) {

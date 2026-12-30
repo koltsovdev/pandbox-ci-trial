@@ -62,6 +62,9 @@ type StreamGap struct {
 type StreamKeepalive struct {
 	ID                 string `json:"id"`
 	RuntimeIncarnation string `json:"runtime_incarnation"`
+	// SandboxOOMKills is the sandbox's kernel oom_kill count as the runtime
+	// last sampled it, or nil. Internal: never part of the public stream.
+	SandboxOOMKills *uint64 `json:"-"`
 }
 
 type StreamFrame struct {
@@ -368,7 +371,7 @@ func waitAgentStream(ctx context.Context, bridge appRuntime.AgentBridge, record 
 			if live.ExecutionID != record.ID || live.RuntimeIncarnation != record.RuntimeIncarnation {
 				return nil, streamError("runtime_identity_changed", record, false)
 			}
-			if err := emit(StreamFrame{Kind: "keepalive", Keepalive: &StreamKeepalive{ID: record.ID, RuntimeIncarnation: record.RuntimeIncarnation}}); err != nil {
+			if err := emit(StreamFrame{Kind: "keepalive", Keepalive: &StreamKeepalive{ID: record.ID, RuntimeIncarnation: record.RuntimeIncarnation, SandboxOOMKills: live.SandboxOOMKills}}); err != nil {
 				return nil, err
 			}
 		case "execution.state":

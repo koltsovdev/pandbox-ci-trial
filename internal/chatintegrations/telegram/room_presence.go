@@ -150,17 +150,41 @@ func publishLatest(ch chan conversation.Snapshot, snapshot conversation.Snapshot
 	ch <- snapshot
 }
 
-// Membership returned by the write guard also supplies the pin permission.
+var errPresenceOutputDelayed = errors.New("presence updates are paused while Telegram chat delivery is delayed")
+
+func (p *roomPresence) checkWrite(ctx context.Context) error {
+	if waiting := p.room.deliveryDelay.Load(); waiting != nil && waiting.linkedRoom == p.current {
+		return errPresenceOutputDelayed
+	}
+	return ctx.Err()
+}
+
 func (p *roomPresence) write(ctx context.Context, send func(context.Context, chatMember) error) error {
+	return p.pacedWrite(ctx, p.checkWrite, send)
+}
+
+// writeCleanup preserves explicit cleanup of a known card during a delivery delay.
+func (p *roomPresence) writeCleanup(ctx context.Context, send func(context.Context, chatMember) error) error {
+	return p.pacedWrite(ctx, context.Context.Err, send)
+}
+
+// Membership returned by the write guard also supplies the pin permission.
+func (p *roomPresence) pacedWrite(ctx context.Context, check func(context.Context) error, send func(context.Context, chatMember) error) error {
+	if err := check(ctx); err != nil {
+		return err
+	}
 	w := p.worker
-	err := p.room.pacer.Attempt(ctx, func(context.Context) error { return nil }, func(ctx context.Context) error {
+	err := p.room.pacer.Attempt(ctx, check, func(ctx context.Context) error {
 		var member chatMember
 		return w.botPacer.Attempt(ctx, func(ctx context.Context) error {
+			if err := check(ctx); err != nil {
+				return err
+			}
 			var err error
 			member, err = w.authorizeMember(ctx, p.current.link, p.current.generation)
 			return err
 		}, func(ctx context.Context) error {
-			if err := ctx.Err(); err != nil {
+			if err := check(ctx); err != nil {
 				return err
 			}
 			return send(ctx, member)
