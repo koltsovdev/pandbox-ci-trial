@@ -423,7 +423,7 @@ func TestExportDowngradeStates(t *testing.T) {
 			entries[0].State != MessageAccepted || entries[0].Outside.Sandbox != "io" {
 			t.Fatalf("before the handoff: messenger %q, rate %v, entries %+v", stored.Messenger, stored.OutsideRate, entries)
 		}
-		if payload := europa.payloadOf(decision.MessageID); payload.Text != "Сообщение от Claude из песочницы io:\nping" || payload.Outside == nil {
+		if payload := europa.payloadOf(decision.MessageID); payload.Text != "Message from Claude in sandbox io:\nping" || payload.Outside == nil {
 			t.Fatalf("payload before the handoff: %+v", payload)
 		}
 		europa.saveHandoff(dir, "sandbox-message-accepted")

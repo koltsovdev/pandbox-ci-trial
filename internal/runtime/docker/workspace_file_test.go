@@ -39,6 +39,19 @@ func TestReadWorkspaceFileUsesStrictBridgeErrors(t *testing.T) {
 	}
 }
 
+func TestReadFileReportsChangedAttachment(t *testing.T) {
+	r, engine, expected := sharedRecoveryRuntime(t, nil)
+	engine.channelReply = func(request map[string]any) map[string]any {
+		if request["read_error_codes"] != true {
+			t.Error("attachment read did not request file error codes")
+		}
+		return map[string]any{"type": "error", "request_id": request["request_id"], "code": "file_changed"}
+	}
+	if _, err := r.ReadFile(t.Context(), expected, "/workspace/attachments/export-copy", 8); !errors.Is(err, appRuntime.ErrFileChanged) {
+		t.Fatalf("changed attachment = %v", err)
+	}
+}
+
 func TestReadWorkspaceFileNeverSendsRequestToReplacementIncarnation(t *testing.T) {
 	r, engine, expected := sharedRecoveryRuntime(t, newIncarnation)
 	expected.RuntimeIncarnation = "incarnation"

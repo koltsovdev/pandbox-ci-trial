@@ -1,15 +1,15 @@
-import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, APIError, type OwnerFeedSource, type OwnerView, type OwnerViewSettings } from "../../api";
 import { isAuthInterruption, resourceError } from "../auth/authOutcome";
 import { useProtectedRead } from "../auth/useProtectedRead";
-import { historySourceOrder } from "../conversationHistory/rows";
+import { messageFilterCategories } from "../conversationHistory/messageFilterCategories";
 
 type SidebarEdit = Partial<Omit<OwnerView, "hidden_feed_sources">>;
 type SourceEdits = Partial<Record<OwnerFeedSource, boolean>>;
 type ViewEdit = { sidebar?: SidebarEdit; sources?: SourceEdits };
 type ResolvedOwnerView = OwnerView & Required<Pick<OwnerView, "session_sort">>;
 
-const sources: ReadonlySet<OwnerFeedSource> = new Set(historySourceOrder);
+const sources: ReadonlySet<OwnerFeedSource> = new Set(messageFilterCategories.flatMap<OwnerFeedSource>(category => category.ownerSources));
 const sessionSorts: ReadonlyArray<OwnerView["session_sort"]> = ["activity", "name"];
 const sessionShows: ReadonlyArray<OwnerView["session_show"]> = ["all", "pairs", "solo"];
 const cachePrefix = "pandbox-owner-view";
@@ -25,7 +25,8 @@ const defaults: ResolvedOwnerView = {
 
 const OwnerViewContext = createContext({
   view: defaults, available: false, busy: false, error: "",
-  save: (_patch: SidebarEdit) => {}, setFeedSourceHidden: (_source: OwnerFeedSource, _hidden: boolean) => {},
+  refresh: (_revision?: number) => {},
+  save: (_patch: SidebarEdit) => {}, setFeedSourcesHidden: (_sources: readonly OwnerFeedSource[], _hidden: boolean) => {},
 });
 
 function validView(view: OwnerView | undefined): view is OwnerView {
@@ -106,8 +107,10 @@ export function OwnerViewProvider({ ownerID, children }: { ownerID: string; chil
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const confirmed = useRef<OwnerViewSettings>(undefined);
+  const initialReadFailed = useRef(false);
   const pending = useRef<ViewEdit>(undefined);
   const needsRead = useRef(false);
+  const requiredRevision = useRef(0);
   const uncertainRevision = useRef<number>(undefined);
   const writer = useRef<AbortController>(null);
 
@@ -126,41 +129,56 @@ export function OwnerViewProvider({ ownerID, children }: { ownerID: string; chil
   const settled = status === "ready" || status === "unsupported";
   useProtectedRead(() => {
     if (settled) {
-      startSave();
+      startFlush();
       return;
     }
     const controller = new AbortController();
+    initialReadFailed.current = false;
+    needsRead.current = false;
     void readViewWithRetry(controller.signal).then(saved => {
       if (!controller.signal.aborted) apply(saved);
     }).catch(reason => {
       if (controller.signal.aborted || isAuthInterruption(reason)) return;
-      setStatus(reason instanceof APIError && reason.status === 404 ? "unsupported" : "unavailable");
+      const unsupported = reason instanceof APIError && reason.status === 404;
+      initialReadFailed.current = !unsupported;
+      setStatus(unsupported ? "unsupported" : "unavailable");
     });
     return () => controller.abort();
   }, [settled, retry]);
 
+  const reload = useCallback(() => {
+    if (initialReadFailed.current) {
+      initialReadFailed.current = false;
+      setRetry(value => value + 1);
+      return;
+    }
+    startFlush();
+  }, [cacheKey]);
+
   useLayoutEffect(() => {
-    const reload = () => {
-      if (status === "unavailable") setRetry(value => value + 1);
-      if (status === "ready") startSave();
-    };
     window.addEventListener("focus", reload);
     return () => window.removeEventListener("focus", reload);
-  }, [status]);
+  }, [reload]);
 
   async function flush(controller: AbortController) {
     const { signal } = controller;
     try {
       let recoveries = 0;
-      while (confirmed.current && pending.current && !signal.aborted) {
-        if (needsRead.current) {
+      while (confirmed.current && !signal.aborted) {
+        const current = confirmed.current;
+        if (needsRead.current || requiredRevision.current > current.revision) {
+          // Consume only requests known before this read. A snapshot or a
+          // newer revision arriving during the read may require another.
+          const minimum = Math.max(current.revision, requiredRevision.current);
+          needsRead.current = false;
           const saved = await readViewWithRetry(signal);
           if (signal.aborted) return;
-          needsRead.current = false;
+          if (saved.revision < minimum) throw new Error(unavailableMessage);
           apply(saved);
+          continue;
         }
-        const current = confirmed.current;
         const edit = pending.current;
+        if (!edit) return;
         const persisted = withDefaults(current.view);
         const next = applyEdit(persisted, edit);
         // A late PUT can still land while its expected revision is current.
@@ -197,15 +215,17 @@ export function OwnerViewProvider({ ownerID, children }: { ownerID: string; chil
         }
       }
     } catch (reason) {
-      if (!signal.aborted && !isAuthInterruption(reason)) setError(unconfirmedMessage);
+      needsRead.current = true;
+      if (!signal.aborted && !isAuthInterruption(reason)) setError(pending.current ? unconfirmedMessage : unavailableMessage);
     } finally {
       writer.current = null;
       if (!signal.aborted) setBusy(false);
     }
   }
 
-  function startSave() {
-    if (!confirmed.current || !pending.current || writer.current) return;
+  function startFlush() {
+    if (!confirmed.current || writer.current) return;
+    if (!pending.current && !needsRead.current && requiredRevision.current <= confirmed.current.revision) return;
     const controller = new AbortController();
     writer.current = controller;
     setError("");
@@ -213,17 +233,25 @@ export function OwnerViewProvider({ ownerID, children }: { ownerID: string; chil
     void flush(controller);
   }
 
+  // Keep the workspace subscription stable. The queue and its confirmed
+  // revision live in refs, so edits do not change the callback.
+  const refresh = useCallback((revision?: number) => {
+    if (revision === undefined) needsRead.current = true;
+    else requiredRevision.current = Math.max(requiredRevision.current, revision);
+    reload();
+  }, [reload]);
+
   function schedule(edit: ViewEdit) {
     pending.current = mergeEdits(pending.current, edit);
     setView(current => applyEdit(current, edit));
-    startSave();
+    startFlush();
   }
 
   return <OwnerViewContext.Provider value={{
-    view, available: status === "ready", busy,
+    view, available: status === "ready", busy, refresh,
     error: status === "unavailable" || status === "unsupported" ? unavailableMessage : error,
     save: sidebar => schedule({ sidebar }),
-    setFeedSourceHidden: (source, hidden) => schedule({ sources: { [source]: hidden } }),
+    setFeedSourcesHidden: (sources, hidden) => schedule({ sources: Object.fromEntries(sources.map(source => [source, hidden])) }),
   }}>{children}</OwnerViewContext.Provider>;
 }
 

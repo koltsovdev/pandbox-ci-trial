@@ -10,7 +10,7 @@ var (
 	ErrOwnerViewConflict = errors.New("owner view revision conflict")
 )
 
-// The browser feed sources an owner may hide, and the sidebar choices.
+// The feed sources an owner may hide, and the sidebar choices.
 var (
 	ownerFeedSources = []string{"primary", "peer", "input", "tools", "peers", "sandbox", "system"}
 	sessionSorts     = []string{"activity", "name"}

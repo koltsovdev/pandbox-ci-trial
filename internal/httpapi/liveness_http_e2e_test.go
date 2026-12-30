@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/execution"
 	"github.com/koltsovdev/pandbox/internal/observability"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
@@ -26,6 +28,22 @@ import (
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/store/mongodb"
 )
+
+// Like Collector.Run, resume at the last confirmed sequence. The outbox
+// deadline has no dedicated error type, so match its exact wrapper as well
+// as its cause. A timeout talking to the runtime must still fail the test.
+func collectIncidentDiagnostics(ctx context.Context, collector *observability.Collector) error {
+	for ctx.Err() == nil {
+		err := collector.Collect(ctx)
+		op, ok := err.(*diagnostics.OperationError)
+		if !ok || op.Operation != "diagnostics_request" ||
+			!errors.Is(op.Err, context.DeadlineExceeded) ||
+			op.Err.Error() != "durable diagnostic acceptance: "+context.DeadlineExceeded.Error() {
+			return err
+		}
+	}
+	return ctx.Err()
+}
 
 func testReliableIncidentHTTP(t *testing.T, ctx context.Context, runtime *dockerRuntime.Runtime, sessions *session.Service, store *mongodb.Store, sandbox session.Record, installation string) {
 	t.Helper()
@@ -88,7 +106,7 @@ func testReliableIncidentHTTP(t *testing.T, ctx context.Context, runtime *docker
 		t.Fatal(err)
 	}
 	collector.SetSessions(store)
-	if err = collector.Collect(ctx); err != nil {
+	if err = collectIncidentDiagnostics(ctx, collector); err != nil {
 		t.Fatal(err)
 	}
 	// Lose the HTTP acceptance, restart the actual sender, and replay runtime pages.
@@ -108,7 +126,7 @@ func testReliableIncidentHTTP(t *testing.T, ctx context.Context, runtime *docker
 	until := time.Now().Add(15 * time.Second)
 	var final execution.Record
 	for time.Now().Before(until) {
-		if err = collector.Collect(ctx); err != nil {
+		if err = collectIncidentDiagnostics(ctx, collector); err != nil {
 			t.Fatal(err)
 		}
 		current, err := service.Get(ctx, sandbox.OwnerID, record.ID)
@@ -133,7 +151,7 @@ func testReliableIncidentHTTP(t *testing.T, ctx context.Context, runtime *docker
 	required := []string{"execution_accepted", "execution_started", "provider_code_cell_started", "provider_tool_call_started", "provider_tool_call_ended", "diagnostic_incident", "diagnostic_snapshot_part", "execution_root_completed", "execution_output_committed", "execution_resource_drained", "execution_ended"}
 	until = time.Now().Add(5 * time.Second)
 	for time.Now().Before(until) {
-		if err = collector.Collect(ctx); err != nil {
+		if err = collectIncidentDiagnostics(ctx, collector); err != nil {
 			t.Fatal(err)
 		}
 		mu.Lock()

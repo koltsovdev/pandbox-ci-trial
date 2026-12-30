@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4540,
+  "items": [
+    {
+      "id": "q:6",
+      "origin_seq": 4502,
+      "rev": 4521,
+      "kind": "question",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-19",
+      "at": "2026-12-02T12:20:02Z",
+      "updated_at": "2026-12-02T12:20:21Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "state": "answered",
+      "data": {
+        "number": 6,
+        "card_kind": "question",
+        "text": "Keep the CSV export?",
+        "choice": 1,
+        "choice_label": "yes",
+        "answer": "Keep CSV."
+      },
+      "fallback_text": "Question #6 answered"
+    },
+    {
+      "id": "q:7",
+      "origin_seq": 4510,
+      "rev": 4534,
+      "kind": "question",
+      "role": "peer",
+      "agent": "codex",
+      "generation": 2,
+      "turn_id": "turn-6",
+      "at": "2026-12-02T12:20:10Z",
+      "updated_at": "2026-12-02T12:20:34Z",
+      "visibility": {
+        "all_of": [
+          "peer"
+        ]
+      },
+      "state": "merged",
+      "data": {
+        "number": 7,
+        "card_kind": "merge_request",
+        "text": "!4 Add the export button"
+      },
+      "fallback_text": "Merge request #7 merged"
+    },
+    {
+      "id": "m:msg-4522",
+      "origin_seq": 4522,
+      "rev": 4522,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:22Z",
+      "updated_at": "2026-12-02T12:20:22Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-4522",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#6 Keep the CSV export? → yes. Keep CSV.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:22Z",
+        "question_number": 6
+      },
+      "fallback_text": "Your response to card #6"
+    },
+    {
+      "id": "m:msg-4535",
+      "origin_seq": 4535,
+      "rev": 4535,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:35Z",
+      "updated_at": "2026-12-02T12:20:35Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-4535",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#7 MR !4 → merged into main on GitLab.\nThe result of the pipeline of main arrives later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:35Z",
+        "question_number": 7
+      },
+      "fallback_text": "Pandbox update for merge request #7"
+    }
+  ],
+  "liveness": [],
+  "next": "f1.cDF8Y2hhbmdlc3w0NTQw",
+  "more": false
+}
