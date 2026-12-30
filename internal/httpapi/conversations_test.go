@@ -50,8 +50,17 @@ func TestConversationCreateHTTPContract(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &created); w.Code != 202 || err != nil || created.Conversation.ID != "p1" || len(created.Conversation.Participants) != 1 || strings.Contains(w.Body.String(), "owner_id") {
 		t.Fatalf("create = %d %s", w.Code, w.Body.String())
 	}
-	if c := fixture.created; c.OwnerID != auth.OwnerID || c.IdempotencyKey != "k1" || c.ProfileRevision != 3 || c.Primary.Kind != "codex" || c.Primary.ServiceTier != "fast" || c.Peer != nil {
+	if c := fixture.created; c.OwnerID != auth.OwnerID || c.IdempotencyKey != "k1" || c.ProfileRevision != 3 || c.Primary.Kind != "codex" || c.Primary.ServiceTier != "fast" || c.Peer != nil || c.CreationOrigin != session.CreationOriginAPI {
 		t.Fatalf("one-participant request = %+v", c)
+	}
+	if fixture.created.RespondAsync || w.Header().Get("Preference-Applied") != "" {
+		t.Fatal("unexpected async preference")
+	}
+	async := map[string]string{"Idempotency-Key": "k1", "Prefer": "respond-async"}
+	w = pairCall(t, mux, "POST", "/v1/conversations", body(primary), async)
+	if w.Code != 202 || !fixture.created.RespondAsync || w.Header().Get("Preference-Applied") != "respond-async" ||
+		json.Unmarshal(w.Body.Bytes(), &created) != nil || created.Conversation.ID != "p1" {
+		t.Fatalf("async replay = %d %v %s", w.Code, w.Header(), w.Body.String())
 	}
 	if w := pairCall(t, mux, "POST", "/v1/conversations", body(primary, peer), key); w.Code != 202 || fixture.created.Peer == nil || fixture.created.Peer.Kind != "claude" {
 		t.Fatalf("two participants = %d %+v", w.Code, fixture.created)
@@ -68,7 +77,7 @@ func TestConversationCreateHTTPContract(t *testing.T) {
 	// through as they are; the service judges them.
 	adopt := `{"session_id":"sandbox-9","participants":[{"role":"primary","agent":{"kind":"codex","model":"gpt","effort":"high"},"native_conversation_id":"thread-a"},` +
 		`{"role":"peer","agent":{"kind":"claude","model":"opus","effort":"medium"},"native_conversation_id":"session-b"}]}`
-	if w := pairCall(t, mux, "POST", "/v1/conversations", adopt, key); w.Code != 202 {
+	if w := pairCall(t, mux, "POST", "/v1/conversations", adopt, async); w.Code != 202 || fixture.created.RespondAsync || w.Header().Get("Preference-Applied") != "" {
 		t.Fatalf("adopt = %d %s", w.Code, w.Body.String())
 	}
 	if c := fixture.created; c.SessionID != "sandbox-9" || c.PrimaryNative != "thread-a" || c.PeerNative != "session-b" || c.ProfileID != "" {
@@ -93,7 +102,18 @@ func TestConversationCreateHTTPContract(t *testing.T) {
 	if w := pairCall(t, mux, "POST", "/v1/conversations", withOption(`"yes"`), key); w.Code != 400 {
 		t.Fatalf("messenger is a boolean: %d %s", w.Code, w.Body.String())
 	}
+	if fixture.created.AskQuestions {
+		t.Fatal("a create without the field asks for no questions")
+	}
+	asking := strings.Replace(body(primary), "{", `{"ask_questions":true,`, 1)
+	if w := pairCall(t, mux, "POST", "/v1/conversations", asking, key); w.Code != 202 || !fixture.created.AskQuestions {
+		t.Fatalf("a create with questions = %d %+v", w.Code, fixture.created)
+	}
 	fixture.created = conversation.CreateRequest{}
+	adoptAsking := strings.Replace(adopt, "{", `{"ask_questions":true,`, 1)
+	if w := pairCall(t, mux, "POST", "/v1/conversations", adoptAsking, key); w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_request") || fixture.created.SessionID != "" {
+		t.Fatalf("an adoption with questions = %d %s", w.Code, w.Body.String())
+	}
 	for _, value := range []string{"true", "false"} {
 		adoptWithOption := strings.Replace(adopt, `{"session_id":"sandbox-9",`, `{"session_id":"sandbox-9","messenger":`+value+`,`, 1)
 		if w := pairCall(t, mux, "POST", "/v1/conversations", adoptWithOption, key); w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_request") || fixture.created.SessionID != "" {
@@ -301,7 +321,7 @@ func TestConversationMessagesHTTPContract(t *testing.T) {
 		t.Fatalf("send request %+v, answer %s", fixture.sends, w.Body.String())
 	}
 	// A text over the general JSON limit (64 KiB) is a message's to check.
-	long := strings.Repeat("я", 50000)
+	long := strings.Repeat("ø", 50000)
 	if w := pairCall(t, mux, "POST", "/v1/conversations/p1/messages", `{"to":"primary","text":"`+long+`"}`, key); w.Code != 202 || fixture.sends[1].Text != long {
 		t.Fatalf("100 KB text = %d", w.Code)
 	}
@@ -433,6 +453,65 @@ func TestConversationMessagesHTTPContract(t *testing.T) {
 	}
 }
 
+func TestConversationBrowserWritesRequireOriginAndMarkOnlyBrowserInput(t *testing.T) {
+	now := time.Now().UTC()
+	browserStore := &tokenActionStore{
+		owner: auth.Owner{ID: auth.OwnerID, Username: "alice", SetupState: auth.SetupActive, SessionVersion: 1,
+			Revision: 1, MFA: &auth.ActiveMFA{Generation: 1}},
+		session: auth.WebSession{ID: "browser", OwnerID: auth.OwnerID, TokenHash: tokenTestHash("web-session", "browser-secret"),
+			SessionVersion: 1, FactorGeneration: 1, FullLoginAt: now, PasswordVerifiedAt: now, MFAVerifiedAt: &now, ExpiresAt: now.Add(time.Hour)},
+	}
+	fixture := newPairServiceFixture()
+	makeMux := func(store auth.Repository) *http.ServeMux {
+		service, err := auth.NewService(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		conversationAPI{service: fixture, sessions: sessionAPI{auth: authAPI{service: service, publicOrigin: "https://pandbox.example"}}}.register(mux)
+		return mux
+	}
+	browser, service := makeMux(browserStore), makeMux(archiveTokenStore{scopes: []string{"sessions:write"}})
+	call := func(path, body, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", "request")
+		r.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "browser-secret"})
+		w := httptest.NewRecorder()
+		browser.ServeHTTP(w, r)
+		return w
+	}
+	messagePath := "/v1/conversations/p1/messages"
+	body := `{"to":"primary","text":"one\ntwo"}`
+	for path, request := range map[string]string{
+		messagePath:         body,
+		"/v1/conversations": `{"participants":[{"role":"primary","agent":{"kind":"codex","model":"gpt","effort":"high"}}]}`,
+	} {
+		for _, origin := range []string{"", "https://elsewhere.example"} {
+			if w := call(path, request, origin); w.Code != 403 || !strings.Contains(w.Body.String(), "origin_forbidden") {
+				t.Fatalf("browser %s with origin %q: %d %s", path, origin, w.Code, w.Body.String())
+			}
+		}
+		if w := call(path, request, "https://pandbox.example"); w.Code != 202 || strings.Contains(w.Body.String(), "from_web") {
+			t.Fatalf("browser %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	if w := call(messagePath, `{"to":"primary","text":"x","from_web":true}`, "https://pandbox.example"); w.Code != 400 {
+		t.Fatalf("body could supply provenance: %d %s", w.Code, w.Body.String())
+	}
+	if fixture.created.CreationOrigin != session.CreationOriginWeb {
+		t.Fatalf("browser create origin = %q", fixture.created.CreationOrigin)
+	}
+	if w := pairCall(t, service, http.MethodPost, messagePath, body,
+		map[string]string{"Origin": "https://elsewhere.example", "Idempotency-Key": "web-looking-key"}); w.Code != 202 {
+		t.Fatalf("service send changed: %d %s", w.Code, w.Body.String())
+	}
+	if len(fixture.sends) != 2 || !fixture.sends[0].FromWeb || fixture.sends[0].Text != "one\ntwo" || fixture.sends[1].FromWeb {
+		t.Fatalf("source classification: %+v", fixture.sends)
+	}
+}
+
 // The cancel command, its answer and errors
 // (docs/conversation-contract.md, Commands).
 func TestConversationCancelHTTPContract(t *testing.T) {
@@ -495,7 +574,7 @@ func TestConversationRecentConfigurationsHTTPContract(t *testing.T) {
 	}
 	fixture.recent = []conversation.RecentConfiguration{
 		{OwnerID: auth.OwnerID, Key: "k1", ConversationID: "c2", SucceededAt: at.Add(time.Minute), Configuration: conversation.Configuration{
-			ProfileID: "profile", ProfileRevision: 4, ReleaseID: "release-9", AgentFullAccess: true, RepositoryID: "42", Messenger: true,
+			ProfileID: "profile", ProfileRevision: 4, ReleaseID: "release-9", AgentFullAccess: true, RepositoryID: "42", Messenger: true, AskQuestions: true,
 			Participants: []conversation.ConfiguredParticipant{
 				{Role: conversation.Primary, Agent: conversation.AgentSpec{Kind: "codex", Model: "gpt", Effort: "high", ServiceTier: "fast"}},
 				{Role: conversation.Peer, Agent: conversation.AgentSpec{Kind: "claude", Model: "opus", Effort: "medium"}},
@@ -505,7 +584,7 @@ func TestConversationRecentConfigurationsHTTPContract(t *testing.T) {
 			Participants: []conversation.ConfiguredParticipant{{Role: conversation.Primary, Agent: conversation.AgentSpec{Kind: "claude", Model: "opus", Effort: "high"}}}}},
 	}
 	want := `{"configurations":[` +
-		`{"profile_id":"profile","profile_revision":4,"release_id":"release-9","agent_full_access":true,"repository_id":"42","messenger":true,"participants":[` +
+		`{"profile_id":"profile","profile_revision":4,"release_id":"release-9","agent_full_access":true,"repository_id":"42","messenger":true,"ask_questions":true,"participants":[` +
 		`{"role":"primary","agent":{"kind":"codex","model":"gpt","effort":"high","service_tier":"fast"}},` +
 		`{"role":"peer","agent":{"kind":"claude","model":"opus","effort":"medium"}}],"succeeded_at":"2026-11-08T10:01:00Z"},` +
 		`{"profile_id":"profile","profile_revision":3,"release_id":"","agent_full_access":false,"repository_id":"","messenger":false,"participants":[` +
@@ -516,6 +595,14 @@ func TestConversationRecentConfigurationsHTTPContract(t *testing.T) {
 	}
 	if fixture.recentOwner != auth.OwnerID {
 		t.Fatalf("listed for %q", fixture.recentOwner)
+	}
+	fixture.recentModels = []session.RecentAgentModel{{
+		AgentSelection: session.AgentSelection{Kind: "claude", Model: "opus", Effort: "medium"}, SucceededAt: at, SourceID: "private-terminal-id",
+	}}
+	w = pairCall(t, mux, "GET", "/v1/conversations/recent-configurations", "", nil)
+	wantModels := strings.TrimSuffix(want, "}") + `,"models":[{"kind":"claude","model":"opus","effort":"medium","succeeded_at":"2026-11-08T10:00:00Z"}]}`
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != wantModels || fixture.recentModelOwner != auth.OwnerID {
+		t.Fatalf("with models = %d %s, owner %q", w.Code, w.Body.String(), fixture.recentModelOwner)
 	}
 	fixture.recentErr = errors.New("server selection timeout")
 	if w := pairCall(t, mux, "GET", "/v1/conversations/recent-configurations", "", nil); w.Code != 503 || !strings.Contains(w.Body.String(), "conversation_unavailable") {

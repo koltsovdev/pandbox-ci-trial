@@ -27,15 +27,16 @@ type planTurn struct {
 }
 
 type planPost struct {
-	turn     planTurn
-	id       int64
-	digest   [sha256.Size]byte
-	closed   bool
-	afterGap bool
-	author   authorLine
-	format   agentTextFormat
-	writeSeq uint64
-	part     textPart
+	turn              planTurn
+	id                int64
+	digest            [sha256.Size]byte
+	closed            bool
+	afterGap          bool
+	author            authorLine
+	format            agentTextFormat
+	writeSeq          uint64
+	part              textPart
+	possibleDuplicate bool
 }
 
 type planHistory struct {
@@ -141,13 +142,22 @@ func (s *outputSink) sendPlan(ctx context.Context, current conversation.Conversa
 
 func (s *outputSink) writePlan(ctx context.Context, plans map[conversation.Role]planPost, role conversation.Role,
 	state planPost, content agentTextRender, digest [sha256.Size]byte) delivery.Result {
-	if state.part.state == textPartRefused {
+	if state.part.terminal() {
 		return state.part.result
+	}
+	var marked bool
+	if state.id == 0 {
+		marked = state.part.state == textPartUncertain || s.isRetainedHead(state.writeSeq)
+		state.possibleDuplicate = marked
+	}
+	if state.possibleDuplicate {
+		content = content.markPossibleDuplicate()
 	}
 	var result delivery.Result
 	if state.id == 0 {
 		var posted message
 		posted, state.format, result = s.createAgentText(ctx, content, state.format, false, state.part.state == textPartUncertain)
+		result = s.finishMarkedCreate(state.writeSeq, marked, result)
 		result = state.part.observe(result, true)
 		state.id = posted.ID
 		if result.Outcome == delivery.Delivered {
@@ -185,9 +195,9 @@ func planLine(item conversation.PlanItem) string {
 
 func renderPlan(author authorLine, items []conversation.PlanItem) agentTextRender {
 	const title = "Plan"
-	available := textLimit - textWidth(author.prefix()+title+"\n\n")
-	body := plainAgentText(title).append(plainAgentText(renderPlanSteps(available, items)))
-	return composeAgentText(body, string(author), "", time.Time{})
+	available := deliveryTextLimit - textWidth(author.prefix()+title+"\n\n")
+	body := titleAgentText(title).append(plainAgentText(renderPlanSteps(available, items)))
+	return composeAgentText(body, string(author), agentTextBody{}, time.Time{})
 }
 
 // Fit whole literal steps in Telegram's budget, including an omitted-step

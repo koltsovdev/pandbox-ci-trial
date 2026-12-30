@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import {createElement} from 'react';
+import {MantineProvider} from '@mantine/core';
 import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
 import {afterEach, expect, it, vi} from 'vitest';
 import {api} from "../../api";
+import {Input, TextArea} from "../../ui/Input";
+import {Select} from "../../ui/Select";
 import {ComponentPicker} from "./ComponentPicker";
 
-afterEach(()=>{cleanup();vi.restoreAllMocks();vi.useRealTimers()});
+afterEach(()=>{cleanup();vi.restoreAllMocks();vi.useRealTimers();vi.unstubAllGlobals();Reflect.deleteProperty(HTMLElement.prototype,'scrollIntoView')});
 
 it('disables browser correction for component and version queries', () => {
  const props = {
@@ -28,6 +31,28 @@ it('disables browser correction for component and version queries', () => {
   picker: {type: 'versions', kind: 'services', name: 'MongoDB', choice: {id: 'mongo', selector: {kind: 'latest'}}},
  }));
  expectCorrectionDisabled('Search versions for MongoDB');
+});
+
+it('keeps every Input and the select search as typed, with its autocomplete, and leaves ordinary text alone', () => {
+ vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn()}));
+ // jsdom has no scrollIntoView; the open select reveals its current option.
+ Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {configurable: true, value: vi.fn()});
+ render(createElement(MantineProvider, null,
+  createElement(Input, {'aria-label': 'Branch'}),
+  createElement(Input, {'aria-label': 'Bot token', type: 'password', autoComplete: 'new-password'}),
+  createElement(TextArea, {'aria-label': 'Description'}),
+  createElement(Select, {label: 'Time zone', searchLabel: 'Search time zones', value: 'UTC', display: 'UTC', onChange: () => {},
+   getOptions: () => ({groups: [{options: [{value: 'UTC', title: 'UTC'}]}]})})));
+ const token = screen.getByLabelText('Bot token');
+ for (const field of [screen.getByLabelText('Branch'), token]) {
+  expect([field.getAttribute('spellcheck'), field.getAttribute('autocorrect'), field.getAttribute('autocapitalize')]).toEqual(['false', 'off', 'none']);
+ }
+ expect(token.getAttribute('autocomplete')).toBe('new-password');
+ const description = screen.getByLabelText('Description');
+ expect([description.getAttribute('spellcheck'), description.getAttribute('autocorrect'), description.getAttribute('autocapitalize')]).toEqual([null, null, null]);
+ fireEvent.click(screen.getByRole('button', {name: 'Time zone'}));
+ const search = screen.getByRole('combobox', {name: 'Search time zones'});
+ expect([search.getAttribute('spellcheck'), search.getAttribute('autocorrect'), search.getAttribute('autocapitalize')]).toEqual(['false', 'off', 'none']);
 });
 
 it('does not append a late history page from an earlier catalog revision',async()=>{
@@ -75,4 +100,46 @@ it('removes expired Latest when polling keeps the same release revision', async 
  await act(async()=>{await vi.advanceTimersByTimeAsync(500)});
  expect(screen.queryByRole('option',{name:/Latest/})).toBeNull();
  expect(screen.getByRole('option',{name:'8.0.4'})).toBeTruthy();
+});
+
+it('says in words why a catalog tool cannot be added and never shows the code', async () => {
+ vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+ const row=(short:string,name:string,unavailable_reason?:string)=>({kind:'tools',short,name,description:'From the catalog',purpose:'Available in the terminal',symbol:'XX',unavailable_reason});
+ vi.spyOn(api,'components').mockResolvedValue({components:[
+  row('postgres','psql','backend_not_supported_on_this_platform'),
+  row('redis','redis','backend_not_supported_on_this_platform'),
+  row('mongodb','mongodb','backend_not_supported_on_this_platform'),
+  row('ffmpeg','ffmpeg','backend_not_supported_on_this_platform'),
+  row('later','later','a_future_reason'),
+  row('psqldef','psqldef'),
+ ],total_count:6,next_page:null} as any);
+ const rows=(postgres:string)=>[
+  ['psql',postgres],
+  ['redis',"Not available: Pandbox cannot install redis yet. For a database, search for Redis and add the service."],
+  ['mongodb',"Not available: Pandbox cannot install mongodb yet. For a database, search for MongoDB and add the service."],
+  ['ffmpeg',"Not available: Pandbox cannot install this tool yet."],
+  ['later',"Not available: Pandbox cannot install this component."],
+ ];
+ for (const [services,postgres] of [
+  [[],"Not available: Pandbox cannot install psql yet. For a database, search for PostgreSQL and add the service."],
+  [[{id:'postgres',selector:{kind:'latest'}}],"Not available: Pandbox cannot install psql yet. This profile already has the PostgreSQL service."],
+ ] as const) {
+  const onComponent=vi.fn();
+  render(createElement(ComponentPicker,{picker:{type:'components'},definition:{tools:[],services:[...services]} as any,
+   onClose:()=>{},onComponent,onVersion:()=>{},onLatest:()=>{}}));
+  await act(async()=>{await vi.advanceTimersByTimeAsync(150)});
+  for (const [name,text] of rows(postgres)) {
+   const option=screen.getByRole('option',{name:`${name} — ${text}`}) as HTMLButtonElement;
+   expect(option.textContent).toBe(`XX${name}${text}`);
+   expect(option.disabled).toBe(true);
+   fireEvent.click(option);
+  }
+  expect(onComponent).not.toHaveBeenCalled();
+  const installable=screen.getByRole('option',{name:'psqldef — From the catalog'}) as HTMLButtonElement;
+  expect(installable.disabled).toBe(false);
+  fireEvent.click(installable);
+  expect(onComponent).toHaveBeenCalledTimes(1);
+  expect(document.body.innerHTML).not.toMatch(/backend_not_supported|a_future_reason|platform/);
+  cleanup();
+ }
 });

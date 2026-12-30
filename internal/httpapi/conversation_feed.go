@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -9,13 +10,16 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/conversation"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
-func (api conversationAPI) registerHistory(mux *http.ServeMux) {
-	browser := api.sessions.auth.authorizeOwnerBrowser
-	mux.HandleFunc("GET /v1/sessions/{id}/conversations", browser("Conversation history", api.sessionConversations))
+func (api conversationAPI) registerHistory(mux routes) {
+	// Devices may list conversations and download exported files.
+	// Only the browser may read raw history.
+	browser, browserOrMobile := api.sessions.auth.authorizeOwnerBrowser, api.sessions.auth.authorizeOwnerBrowserOrMobile
+	mux.HandleFunc("GET /v1/sessions/{id}/conversations", browserOrMobile("Conversation history", api.sessionConversations))
 	mux.HandleFunc("GET /v1/conversations/{id}/history", browser("Conversation history", api.history))
-	mux.HandleFunc("GET /v1/conversations/{id}/history/{seq}/file", browser("Conversation files", api.historyFile))
+	mux.HandleFunc("GET /v1/conversations/{id}/history/{seq}/file", browserOrMobile("Conversation files", api.historyFile))
 }
 
 func (api conversationAPI) sessionConversations(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -46,8 +50,21 @@ func (api conversationAPI) sessionConversations(w http.ResponseWriter, r *http.R
 		}
 		result = append(result, entry)
 	}
+	index := canonicalConversation(conversations)
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		view := mobileview.SessionConversations{Conversations: make([]mobileview.SessionConversation, 0, len(conversations))}
+		for _, c := range conversations {
+			view.Conversations = append(view.Conversations, mobileview.SessionConversation{ID: c.ID, Status: string(c.Status), CreatedAt: c.CreatedAt,
+				LinkedChat: linkedChat(links, c.ID)})
+		}
+		if index >= 0 {
+			view.Current = &view.Conversations[index]
+		}
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
 	var current *item
-	if index := canonicalConversation(conversations); index >= 0 {
+	if index >= 0 {
 		current = &result[index]
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"conversations": result, "current": current})
@@ -104,6 +121,31 @@ func (api conversationAPI) history(w http.ResponseWriter, r *http.Request, owner
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+	if logger, _ := r.Context().Value(loggerContextKey{}).(*slog.Logger); logger != nil {
+		logger.LogAttrs(r.Context(), slog.LevelInfo, "Conversation history page", historyPageAttrs(r.PathValue("id"), before, after, page)...)
+	}
+}
+
+func historyPageAttrs(id string, before, after *uint64, page conversation.HistoryPage) []slog.Attr {
+	direction := "initial"
+	var b, a uint64
+	if before != nil {
+		direction, b = "older", *before
+	}
+	if after != nil {
+		direction, a = "newer", *after
+	}
+	// A floor above zero is the durable retention floor; no derived reason.
+	o := page.Observation
+	return []slog.Attr{
+		slog.String("event", "conversation_history_page"), slog.String("conversation_id", id),
+		slog.String("sandbox_id", o.SessionID), slog.String("session_id", o.SessionID),
+		slog.String("history_direction", direction), slog.Uint64("history_before", b), slog.Uint64("history_after", a),
+		slog.Uint64("history_floor", page.Floor),
+		slog.Bool("history_has_more", page.HasMore), slog.Int("history_events", len(page.Events)),
+		slog.Uint64("history_first_seq", o.FirstSeq), slog.Uint64("history_last_seq", o.LastSeq),
+		slog.Uint64("history_continuation_seq", o.ContinuationSeq), slog.String("history_continuation_kind", o.ContinuationKind),
+	}
 }
 
 func (api conversationAPI) historyFile(w http.ResponseWriter, r *http.Request, ownerID string) {

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMarkedPostChecksChannelBeforeReposting(t *testing.T) {
@@ -16,10 +18,11 @@ func TestMarkedPostChecksChannelBeforeReposting(t *testing.T) {
 		wantCalls string
 	}{
 		{name: "found", wantCalls: "POST GET"},
-		{name: "miss", wantCalls: "POST GET GET POST"},
+		{name: "miss", wantCalls: "POST GET POST"},
 		{name: "miss then refusal", wantCalls: "POST GET POST"},
 		{name: "denied", wantCalls: "POST GET"},
-		{name: "page error", wantCalls: "POST GET GET"},
+		{name: "wrong channel", wantCalls: "POST GET"},
+		{name: "page error", wantCalls: "POST GET"},
 		{name: "malformed", wantCalls: "POST GET"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -61,21 +64,17 @@ func TestMarkedPostChecksChannelBeforeReposting(t *testing.T) {
 				case "miss then refusal":
 					return receiptResponse(t, receiptPage()), nil
 				case "miss":
-					if req.URL.Query().Get("before") != "" {
-						return receiptResponse(t, receiptPage()), nil
-					}
 					forged := saved
 					forged.UserID, forged.ID = "foreign", "copy"
+					return receiptResponse(t, receiptPage(forged)), nil
+				case "wrong channel":
 					wrongChannel := saved
-					wrongChannel.ChannelID, wrongChannel.ID = "other", "wrong"
-					return receiptResponse(t, receiptPage(forged, wrongChannel)), nil
+					wrongChannel.ChannelID = "other"
+					return receiptResponse(t, receiptPage(wrongChannel)), nil
 				case "denied":
 					return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
 				case "page error":
-					if req.URL.Query().Get("before") == "" {
-						return receiptResponse(t, receiptPage(post{ID: "other", UserID: "owner", ChannelID: "room"})), nil
-					}
-					return nil, errors.New("incomplete scan")
+					return nil, errors.New("history unavailable")
 				default:
 					return receiptResponse(t, struct{}{}), nil
 				}
@@ -105,6 +104,68 @@ func TestMarkedPostChecksChannelBeforeReposting(t *testing.T) {
 				t.Fatal("delivery marker changed caller's post properties")
 			}
 		})
+	}
+}
+
+func TestMattermostColdReceiptAcceptsSupplementalThreadParent(t *testing.T) {
+	key := deliveryWriteKey{link: Link{ChannelID: "channel"}, botID: "bot", seq: 7, kind: "event"}
+	reply := markDeliveryPost(post{ID: "reply", RootID: "parent", ChannelID: "channel", UserID: "bot", CreateAt: 2}, key.marker())
+	parent := post{ID: "parent", ChannelID: "channel", UserID: "bot", CreateAt: 1}
+	for _, extra := range []string{"parent", "unexplained"} {
+		t.Run(extra, func(t *testing.T) {
+			page := channelPostList{Order: []string{reply.ID}, Posts: map[string]post{reply.ID: reply, extra: parent}}
+			c := newClient("https://mattermost.invalid", "fixture")
+			c.http.Transport = fileTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet {
+					t.Errorf("replayed a receipt with an unexpected %s", req.Method)
+				}
+				return receiptResponse(t, page), nil
+			})
+			var receipt postReceipt
+			result := receipt.create(t.Context(), c, post{ChannelID: "channel"}, key, true,
+				func(context.Context) error { return nil },
+				func(ctx context.Context, send func(context.Context) error) error { return send(ctx) })
+			if extra == "parent" {
+				if result.outcome != deliveryConfirmed || result.post.ID != reply.ID {
+					t.Fatalf("the ordered receipt was lost with a supplemental parent: %+v", result)
+				}
+			} else if result.outcome != deliveryUnconfirmed || !errors.Is(result.err, errResponse) {
+				t.Fatalf("unexpected supplemental entry was trusted: %+v", result)
+			}
+		})
+	}
+}
+
+func TestMattermostProofUsesOnePageAndRequiresTimeCoverage(t *testing.T) {
+	attemptedAt := time.Now()
+	page := make([]post, deliveryLookupPageSize)
+	for i := range page {
+		page[i] = post{ID: fmt.Sprint(i), ChannelID: "channel", UserID: "bot",
+			CreateAt: attemptedAt.Add(-time.Duration(i) * time.Second).UnixMilli()}
+	}
+	reads := 0
+	c := newClient("https://mattermost.invalid", "fixture")
+	c.http.Transport = fileTestTransport(func(req *http.Request) (*http.Response, error) {
+		reads++
+		if query := req.URL.Query(); query.Get("per_page") != "50" || query.Has("before") || query.Has("since") {
+			t.Fatalf("unbounded or displaced history lookup: %v", query)
+		}
+		return receiptResponse(t, receiptPage(page...)), nil
+	})
+	if _, err := c.findDeliveryPost(t.Context(), "channel", "bot", "marker", attemptedAt); !errors.Is(err, errDeliveryProofWindow) || reads != 1 {
+		t.Fatalf("recent page without coverage: reads=%d err=%v", reads, err)
+	}
+	page[len(page)-1].CreateAt = attemptedAt.Add(-deliveryLookupIntentMargin - time.Second).UnixMilli()
+	if found, err := c.findDeliveryPost(t.Context(), "channel", "bot", "marker", attemptedAt); err != nil || found.ID != "" || reads != 2 {
+		t.Fatalf("covering page: found=%+v reads=%d err=%v", found, reads, err)
+	}
+	page[0].Props = map[string]any{deliveryMarkerProp: "first"}
+	page[1].Props = map[string]any{deliveryMarkerProp: "second"}
+	ctx := context.WithValue(t.Context(), proofPageKey{}, &proofPage{})
+	for i, marker := range []string{"first", "second"} {
+		if found, err := c.findDeliveryPost(ctx, "channel", "bot", marker, attemptedAt); err != nil || found.ID != page[i].ID || reads != 3 {
+			t.Fatalf("shared proof page for %s: found=%+v reads=%d err=%v", marker, found, reads, err)
+		}
 	}
 }
 
@@ -194,6 +255,9 @@ func receiptPage(posts ...post) any {
 		Posts map[string]post `json:"posts"`
 	}{Order: make([]string, 0, len(posts)), Posts: make(map[string]post, len(posts))}
 	for _, p := range posts {
+		if p.CreateAt == 0 {
+			p.CreateAt = 1
+		}
 		page.Order = append(page.Order, p.ID)
 		page.Posts[p.ID] = p
 	}
