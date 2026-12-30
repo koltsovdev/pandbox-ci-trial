@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "t:4240",
+  "origin_seq": 4240,
+  "rev": 4241,
+  "input": "{\"command\":\"go test ./...\"}",
+  "output": "ok  \texample.com/app\t1.204s",
+  "output_shortened_in_storage": false
+}

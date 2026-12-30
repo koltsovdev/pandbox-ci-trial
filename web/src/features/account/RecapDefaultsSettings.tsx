@@ -4,6 +4,7 @@ import { SettingsGroup } from "../../ui/SettingsGroup";
 import { SettingsRow } from "../../ui/SettingsRow";
 import { Switch } from "../../ui/Switch";
 import { isAuthInterruption, resourceError } from "../auth/authOutcome";
+import { SandboxNames } from "./SandboxNames";
 
 export function RecapDefaultsSettings() {
   const id = useId();
@@ -48,6 +49,7 @@ export function RecapDefaultsSettings() {
         <Switch id={id} aria-labelledby={id + "-label"} aria-describedby={error ? id + "-error" : undefined} checked={setting?.recap_enabled ?? false}
           disabled={!setting || busy} onChange={event => void save(event.currentTarget.checked)} />
       </SettingsRow>
+      <SandboxNames />
     </SettingsGroup>
   </section>;
 }

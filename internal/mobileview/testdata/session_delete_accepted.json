@@ -1,0 +1,20 @@
+{
+  "body": {
+    "deletion_operation_id": "delete-op-1",
+    "session": {
+      "active_executions": 0,
+      "created_at": "2026-12-02T12:00:00Z",
+      "display_title": "Sandbox s1",
+      "id": "s1",
+      "launch_mode": "interactive",
+      "ready_for_work": false,
+      "runtime_reachable": false,
+      "status": "deleting",
+      "title": "Title",
+      "tools": [],
+      "updated_at": "2026-12-02T12:00:00Z",
+      "view_revision": 0
+    }
+  },
+  "status": 202
+}

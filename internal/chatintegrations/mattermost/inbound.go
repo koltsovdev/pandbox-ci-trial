@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
@@ -125,7 +126,7 @@ func (w *worker) onPost(r *room, p post) {
 	r.mu.Lock()
 	ctx, cancel := context.WithTimeout(w.ctx, inboundTimeout)
 	defer cancel()
-	link, send, _ := w.routePost(ctx, r, p)
+	link, send, _ := w.routePost(ctx, r, p, nil)
 	r.mu.Unlock()
 	if send {
 		w.sendPost(ctx, r, link, p)
@@ -134,11 +135,12 @@ func (w *worker) onPost(r *room, p post) {
 
 // Keep commands and reader changes under the room lock. The inbox still
 // orders ordinary sends while admission retries independently of that lock.
-func (w *worker) routePost(ctx context.Context, r *room, p post) (Link, bool, error) {
+func (w *worker) routePost(ctx context.Context, r *room, p post, expected *commandTarget) (Link, bool, error) {
 	if !w.authorized(p.UserID) {
 		return Link{}, false, errRoomAccessDenied
 	}
-	command := commandWord(p)
+	parsed := parseRoomCommand(p)
+	command := parsed.word
 	link, err := w.link(ctx, r)
 	unlinked := errors.Is(err, ErrNoLink)
 	if err != nil && !unlinked {
@@ -147,19 +149,29 @@ func (w *worker) routePost(ctx context.Context, r *room, p post) (Link, bool, er
 		}
 		return Link{}, false, err
 	}
-	if command == "new" && p.RootID == "" {
-		if w.checkPostAccess(ctx, r) {
-			if unlinked {
-				w.openOrRecoverWizard(ctx, r)
-			} else if current, valid := w.roomSnapshot(ctx, r, link); valid {
-				kind := "conversation"
-				if current.Paired() {
-					kind = "pair"
-				}
-				w.say(ctx, r.id, "A "+kind+" is running in this channel. Close it first with `close`.")
-			}
+	// A non-nil target with an empty link requires the channel to still
+	// be unlinked. A new generation owns its own input boundary.
+	if expected != nil && expected.link != link {
+		return Link{}, false, delivery.ErrLinkChanged
+	}
+	if p.RootID == "" && (command == "new" || command == "connect" && w.service.deps.Connections != nil) {
+		handled, err := w.startRoomCommand(ctx, r, p, parsed, link, unlinked, expected)
+		if handled || err != nil {
+			return Link{}, false, err
 		}
-		return Link{}, false, nil
+	}
+	if command == "disconnect" && p.RootID == "" && w.service.deps.Connections != nil {
+		if unlinked {
+			if w.checkPostAccess(ctx, r) {
+				w.say(ctx, r.id, "This chat is not connected. Send connect to choose a session.")
+			}
+			return Link{}, false, nil
+		}
+		generation, err := w.roomGeneration(ctx, r, link)
+		if err != nil {
+			return Link{}, false, err
+		}
+		return Link{}, false, w.disconnectChat(ctx, r, commandTarget{p, link, generation})
 	}
 	if unlinked {
 		w.clearOutputRecovery(r)
@@ -184,6 +196,120 @@ func (w *worker) routePost(ctx context.Context, r *room, p post) (Link, bool, er
 		return Link{}, false, err
 	}
 	return link, true, nil
+}
+
+// The input reader may have waited for room.mu since authorizing this post.
+// Compare its original link and generation before changing any controls.
+func (w *worker) startRoomCommand(ctx context.Context, r *room, p post, command roomCommand, link Link, unlinked bool, expected *commandTarget) (bool, error) {
+	if command.sandbox != "" && !command.slash && !unlinked {
+		if err := w.checkRoomAccess(ctx, r); err != nil {
+			return false, err
+		}
+	} else if !w.checkPostAccess(ctx, r) {
+		return true, nil
+	}
+	var current chatintegrations.ChatLink
+	if !unlinked {
+		generation, err := w.roomGeneration(ctx, r, link)
+		if err != nil {
+			return false, err
+		}
+		if expected != nil && generation != expected.generation {
+			return false, delivery.ErrLinkChanged
+		}
+		current = w.chatAddress(r)
+		current.ConversationID, current.Generation = link.ConversationID, generation
+	}
+	var open chatintegrations.OpenConnect
+	if command.word == "connect" {
+		var err error
+		open, err = w.prepareConnect(ctx, r, p.UserID, command.sandbox, unlinked || command.slash)
+		if err != nil || open == nil {
+			return false, err
+		}
+	}
+	if unlinked {
+		w.startUnlinked(ctx, r, open)
+		return true, nil
+	}
+	return true, w.startLinkedCommand(ctx, r, p, link, current, open)
+}
+
+func (w *worker) startLinkedCommand(ctx context.Context, r *room, p post, link Link, current chatintegrations.ChatLink, open chatintegrations.OpenConnect) error {
+	connections := w.service.deps.Connections
+	if connections == nil {
+		if room, ok := w.roomSnapshot(ctx, r, link); ok && room.Status == conversation.StatusActive && room.StopStatus == "" {
+			w.refuseLinkedNew(ctx, r, room.Paired())
+		} else {
+			w.say(ctx, r.id, "Pandbox could not confirm the current connection.")
+		}
+		return nil
+	}
+	endpoint := w.connectEndpoint(r, p.UserID, current)
+	state, err := connections.CurrentRoom(ctx, w.owner, current, endpoint)
+	if err != nil {
+		if errors.Is(err, delivery.ErrLinkChanged) {
+			return delivery.ErrLinkChanged
+		}
+		w.say(ctx, r.id, "Pandbox could not confirm the current connection. Send the command again to retry.")
+		return nil
+	}
+	if state.State == chatintegrations.LinkFinishing {
+		w.say(ctx, r.id, chatintegrations.ConnectFailure(chatintegrations.ErrLinkFinishing))
+		return nil
+	}
+	if !state.CanRetire {
+		if open != nil {
+			open(ctx, current)
+			return nil
+		}
+		switch state.State {
+		case chatintegrations.LinkEnded:
+			w.say(ctx, r.id, "This conversation has ended. Send `disconnect` and then `new` to start another one.")
+		case chatintegrations.LinkDeletedAwaitingStop:
+			w.say(ctx, r.id, chatintegrations.DeletedSandboxNotice+" Send `disconnect` before starting a new room.")
+		case chatintegrations.LinkUnavailable:
+			w.say(ctx, r.id, "This sandbox is unavailable. Send `disconnect` before starting a new room.")
+		case chatintegrations.LinkLive:
+			w.refuseLinkedNew(ctx, r, state.Paired)
+		}
+		return nil
+	}
+	if err := connections.Disconnect(ctx, w.owner, current, w.silentEndpoint(r, p.UserID, current)); err != nil {
+		if endpoint.Check(ctx) != nil {
+			return delivery.ErrLinkChanged
+		}
+		text := "Pandbox could not confirm disconnection. Send the command again to retry."
+		if errors.Is(err, chatintegrations.ErrLinkFinishing) {
+			text = chatintegrations.ConnectFailure(err)
+		}
+		w.say(ctx, r.id, text)
+		return nil
+	}
+	// Readback may have confirmed deletion after the original deadline.
+	next, cancel := context.WithTimeout(w.ctx, inboundTimeout)
+	defer cancel()
+	if w.connectEndpoint(r, p.UserID, chatintegrations.ChatLink{}).Check(next) == nil {
+		w.startUnlinked(next, r, open)
+	}
+	// No position write may cross a generation boundary.
+	return delivery.ErrLinkChanged
+}
+
+func (w *worker) startUnlinked(ctx context.Context, r *room, open chatintegrations.OpenConnect) {
+	if open != nil {
+		open(ctx, chatintegrations.ChatLink{})
+	} else {
+		w.openOrRecoverWizard(ctx, r)
+	}
+}
+
+func (w *worker) refuseLinkedNew(ctx context.Context, r *room, paired bool) {
+	kind := "conversation"
+	if paired {
+		kind = "pair"
+	}
+	w.say(ctx, r.id, "A "+kind+" is running in this channel. Close it first with `close`.")
 }
 
 func (w *worker) checkPostAccess(ctx context.Context, r *room) bool {
@@ -235,10 +361,15 @@ func (w *worker) sendPost(ctx context.Context, r *room, link Link, source post) 
 		return
 	}
 	if err := w.deliverRoomPost(ctx, r, target, p); err != nil && w.authorized(p.UserID) {
-		if ctx.Err() != nil {
-			w.say(w.ctx, r.id, inputPreparationTimeoutNotice)
+		var preparation inputPreparationError
+		if errors.As(err, &preparation) {
+			text := attachmentNotice(err)
+			if ctx.Err() != nil {
+				text = inputPreparationTimeoutNotice
+			}
+			w.say(w.ctx, r.id, text)
 		} else if !errors.Is(err, errRoomAccessDenied) {
-			w.say(w.ctx, r.id, attachmentNotice(err))
+			w.say(w.ctx, r.id, "Pandbox could not confirm this post. Check the conversation in Pandbox before resending it.")
 		}
 	}
 }
@@ -303,5 +434,5 @@ func (w *worker) deliverRoomPost(ctx context.Context, r *room, target commandTar
 		OwnerID: w.owner, ConversationID: link.ConversationID, To: to,
 		Text: p.Message, Attachments: names, IdempotencyKey: w.key("message", p.ID),
 	}
-	return w.sendRoomInput(r, target, request, title)
+	return w.sendRoomInput(ctx, r, target, request, title)
 }

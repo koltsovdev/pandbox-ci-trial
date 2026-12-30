@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4500,
+  "range": {
+    "from_seq": 4501,
+    "through_seq": 4500
+  },
+  "items": [],
+  "changes": "f1.cDF8Y2hhbmdlc3w0NTAw"
+}

@@ -1,0 +1,13 @@
+{
+  "body": {
+    "operation": {
+      "id": "operation-6f4",
+      "kind": "cancel",
+      "participant": "primary",
+      "requested_at": "2026-12-02T12:03:00Z",
+      "state": "requested",
+      "target_turn_id": "turn-9a"
+    }
+  },
+  "status": 202
+}

@@ -51,7 +51,7 @@ func validAdoption(request CreateRequest) error {
 		return nil
 	}
 	if len(request.SessionID) > idLimit || request.ProfileID != "" || request.ProfileRevision != 0 || request.ReleaseID != "" ||
-		request.RepositoryID != "" || request.TaskDescription != "" || request.AgentFullAccess || request.Messenger || request.MessengerScope != "" {
+		request.RepositoryID != "" || request.TaskDescription != "" || request.AgentFullAccess || request.Messenger || request.MessengerScope != "" || request.AskQuestions {
 		return ErrInvalidInput
 	}
 	for _, id := range natives {

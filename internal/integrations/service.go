@@ -19,6 +19,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/github"
+	"github.com/koltsovdev/pandbox/internal/openai"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/terminal"
 )
@@ -47,7 +48,7 @@ type OwnerSessionVersions interface {
 }
 
 type ToolCatalog interface {
-	ReadyForRole(context.Context, string, string) (artifact.LocalImage, artifact.Ref, error)
+	ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error)
 }
 
 // artifactUseConfirmer confirms a stored binding before its image is used.
@@ -61,8 +62,9 @@ type Status struct {
 	GitHub bool                   `json:"github"`
 	// OpenAI is the user's key for browser voice transcription only. It is
 	// not an agent or capability and is never delivered to a Sandbox.
-	OpenAI bool                  `json:"openai"`
-	Codex  CodexConnectionStatus `json:"codex_connection"`
+	OpenAI          bool                  `json:"openai"`
+	VoiceMaxSeconds int                   `json:"voice_max_seconds"`
+	Codex           CodexConnectionStatus `json:"codex_connection"`
 }
 
 type CodexConnectionStatus struct {
@@ -72,20 +74,21 @@ type CodexConnectionStatus struct {
 	// whose runtime agent restarted (adoptableOwnerRestart); set only on a
 	// status read from it whose generation matched.
 	restartedIncarnation string
-	InstanceID           string     `json:"instance_id,omitempty"`
-	RecoveryReason       string     `json:"recovery_reason,omitempty"`
-	State                string     `json:"state"`
-	Reason               string     `json:"reason"`
-	Generation           string     `json:"generation,omitempty"`
-	RuntimeRevision      int64      `json:"runtime_revision,omitempty"`
-	Revision             int64      `json:"revision,omitempty"`
-	CredentialsSaved     bool       `json:"credentials_saved,omitempty"`
-	CredentialRevision   int64      `json:"credential_revision,omitempty"`
-	CheckedAt            *time.Time `json:"checked_at"`
-	LastSuccessAt        *time.Time `json:"last_success_at,omitempty"`
-	FreshUntil           *time.Time `json:"fresh_until,omitempty"`
-	FreshForMS           int64      `json:"fresh_for_ms,omitempty"`
-	AccessExpiresAt      *time.Time `json:"access_expires_at,omitempty"`
+	InstanceID           string                    `json:"instance_id,omitempty"`
+	RecoveryReason       string                    `json:"recovery_reason,omitempty"`
+	State                string                    `json:"state"`
+	Reason               string                    `json:"reason"`
+	Generation           string                    `json:"generation,omitempty"`
+	RuntimeRevision      int64                     `json:"runtime_revision,omitempty"`
+	Revision             int64                     `json:"revision,omitempty"`
+	CredentialsSaved     bool                      `json:"credentials_saved,omitempty"`
+	CredentialRevision   int64                     `json:"credential_revision,omitempty"`
+	CheckedAt            *time.Time                `json:"checked_at"`
+	LastSuccessAt        *time.Time                `json:"last_success_at,omitempty"`
+	FreshUntil           *time.Time                `json:"fresh_until,omitempty"`
+	FreshForMS           int64                     `json:"fresh_for_ms,omitempty"`
+	AccessExpiresAt      *time.Time                `json:"access_expires_at,omitempty"`
+	SubscriptionLimits   *agents.SubscriptionUsage `json:"subscription_limits,omitempty"`
 }
 
 type codexOwnerStatusResponse struct {
@@ -196,6 +199,10 @@ func (managedCodexLoginBoundary) VerifyLogin(ctx context.Context, _ appRuntime.S
 type Service struct {
 	claudeWake             chan struct{}
 	claudeFailures         map[claudeFailureKey]struct{}
+	limitStore             SubscriptionLimitStore
+	limitExecutions        executionLookup
+	limitReports           map[limitReportKey][]agents.SubscriptionWindow
+	limitWake              chan struct{}
 	claudeSessionWatchers  map[string]map[chan struct{}]struct{}
 	claudeCheckSessions    claudeCheckSessions
 	claudeCheckRepository  claudeCheckRepository
@@ -307,7 +314,7 @@ func newService(ctx, mutationCtx context.Context, credentialService *credentials
 		return nil, errors.New("integration service requires role-aware provisioning spec freezer")
 	}
 	serviceCtx, cancel := context.WithCancel(ctx)
-	service := &Service{ctx: serviceCtx, mutationCtx: mutationCtx, cancel: cancel, credentials: credentialService, connections: codexConnectionRepository{credentials: credentialService}, gitlab: gitlab, owners: owners, runtime: runtime, agentRuntime: agentRuntime, provisioningRuntime: provisioningRuntime, provisioningFreezer: provisioningFreezer, loginBoundary: managedCodexLoginBoundary{}, logger: logger, flows: map[string]*flowState{}, codexGeneration: map[string]uint64{}, ownerCommitMu: map[string]*sync.Mutex{}, disconnectTimeout: codexDisconnectTimeout, revokeTimeout: codexGracefulRevokeTimeout, coordinatorWake: make(chan struct{}, 1), claudeWake: make(chan struct{}, 1)}
+	service := &Service{ctx: serviceCtx, mutationCtx: mutationCtx, cancel: cancel, credentials: credentialService, connections: codexConnectionRepository{credentials: credentialService}, gitlab: gitlab, owners: owners, runtime: runtime, agentRuntime: agentRuntime, provisioningRuntime: provisioningRuntime, provisioningFreezer: provisioningFreezer, loginBoundary: managedCodexLoginBoundary{}, logger: logger, flows: map[string]*flowState{}, codexGeneration: map[string]uint64{}, ownerCommitMu: map[string]*sync.Mutex{}, disconnectTimeout: codexDisconnectTimeout, revokeTimeout: codexGracefulRevokeTimeout, coordinatorWake: make(chan struct{}, 1), claudeWake: make(chan struct{}, 1), limitWake: make(chan struct{}, 1)}
 	return service, nil
 }
 
@@ -320,10 +327,12 @@ func (s *Service) StartCoordinator() {
 		return
 	}
 	s.coordinatorStarted = true
-	s.wg.Add(2)
+	s.wg.Add(4)
 	s.mu.Unlock()
 	go s.runCodexConnectionCoordinator()
 	go s.runClaudeCoordinator()
+	go s.runLimitRecorder()
+	go s.runCodexLimitPoller()
 }
 
 func (s *Service) SetManagerGeneration(generation int64) error {
@@ -378,7 +387,7 @@ func (s *Service) Status(ctx context.Context, ownerID string) (result Status, re
 	if err != nil {
 		return Status{}, err
 	}
-	status := Status{Codex: CodexConnectionStatus{State: "not_connected"}}
+	status := Status{VoiceMaxSeconds: openai.MaxRecordingSeconds, Codex: CodexConnectionStatus{State: "not_connected"}}
 	status.Claude, err = s.claudeStatus(ctx, ownerID)
 	if err != nil {
 		return Status{}, err
@@ -422,7 +431,9 @@ func (s *Service) Status(ctx context.Context, ownerID string) (result Status, re
 		return status, nil
 	}
 	readStage = "projection_select"
-	status.Codex = codexConnectionReadStatus(normalizeCodexConnection(metadata), time.Now().UTC())
+	metadata = normalizeCodexConnection(metadata)
+	status.Codex = codexConnectionReadStatus(metadata, time.Now().UTC())
+	status.Codex.SubscriptionLimits = s.shownLimits(ctx, ownerID, agents.Codex, metadata.limitsAccount())
 	if metadata.Health != nil && metadata.Health.Status.State != status.Codex.State {
 		reasonOrigin = "manager_freshness"
 	}
@@ -1249,10 +1260,14 @@ func (s *Service) runCodexLogin(ctx context.Context, state *flowState) {
 			s.setCleanupPending(state)
 		} else {
 			s.closeFlowConnection(state, state.containerID)
-			if errors.Is(err, appRuntime.ErrRuntimeUpgradeRequired) {
+			switch {
+			case appRuntime.ProvisioningReason(err) == codexSignInUnsupported:
+				s.setReason(state, codexSignInUnsupported)
+				s.finish(state, "failed", "The selected Codex version does not support sign-in")
+			case errors.Is(err, appRuntime.ErrRuntimeUpgradeRequired):
 				s.setReason(state, "runtime_upgrade_required")
 				s.finish(state, "failed", "Codex sign-in requires a newer runtime image")
-			} else {
+			default:
 				s.setReason(state, "runtime_preparation_failed")
 				s.finish(state, "failed", "Could not prepare the Codex login environment")
 			}
