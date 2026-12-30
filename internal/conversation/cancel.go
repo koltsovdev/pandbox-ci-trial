@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/execution"
@@ -18,10 +19,18 @@ import (
 // none known (turnUnknown).
 func (r *runner) runningTurn(role Role) (turn string, known bool) {
 	a, live := r.conv.Participant(role), r.live[role.index()]
-	if a.Generation == 0 || a.ProcessEnded || (!a.running() && a.Ending == nil && !r.halfStarts[role.index()]) {
+	following := live != nil && live.generation == a.Generation && live.caughtUp
+	return a.runningTurn(r.halfStarts[role.index()], following)
+}
+
+// runningTurn is the stored part of the runner's runningTurn: halfStart is
+// a start V1 did not finish, following that V1 follows the current process
+// and has read its journal to the end.
+func (a *Participant) runningTurn(halfStart, following bool) (turn string, known bool) {
+	if a.Generation == 0 || a.ProcessEnded || (!a.running() && a.Ending == nil && !halfStart) {
 		return "", true // no process: never started, its end applied, or none owned
 	}
-	if live == nil || live.generation != a.Generation || !live.caughtUp || a.PendingTurn != "" {
+	if !following || a.PendingTurn != "" {
 		return "", false // a process V1 does not follow (yet), or does not know the turn of
 	}
 	if a.turnUnknown() && a.TurnID == "" {
@@ -31,6 +40,37 @@ func (r *runner) runningTurn(role Role) (turn string, known bool) {
 		return a.TurnID, true
 	}
 	return "", true
+}
+
+// cancelNamed reports that an interrupt can name the running turn: a
+// Claude turn only by a message V1 has of it (claudeNames).
+func (a *Participant) cancelNamed() bool {
+	return a.Spec.Kind != agents.Claude || len(a.claudeNames()) != 0
+}
+
+// CancelableTurn is the candidate expected_turn_id of a cancel of role,
+// read from the stored state by the rules a cancel is admitted with
+// (operationAdmissible, cancelAdmissible): false when the stored state
+// refuses a cancel or leaves nothing to stop. The stored state is not all
+// of the admission: the runner also refuses while it does not follow the
+// process to the end of its journal (ErrTurnUnknown, for instance just
+// after a restart) and while its outbox is backlogged (ErrBacklog). An
+// admitted cancel is not its execution either: its interrupt may still
+// wait (cancelEligible) for a process that is ending or a Codex turn start
+// in flight. A cancel's own checks decide; this only informs. A turn ID
+// with surrounding spaces is never named: the API trims expected_turn_id,
+// and an empty one means any turn.
+func (c Conversation) CancelableTurn(role Role) (string, bool) {
+	a := c.Participant(role)
+	if a == nil || c.ServiceControlled || c.closing() || a.State == AgentStopped || c.Status != StatusActive ||
+		c.finishedCount() >= finishedAdmission || c.openCancel(role) {
+		return "", false
+	}
+	turn, known := a.runningTurn(false, true)
+	if !known || turn == "" || turn != strings.TrimSpace(turn) || !a.cancelNamed() {
+		return "", false
+	}
+	return turn, true
 }
 
 // cancelAdmissible checks a cancel against the running turn: expected_turn_id
@@ -48,7 +88,7 @@ func (r *runner) cancelAdmissible(role Role, expected string) error {
 	if turn == "" {
 		return nil // noop
 	}
-	if a := r.conv.Participant(role); a.Spec.Kind == agents.Claude && len(a.claudeNames()) == 0 {
+	if !r.conv.Participant(role).cancelNamed() {
 		return ErrTurnNotCancelable
 	}
 	return nil
@@ -65,8 +105,10 @@ func (r *runner) interruptAdmissible(role Role, delivery string) error {
 }
 
 // openCancel reports a cancel of role that is not settled.
-func (r *runner) openCancel(role Role) bool {
-	return slices.ContainsFunc(r.conv.Operations, func(o Operation) bool { return o.Role == role && o.Kind == OperationCancel })
+func (r *runner) openCancel(role Role) bool { return r.conv.openCancel(role) }
+
+func (c *Conversation) openCancel(role Role) bool {
+	return slices.ContainsFunc(c.Operations, func(o Operation) bool { return o.Role == role && o.Kind == OperationCancel })
 }
 
 // openInterruptCancel opens the cancel an interrupt message makes, in the
@@ -139,7 +181,7 @@ func (r *runner) cancelEligible(o Operation) (eligible, waits bool) {
 		return false, true
 	case o.TargetTurnID == nil || turn != *o.TargetTurnID:
 		return false, false
-	case a.Spec.Kind == agents.Claude && len(a.claudeNames()) == 0:
+	case !a.cancelNamed():
 		// Never while the target runs (cancelAdmissible): an interrupt that
 		// names nothing would stop whatever turn runs, so none is written.
 		return false, false

@@ -29,6 +29,7 @@ type projectRuntime struct {
 	openError       error
 	contextRevision int64
 	contexts        map[int64]string
+	guide           string // "" as a runtime that does not return it
 	requests        []string
 }
 type projectBridge struct {
@@ -113,6 +114,9 @@ func (b *projectBridge) Send(_ context.Context, request any) error {
 		}
 		r.contextRevision = revision
 		r.contexts[revision] = string(encoded)
+		if r.guide != "" {
+			b.reply["guide"] = r.guide
+		}
 	}
 	return nil
 }

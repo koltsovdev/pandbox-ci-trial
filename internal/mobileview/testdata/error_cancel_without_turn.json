@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "invalid_request",
+      "message": "expected_turn_id is required from the mobile app"
+    }
+  },
+  "status": 400
+}

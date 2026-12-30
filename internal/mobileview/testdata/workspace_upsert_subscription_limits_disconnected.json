@@ -1,0 +1,14 @@
+{
+  "type": "resource.upsert",
+  "sequence": 13,
+  "kind": "subscription_limits",
+  "id": "owner",
+  "data": {
+    "codex": {
+      "connected": false
+    },
+    "claude": {
+      "connected": false
+    }
+  }
+}

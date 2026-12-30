@@ -58,7 +58,7 @@ func logCatalogRefreshAccepted(r *http.Request, kind, id string, request tools.C
 	}
 }
 
-func (api toolAPI) register(mux *http.ServeMux) {
+func (api toolAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/components/search", api.sessions.authorize("sessions:read", api.searchComponents))
 	mux.HandleFunc("GET /v1/components/{kind}/{id}/versions", api.sessions.authorize("sessions:read", api.componentVersions))
 	mux.HandleFunc("POST /v1/components/{kind}/{id}/versions/refresh", api.sessions.authorize("sessions:write", api.refreshComponentVersions))

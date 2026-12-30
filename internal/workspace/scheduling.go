@@ -1,9 +1,40 @@
 package workspace
 
 import (
+	"maps"
 	"sync"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/tools"
 )
+
+// NotifyOwnerView signals a saved revision to current subscribers. Clients
+// also read the settings after each snapshot to cover gaps in delivery.
+func (m *Manager) NotifyOwnerView(ownerID string, revision int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	owner := m.owners[ownerID]
+	if owner == nil || len(owner.clients) == 0 {
+		return
+	}
+	signal := ownerViewSignal(revision)
+	m.broadcastLocked(owner, Message{Type: "resource.upsert", Kind: signal.kind, ID: signal.id, Data: signal.data})
+	m.broadcastMobileLocked(owner, func(sequence uint64) (Frame, error) {
+		return encodeMobileUpsert(sequence, signal)
+	})
+}
+
+// NotifySessionGroups only signals devices. Browsers do not recognize this kind.
+func (m *Manager) NotifySessionGroups(ownerID string, revision int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owner := m.owners[ownerID]; owner != nil {
+		m.broadcastMobileLocked(owner, func(sequence uint64) (Frame, error) {
+			return encodeMobileUpsert(sequence, sessionGroupsSignal(revision))
+		})
+	}
+}
 
 // InvalidateConversations wakes browsers watching this sandbox after a
 // durable conversation or link change. Reconnecting browsers reread the
@@ -106,6 +137,7 @@ func (m *Manager) dispatchPendingLocked(id string, owner *ownerProjection) {
 	owner.summaryChanges = nil
 	for sessionID := range owner.conversationChanges {
 		m.broadcastLocked(owner, Message{Type: "resource.upsert", Kind: "conversation_list", ID: sessionID})
+		m.broadcastMobileSignalLocked(owner, sessionID)
 		if summaries == nil {
 			summaries = make(map[string]struct{})
 		}
@@ -115,6 +147,13 @@ func (m *Manager) dispatchPendingLocked(id string, owner *ownerProjection) {
 	if _, full := scopes[""]; full {
 		// The full load rereads every sandbox's conversation metadata.
 		m.dispatchFullLocked(id, owner, scopes)
+		if owner.load == nil {
+			owner.summaryChanges = summaries // full load itself was requeued
+		} else if owner.load.summaryFallback == nil {
+			owner.load.summaryFallback = summaries
+		} else {
+			maps.Copy(owner.load.summaryFallback, summaries)
+		}
 		return
 	}
 	m.refreshSessionSummariesLocked(id, owner, summaries)
@@ -175,11 +214,35 @@ func (m *Manager) readActivityMarksLocked(marks map[string]map[string]struct{}) 
 }
 
 func preparationActive(snapshot Snapshot) bool {
-	if q := snapshot.Preparation; q != nil && (q.ActiveCount+q.QueuedCount+q.RetryCount > 0) {
+	q := snapshot.Preparation
+	if q != nil && (q.ActiveCount+q.QueuedCount+q.RetryCount > 0) {
+		return true
+	}
+	// Unknown changes only once the live Worker observes the image; while it
+	// is unavailable, nothing can change and the profiles stay quiet.
+	live := q != nil && q.WorkerState == "ready"
+	if q != nil && serviceImagesChanging(q.ServiceImages, live) {
 		return true
 	}
 	for _, p := range snapshot.EnvironmentProfiles {
-		if p.Status != "ready" && p.Status != "failed" {
+		if p.Status != "ready" && p.Status != "failed" || serviceImagesChanging(p.ServiceImages, live) {
+			return true
+		}
+	}
+	return false
+}
+
+// A Ready profile can still show a service image downloading or waiting to
+// retry. Keep its display fresh until each image is available or blocked.
+func serviceImagesChanging(images []environment.ServiceImageStatus, workerLive bool) bool {
+	for _, image := range images {
+		switch image.State {
+		case tools.ServiceImageAvailable, tools.ServiceImageBlocked:
+		case tools.ServiceImageUnknown:
+			if workerLive {
+				return true
+			}
+		default:
 			return true
 		}
 	}
