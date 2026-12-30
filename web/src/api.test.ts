@@ -114,6 +114,18 @@ describe("voice transcription request", () => {
     expect(calls[1].body).toBe(JSON.stringify({ key: "sk-test" }));
   });
 
+  it("only sends recording_ms when the capture duration is known", async () => {
+    advanceAuthContext();
+    const request = vi.fn().mockImplementation(async () => Response.json({ text: "hello" }));
+    vi.stubGlobal("fetch", request);
+    const audio = new Blob(["opus"]);
+    await api.transcribe(audio, "voice.webm", undefined, 84567);
+    await api.transcribe(audio, "voice.webm");
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/voice/transcriptions?recording_ms=84567", "/api/v1/voice/transcriptions",
+    ]);
+  });
+
   it("does not end the Pandbox session when OpenAI rejects the key", async () => {
     advanceAuthContext();
     const lost = vi.fn();

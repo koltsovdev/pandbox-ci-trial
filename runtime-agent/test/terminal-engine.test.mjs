@@ -26,11 +26,11 @@ test('fragmented control sequences and UTF-8 preserve parser state and reply ord
   for (const chunk of [Buffer.from('\x1b]11;?'), Buffer.from('\x1b'), Buffer.from('\\\x1b['), Buffer.from('6'), Buffer.from('n')]) {
     await write(engine, chunk);
   }
-  const unicode = Buffer.from('Ж');
+  const unicode = Buffer.from('Ø');
   await write(engine, unicode.subarray(0, 1));
   await write(engine, unicode.subarray(1));
   assert.equal(Buffer.concat(replies).toString(), '\x1b]11;rgb:0303/0303/0303\x1b\\\x1b[1;1R');
-  assert.match(engine.capture({ scrollback: 100 }).data.toString(), /Ж/);
+  assert.match(engine.capture({ scrollback: 100 }).data.toString(), /Ø/);
   engine.dispose();
 });
 

@@ -4,10 +4,73 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/terminaltitle"
 )
+
+// DisplayTitle is derived from the stored session alone. Live integrations
+// can change without a new session revision.
+func DisplayTitle(record Record) string {
+	const limit = 512
+	const ellipsis = "…"
+	title := strings.ToValidUTF8(record.displayTitle(), "�")
+	if len(title) <= limit {
+		return title
+	}
+	end := limit - len(ellipsis)
+	for !utf8.RuneStart(title[end]) {
+		end--
+	}
+	return title[:end] + ellipsis
+}
+
+func (r Record) displayTitle() string {
+	if !r.IsHeadless() {
+		if r.DisplayIdentity != nil && r.DisplayIdentity.Name != "" {
+			return r.DisplayIdentity.Name
+		}
+		if repo := SafeRepositoryPath(r.RepositoryPath); repo != "" {
+			return repo
+		}
+		if r.ID != "" {
+			return fmt.Sprintf("Sandbox %.8s", r.ID)
+		}
+		return "Sandbox"
+	}
+	if title := strings.TrimSpace(r.Title); title != "" {
+		return title
+	}
+	if task := strings.TrimSpace(r.TaskDescription); task != "" {
+		return task
+	}
+	var kind string
+	if r.AgentSelection != nil {
+		kind = r.AgentSelection.Kind
+	} else if hasTool(r.Tools, agents.Codex) {
+		kind = agents.Codex
+	} else if hasTool(r.Tools, agents.Claude) {
+		kind = agents.Claude
+	}
+	if repo := SafeRepositoryPath(r.RepositoryPath); repo != "" {
+		name := repo[strings.LastIndexByte(repo, '/')+1:]
+		switch kind {
+		case agents.Codex:
+			return "Codex @ " + name
+		case agents.Claude:
+			return "Claude Code @ " + name
+		}
+	} else if kind == agents.Claude && r.AgentSelection != nil {
+		return "Claude Code"
+	}
+	if r.CreationOrigin == CreationOriginAPI {
+		return "API session"
+	}
+	return "Sandbox"
+}
 
 var ErrInvalidTitle = errors.New("invalid session title")
 

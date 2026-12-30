@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/execution"
+	"github.com/koltsovdev/pandbox/internal/session"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -27,6 +28,7 @@ import (
 type handoff struct {
 	Now            time.Time        `bson:"now"`
 	Conversation   bson.Raw         `bson:"conversation"`
+	Sandbox        *session.Record  `bson:"sandbox,omitempty"`
 	Events         []bson.Raw       `bson:"events"`
 	Payloads       []bson.Raw       `bson:"payloads"`
 	Outcomes       []bson.Raw       `bson:"outcomes"`
@@ -81,6 +83,14 @@ func (h *harness) saveHandoff(dir, name string) {
 	h.service.Close()
 	conv := h.stored()
 	state := handoff{Now: h.clock.Now(), Conversation: mustBSON(h.t, conv)}
+	if name == "sandbox-message-accepted" {
+		// Recovery reconciles the conversation with its sandbox's messenger setting.
+		sandbox, err := h.sandboxes.Get(context.Background(), conv.OwnerID, conv.SessionID)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		state.Sandbox = &sandbox
+	}
 	h.repo.mu.Lock()
 	if len(conv.Operations) > 0 {
 		h.t.Fatalf("open operations are not carried by a handoff")
@@ -144,6 +154,9 @@ func loadHandoff(t *testing.T, dir, name string) *harness {
 		t.Fatal(err)
 	}
 	h.pair = conv
+	if state.Sandbox != nil {
+		h.sandboxes.existing = map[string]session.Record{state.Sandbox.ID: *state.Sandbox}
+	}
 	h.repo.mu.Lock()
 	h.repo.pairs[conv.ID] = conv
 	for _, e := range state.Events {

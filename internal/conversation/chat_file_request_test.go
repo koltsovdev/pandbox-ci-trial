@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -78,7 +80,8 @@ func TestChatFileRequestRefusesUnprovenTargetAndArguments(t *testing.T) {
 		err        error
 		fields     map[string]any
 	}{
-		{"unlinked", "chat_not_connected", ErrNoChatFileTarget, map[string]any{"path": "report"}},
+		{"lookup failed", "export_unavailable", errors.New("link store is unavailable"), map[string]any{"path": "report"}},
+		{"incomplete destination", "export_unavailable", nil, map[string]any{"path": "report"}},
 		{"ambiguous", "chat_ambiguous", ErrAmbiguousChatFileTarget, map[string]any{"path": "report"}},
 		{"wrong session", "invalid_path", nil, map[string]any{"path": "report", "session_id": "other"}},
 		{"escape", "invalid_path", nil, map[string]any{"path": "../report"}},
@@ -99,6 +102,160 @@ func TestChatFileRequestRefusesUnprovenTargetAndArguments(t *testing.T) {
 				t.Fatalf("refused event = %+v", got)
 			}
 		})
+	}
+}
+
+// chatFileWorkspace is one sandbox with one source file and saved copies.
+type chatFileWorkspace struct {
+	mu          sync.Mutex
+	incarnation string
+	source      string
+	copies      map[string]string // by "owner/sandbox/name"
+	saveErr     error
+}
+
+func (w *chatFileWorkspace) edit(change func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	change()
+}
+
+func (w *chatFileWorkspace) ReadWorkspaceFile(_ context.Context, _, _, incarnation, _ string, _ int64) ([]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if incarnation != w.incarnation {
+		return nil, appRuntime.ErrSandboxIdentityMismatch
+	}
+	return []byte(w.source), nil
+}
+
+func (w *chatFileWorkspace) UploadFile(_ context.Context, ownerID, sessionID, name string, content []byte) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.saveErr != nil {
+		return "", w.saveErr
+	}
+	w.copies[ownerID+"/"+sessionID+"/"+name] = string(content)
+	return name, nil
+}
+
+func (w *chatFileWorkspace) ReadFile(_ context.Context, ownerID, sessionID, name string) ([]byte, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	content, ok := w.copies[ownerID+"/"+sessionID+"/"+name]
+	if !ok {
+		return nil, fmt.Errorf("read sandbox file: %w", appRuntime.ErrFileNotFound)
+	}
+	return []byte(content), nil
+}
+
+func chatFileWorkspaceHarness(t *testing.T, ref FileExportRef, resolveErr error) (*harness, *chatFileWorkspace) {
+	t.Helper()
+	resolve := func(context.Context, string, string) (FileExportRef, int64, error) { return ref, 0, resolveErr }
+	h := chatFileHarness(t, "claude", resolve, nil)
+	files := &chatFileWorkspace{incarnation: "runtime-incarnation", source: "first", copies: map[string]string{}}
+	h.service.SetChatFileExports(files, resolve)
+	return h, files
+}
+
+func TestChatFileWithoutAChatIsKeptForTheWebConversation(t *testing.T) {
+	h, files := chatFileWorkspaceHarness(t, FileExportRef{}, ErrNoChatFileTarget)
+	id := h.executionOf(Primary)
+	emitChatFileRequest(h, id, "web", map[string]any{"path": "repo/shot.png"})
+	if result := chatFileReply(h, id, "web"); !result.OK || result.MessageID == "" || result.Message != webOnlyExportNotice {
+		t.Fatalf("admission without a chat = %+v", result)
+	}
+	events := h.eventsOf(EventAgentFileExport)
+	if len(events) != 1 || events[0].FileExport == nil || !events[0].FileExport.WebOnly() {
+		t.Fatalf("web export = %+v", events)
+	}
+	download := func() (string, string, error) {
+		name, data, err := h.service.HistoryFile(t.Context(), "owner", h.pair.ID, events[0].Seq)
+		return name, string(data), err
+	}
+	for _, step := range []struct {
+		name   string
+		change func()
+	}{
+		{"unchanged", func() {}},
+		{"source overwritten", func() { files.source = "later" }},
+		{"runtime restarted", func() { files.incarnation = "next-incarnation" }},
+	} {
+		files.edit(step.change)
+		if name, data, err := download(); err != nil || name != "shot.png" || data != "first" {
+			t.Fatalf("%s: history file = %q, %q, %v", step.name, name, data, err)
+		}
+	}
+	files.edit(func() {
+		for name := range files.copies {
+			files.copies[name] = "other"
+		}
+	})
+	if _, data, err := download(); !errors.Is(err, ErrNotFound) || data != "" {
+		t.Fatalf("changed copy = %q, %v", data, err)
+	}
+	files.edit(func() { clear(files.copies) })
+	if _, data, err := download(); !errors.Is(err, ErrNotFound) || data != "" {
+		t.Fatalf("missing copy = %q, %v", data, err)
+	}
+}
+
+func TestChatFileWithoutASavedCopyIsRefused(t *testing.T) {
+	h, files := chatFileWorkspaceHarness(t, FileExportRef{}, ErrNoChatFileTarget)
+	files.edit(func() { files.saveErr = errors.New("no space left") })
+	id := h.executionOf(Primary)
+	emitChatFileRequest(h, id, "full", map[string]any{"path": "report"})
+	if result := chatFileReply(h, id, "full"); result.OK || result.Code != "export_unavailable" {
+		t.Fatalf("admission without a copy = %+v", result)
+	}
+	if events := h.eventsOf(EventAgentFileExport); len(events) != 0 {
+		t.Fatalf("an export without a copy was published: %+v", events)
+	}
+}
+
+func TestChatFileForAConnectedChatIsNotCopied(t *testing.T) {
+	h, files := chatFileWorkspaceHarness(t, FileExportRef{Provider: "mattermost", Instance: "instance", ChannelID: "channel", LinkGeneration: "link"}, nil)
+	files.edit(func() { files.saveErr = errors.New("no space left") })
+	id := h.executionOf(Primary)
+	emitChatFileRequest(h, id, "chat", map[string]any{"path": "report"})
+	if result := chatFileReply(h, id, "chat"); !result.OK || result.Message != "" {
+		t.Fatalf("admission for a connected chat = %+v", result)
+	}
+	files.edit(func() {
+		if len(files.copies) != 0 {
+			t.Fatalf("copies = %v", files.copies)
+		}
+	})
+}
+
+func TestChatFileRequestRefusesAChatThatAppearsOrDisappearsWhileReading(t *testing.T) {
+	linked := FileExportRef{Provider: "mattermost", Instance: "instance", ChannelID: "channel", LinkGeneration: "link"}
+	for _, linkedFirst := range []bool{false, true} {
+		var lookups atomic.Int32
+		h := chatFileHarness(t, "claude", func(context.Context, string, string) (FileExportRef, int64, error) {
+			if (lookups.Add(1) == 1) == linkedFirst {
+				return linked, 0, nil
+			}
+			return FileExportRef{}, 0, ErrNoChatFileTarget
+		}, func(context.Context, string, string, string, string, int64) ([]byte, error) {
+			return []byte("data"), nil
+		})
+		id := h.executionOf(Primary)
+		emitChatFileRequest(h, id, "changed", map[string]any{"path": "report"})
+		if result := chatFileReply(h, id, "changed"); result.OK || result.Code != "chat_changed" {
+			t.Fatalf("linked first=%t: %+v", linkedFirst, result)
+		}
+	}
+}
+
+func TestChatFileRequestWaitsForTheChatResolver(t *testing.T) {
+	h := chatFileHarness(t, "claude", nil, func(context.Context, string, string, string, string, int64) ([]byte, error) {
+		return []byte("data"), nil
+	})
+	id := h.executionOf(Primary)
+	emitChatFileRequest(h, id, "early", map[string]any{"path": "report"})
+	if result := chatFileReply(h, id, "early"); result.OK || result.Code != "export_unavailable" {
+		t.Fatalf("request before the resolver = %+v", result)
 	}
 }
 
@@ -132,7 +289,7 @@ func TestChatFileRequestReturnsTheReasonForARefusedWorkspaceFile(t *testing.T) {
 func chatFileHarness(t *testing.T, provider string, resolve ChatFileTarget, read chatFileReaderFunc) *harness {
 	t.Helper()
 	h := newBareHarness(t)
-	h.service.SetChatFileExports(read, resolve, func(string) bool { return true })
+	h.service.SetChatFileExports(read, resolve)
 	input := h.createRequest(provider, "claude")
 	input.Peer = nil
 	p, err := h.service.Create(t.Context(), input)
@@ -202,12 +359,12 @@ func TestChatFileRequestRechecksClosingAfterReading(t *testing.T) {
 }
 
 func TestChatFileReplayRejectsSameSizeChangedBytes(t *testing.T) {
-	s := NewService(nil, nil, nil, nil, nil)
+	s := NewService(nil, nil, nil, nil)
 	defer s.cancel()
 	content := []byte("abcd")
 	s.SetChatFileExports(chatFileReaderFunc(func(context.Context, string, string, string, string, int64) ([]byte, error) {
 		return content, nil
-	}), nil, nil)
+	}), nil)
 	file, err := s.checkChatFile(t.Context(), chatFileSource{relative: "file"}, 4)
 	if err != nil {
 		t.Fatal(err)

@@ -82,7 +82,7 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 	at := time.Now().UTC()
 	source := &memorySource{sessions: []session.Record{
 		{ID: "pair", LaunchMode: session.LaunchHeadless, Status: session.StateReady, CreatedAt: at},
-		{ID: "standalone", LaunchMode: session.LaunchHeadless, Status: session.StateReady, CreatedAt: at.Add(time.Second)},
+		{ID: "standalone", LaunchMode: session.LaunchHeadless, CreationOrigin: session.CreationOriginAPI, Status: session.StateReady, CreatedAt: at.Add(time.Second)},
 		{ID: "terminal", Status: session.StateReady, CreatedAt: at.Add(2 * time.Second)},
 		{ID: "deleted", LaunchMode: session.LaunchHeadless, Status: session.StateDeleted, CreatedAt: at.Add(3 * time.Second)},
 	}}
@@ -93,7 +93,11 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 		if owner != "owner" || !slices.Equal(ids, []string{"pair", "standalone"}) {
 			t.Errorf("unexpected batch %q %v", owner, ids)
 		}
-		return map[string]SessionConversation{"pair": {Mode: "pair", ActivityAt: at, Integration: chatintegrations.IntegrationMattermost}}, readErr
+		if readErr != nil {
+			return nil, readErr
+		}
+		return map[string]SessionConversation{"pair": {Mode: "pair", ActivityAt: at, Integration: chatintegrations.IntegrationMattermost,
+			ServiceControlled: true, AsksQuestions: true, OpenQuestions: []int64{17}}}, nil
 	}}}
 	assertMetadata := func(snapshot Snapshot, err error) {
 		t.Helper()
@@ -103,6 +107,12 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 		pair, standalone, terminal := snapshot.Sessions[0], snapshot.Sessions[1], snapshot.Sessions[2]
 		if pair.SessionMode != "pair" || pair.LastActivityAt == nil || !pair.LastActivityAt.Equal(at) || pair.SessionIntegration != chatintegrations.IntegrationMattermost {
 			t.Errorf("pair projection = %+v", pair)
+		}
+		if !pair.AsksQuestions || !slices.Equal(pair.OpenQuestions, []int64{17}) || standalone.AsksQuestions || standalone.OpenQuestions != nil {
+			t.Errorf("questions = %+v, %+v", pair, standalone)
+		}
+		if !pair.ServiceControlled || !standalone.ServiceControlled || terminal.ServiceControlled {
+			t.Errorf("service control = %+v", snapshot.Sessions)
 		}
 		if standalone.SessionIntegration != chatintegrations.IntegrationAPI || terminal.SessionIntegration != "" {
 			t.Errorf("integration without a conversation: standalone = %q, terminal = %q", standalone.SessionIntegration, terminal.SessionIntegration)
@@ -119,6 +129,44 @@ func TestInventoryReadsConversationMetadataInOneOwnerBatch(t *testing.T) {
 	assertMetadata(manager.load(t.Context(), "owner", first))
 	if calls != 2 {
 		t.Fatalf("reads = %d, want 1 each inventory load", calls)
+	}
+}
+
+func TestHeadlessSandboxIntegrationUsesCreationOriginAcrossLinkChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin session.CreationOrigin
+		want   chatintegrations.ConversationIntegration
+	}{
+		{"web", session.CreationOriginWeb, chatintegrations.IntegrationNone},
+		{"historical", "", chatintegrations.IntegrationNone},
+		{"api", session.CreationOriginAPI, chatintegrations.IntegrationAPI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := projectSession(session.Record{ID: "sandbox", LaunchMode: session.LaunchHeadless, CreationOrigin: tc.origin})
+			applySessionConversation(&value, sessionConversationRead{})
+			if value.ServiceControlled != (tc.origin == session.CreationOriginAPI) {
+				t.Errorf("service control before the first conversation = %v", value.ServiceControlled)
+			}
+			for _, step := range []struct {
+				name  string
+				links chatintegrations.ConversationLinks
+				want  chatintegrations.ConversationIntegration
+			}{
+				{name: "before connect", want: tc.want},
+				{name: "connected", links: chatintegrations.ConversationLinks{Telegram: map[string]bool{"conversation": true}}, want: chatintegrations.IntegrationTelegram},
+				{name: "after disconnect", want: tc.want},
+			} {
+				metadata := SessionConversation{Mode: SessionModeSolo, Integration: step.links.Integration("conversation")}
+				applySessionConversation(&value, sessionConversationRead{values: map[string]SessionConversation{value.ID: metadata}})
+				if value.ServiceControlled {
+					t.Errorf("%s: ordinary conversation marked as service controlled", step.name)
+				}
+				if value.SessionIntegration != step.want {
+					t.Errorf("%s: integration = %q, want %q", step.name, value.SessionIntegration, step.want)
+				}
+			}
+		})
 	}
 }
 
@@ -536,13 +584,14 @@ func TestALongStreamingTurnMovesItsRowWithBoundedReads(t *testing.T) {
 		conversations.mu.Lock()
 		defer conversations.mu.Unlock()
 		reads := conversations.batches[readsBefore:]
-		// 2 sandboxes × 1200 saves; one batch per 5 s tick.
+		// A tick can fall between the two marks. The single-tick test above
+		// checks batching when all marks are already pending.
 		if limit := int((turn+6*time.Second)/(5*time.Second)) + 1; len(reads) > limit {
 			t.Fatalf("%d metadata reads during the turn, want at most %d", len(reads), limit)
 		}
 		for _, read := range reads {
-			if !slices.Equal(read, streaming) {
-				t.Fatalf("metadata read %v, want one batch of %v", read, streaming)
+			if slices.Contains(read, "idle") {
+				t.Fatalf("activity tick read the idle sandbox: %v", read)
 			}
 		}
 	})
@@ -574,5 +623,93 @@ func TestAFinalActivityMarkSurvivesABusyBatch(t *testing.T) {
 		if data := nextSessionUpsert(t, stream).Data.(map[string]any); data["last_activity_at"] != want.Format(time.RFC3339) {
 			t.Fatalf("session delta = %+v, want activity %v", data, want)
 		}
+	}
+}
+
+// Once a list signal is sent, a failed summary read must not leave the
+// answered card on the sidebar until the next activity or inventory tick.
+func TestQuestionSummaryRetriesWithoutAnotherSignal(t *testing.T) {
+	for _, mode := range []string{"scoped", "same flush as full load", "superseded by full load", "persistent failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testQuestionSummaryRetry(t, mode) })
+		})
+	}
+}
+
+func testQuestionSummaryRetry(t *testing.T, mode string) {
+	var reads atomic.Int32
+	held, release := make(chan struct{}), make(chan struct{})
+	source := &memorySource{sessions: []session.Record{{ID: "room", LaunchMode: session.LaunchHeadless, Status: session.StateReady, CreatedAt: time.Now()}}}
+	manager, err := NewManager(t.Context(), sidebarInventorySource{
+		Source: &inventorySource{source: source},
+		read: func(_ string, _ []string) (map[string]SessionConversation, error) {
+			value := SessionConversation{Mode: "solo", AsksQuestions: true}
+			n := reads.Add(1)
+			switch {
+			case n == 1:
+				value.OpenQuestions = []int64{17}
+			case n == 2 && mode == "superseded by full load":
+				close(held)
+				select {
+				case <-release:
+				case <-t.Context().Done():
+				}
+				value.OpenQuestions = []int64{17}
+			case n == 2 || mode == "persistent failure" || n == 3 && mode == "superseded by full load":
+				return nil, errors.New("metadata unavailable")
+			}
+			return map[string]SessionConversation{"room": value}, nil
+		},
+	}, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	stream, err := manager.Subscribe(t.Context(), "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for nextMessage(t, stream).Type != "snapshot.end" {
+	}
+	if mode == "same flush as full load" {
+		manager.Invalidate("owner")
+	}
+	manager.InvalidateConversations("owner", "room")
+	started := time.Now()
+	if mode == "superseded by full load" {
+		select {
+		case <-held:
+		case <-time.After(time.Second):
+			t.Fatal("scoped read not started")
+		}
+		manager.Invalidate("owner")
+		time.Sleep(450 * time.Millisecond)
+		if reads.Load() != 3 {
+			t.Fatal("full load did not supersede scoped read")
+		}
+		close(release)
+	}
+	time.Sleep(1500*time.Millisecond - time.Since(started))
+	synctest.Wait()
+	manager.mu.Lock()
+	owner := manager.owners["owner"]
+	open := owner.snapshot.Sessions[0].OpenQuestions
+	manager.mu.Unlock()
+	wantReads := int32(3)
+	if mode == "superseded by full load" {
+		wantReads++
+	}
+	if reads.Load() != wantReads || (len(open) > 0) != (mode == "persistent failure") {
+		t.Fatalf("reads=%d open=%v", reads.Load(), open)
+	}
+	signals := 0
+	for len(stream.queue) > 0 {
+		if msg := nextMessage(t, stream); msg.Kind == "conversation_list" {
+			signals++
+		}
+	}
+	if signals != 1 {
+		t.Fatalf("signals=%d, retry must only refresh the summary", signals)
 	}
 }

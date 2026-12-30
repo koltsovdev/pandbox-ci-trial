@@ -40,7 +40,15 @@ import (
 // estimate found the use within it, the next estimate waits until the quick
 // use grew by the room that estimate left.
 type HistoryKeeper struct {
-	store  *Store
+	store interface {
+		HistoryPolicy(context.Context) (HistoryPolicy, error)
+		estimateStep(context.Context, string, *stepPosition, int, *HistoryCollectionUsage, map[string]int64) (*stepPosition, bool, error)
+		finishFloors(context.Context, bson.M) error
+		finishMarkedSets(context.Context) error
+		oldestUnits(context.Context, int64) ([]historyUnit, error)
+		removeMessageSet(context.Context, string, int64, time.Time) error
+		removeEventPrefix(context.Context, string, uint64) error
+	}
 	logger *slog.Logger
 	now    func() time.Time
 	// hysteresisMin and roundMin are the least H and R; checkEvery is the
@@ -68,6 +76,7 @@ type HistoryKeeper struct {
 	requested, settledSince, failed, unfinished, forced, retryDue, urgent bool
 	blocked, within                                                       *int64
 	lastCheck                                                             time.Time
+	firstEstimateAt                                                       time.Time
 	retryDelay                                                            time.Duration
 	estimating                                                            *HistoryEstimate // the pass in progress
 	estimate                                                              *HistoryEstimate // the last complete pass
@@ -76,6 +85,7 @@ type HistoryKeeper struct {
 
 const (
 	historyStepDocs   = 20_000
+	historyStartDelay = 3 * time.Minute
 	historyRetryMin   = time.Minute
 	historyRetryMax   = 10 * time.Minute
 	historyCheckEvery = 10 * time.Second
@@ -93,10 +103,11 @@ func NewHistoryKeeper(store *Store, logger *slog.Logger) *HistoryKeeper {
 		checkEvery: historyCheckEvery, retryMin: historyRetryMin, retryMax: historyRetryMax, stepDocs: historyStepDocs, quickUse: store.quickHistoryUse, unfinished: true}
 }
 
-// Run works until ctx ends: first the deletions an earlier Manager left
-// marked and a fresh estimate, then what is asked for; a failed pass is
-// retried after a growing delay.
+// Run finishes marked deletions at once. Below the limit the first full
+// estimate gives startup time to finish, even across repeated event writes.
 func (k *HistoryKeeper) Run(ctx context.Context) {
+	k.firstEstimateAt = k.now().Add(historyStartDelay)
+	start := time.After(historyStartDelay)
 	k.request(true)
 	var retry <-chan time.Time
 	for {
@@ -104,6 +115,11 @@ func (k *HistoryKeeper) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-k.wake:
+		case <-start:
+			start = nil
+			k.mu.Lock()
+			k.requested = true
+			k.mu.Unlock()
 		case <-retry:
 			k.mu.Lock()
 			k.requested, k.retryDue = true, true
@@ -119,6 +135,9 @@ func (k *HistoryKeeper) Run(ctx context.Context) {
 		}
 		retry = nil
 		k.mu.Lock()
+		if k.estimate != nil || k.failed {
+			start = nil
+		}
 		if k.failed {
 			k.retryDelay = min(max(2*k.retryDelay, k.retryMin), k.retryMax)
 			retry = time.After(k.retryDelay)
@@ -150,6 +169,9 @@ func (k *HistoryKeeper) request(settled bool) {
 func (k *HistoryKeeper) take(ctx context.Context) bool {
 	k.mu.Lock()
 	requested, wait := k.requested, k.checkEvery-k.now().Sub(k.lastCheck)
+	if k.estimate == nil && !k.failed && !k.firstEstimateAt.IsZero() {
+		wait = min(wait, k.firstEstimateAt.Sub(k.now()))
+	}
 	held := k.failed && !k.retryDue && !k.urgent
 	k.mu.Unlock()
 	if !requested || held || ctx.Err() != nil {
@@ -164,13 +186,17 @@ func (k *HistoryKeeper) take(ctx context.Context) bool {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.requested, k.retryDue, k.urgent, k.lastCheck = false, false, false, k.now()
+	k.requested, k.retryDue, k.lastCheck = false, false, k.now()
 	return true
 }
 
 // pass runs rounds while the use is above the limit, the limit read again
 // before each.
 func (k *HistoryKeeper) pass(ctx context.Context) {
+	k.mu.Lock()
+	changed := k.urgent
+	k.urgent = false
+	k.mu.Unlock()
 	policy, err := k.store.HistoryPolicy(ctx)
 	if err != nil {
 		k.fail("limit_unreadable", "read the limit", err)
@@ -182,6 +208,17 @@ func (k *HistoryKeeper) pass(ctx context.Context) {
 		return
 	}
 	k.mu.Lock()
+	reason := "over_limit"
+	switch {
+	case changed:
+		reason = "limit_changed"
+	case k.failed:
+		reason = "retry"
+	case k.forced:
+		reason = "request"
+	case k.estimate == nil && quick < policy.LimitBytes:
+		reason = "start"
+	}
 	fresh := k.estimate == nil || k.failed || k.forced || k.unfinished
 	blocked, within, settled, unfinished := k.blocked, k.within, k.settledSince, k.unfinished
 	k.forced, k.settledSince = false, false // a settle during this pass asks again
@@ -203,12 +240,17 @@ func (k *HistoryKeeper) pass(ctx context.Context) {
 		k.unfinished = false
 		k.mu.Unlock()
 	}
+	if reason == "start" && k.now().Before(k.firstEstimateAt) {
+		return
+	}
 	for ctx.Err() == nil {
 		estimate, err := k.estimateUse(ctx)
 		if err != nil {
 			k.fail("estimate_failed", "estimate the use", err)
 			return
 		}
+		k.logger.Info("conversation history estimated", "reason", reason, "quick_bytes", quick, "limit_bytes", policy.LimitBytes,
+			"duration_ms", estimate.FinishedAt.Sub(estimate.StartedAt).Milliseconds(), "steps", estimate.steps)
 		if policy, err = k.store.HistoryPolicy(ctx); err != nil {
 			k.fail("limit_unreadable", "read the limit", err)
 			return
@@ -409,14 +451,15 @@ func (s *Store) sumSizes(ctx context.Context, name string, filter bson.M) (int64
 
 // removeMessageSet marks a settled conversation's message set removed, by a
 // write guarded by the revision it was found settled at, then deletes it in
-// portions. A conversation changed since is left for a later round.
+// portions. The questions of the conversation go with the mark. A conversation
+// changed since is left for a later round.
 func (s *Store) removeMessageSet(ctx context.Context, conversationID string, revision int64, at time.Time) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
 	result, err := s.database.Collection(ConversationsCollection).UpdateOne(ctx,
 		bson.M{"_id": conversationID, "revision": revision, "messages_removed_at": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"messages_removed_at": at}, "$inc": bson.M{"revision": 1}})
+		bson.M{"$set": bson.M{"messages_removed_at": at}, "$unset": bson.M{"questions": ""}, "$inc": bson.M{"revision": 1}})
 	if err != nil {
 		return fmt.Errorf("mark the message set of %s removed: %w", conversationID, err)
 	}
