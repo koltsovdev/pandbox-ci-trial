@@ -1088,43 +1088,45 @@ func TestSnapshotPublicationChangesOnlyAfterOrderedPIDEvent(t *testing.T) {
 }
 
 func TestHungSandboxDoesNotHideHealthyWorkspaceResources(t *testing.T) {
-	now := time.Now().UTC()
-	source := &memorySource{
-		sessions: []session.Record{
-			{ID: "healthy", OwnerID: "owner", Status: session.StateReady, CreatedAt: now, UpdatedAt: now},
-			{ID: "hung", OwnerID: "owner", Status: session.StateReady, CreatedAt: now, UpdatedAt: now},
-		},
-		terminals: map[string][]terminal.Record{
-			"healthy": {{ID: "tab", OwnerID: "owner", SessionID: "healthy", Title: "Terminal", State: terminal.StateRunning, DisplayState: terminal.DisplayLive, CreatedAt: now}},
-		},
-		delay: map[string]time.Duration{"hung": 10 * time.Second},
-	}
-	manager, _ := NewManager(context.Background(), source, Config{RefreshEvery: time.Hour, ClientQueueBytes: 2 << 20, MaxConnections: 1})
-	defer manager.Close()
-	started := time.Now()
-	subscription, err := manager.Subscribe(context.Background(), "owner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer subscription.Close()
-	foundTab, degraded := false, false
-	for {
-		message := nextMessage(t, subscription)
-		if message.Kind == "terminal" && message.ID == "tab" {
-			foundTab = true
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		source := &memorySource{
+			sessions: []session.Record{
+				{ID: "healthy", OwnerID: "owner", Status: session.StateReady, CreatedAt: now, UpdatedAt: now},
+				{ID: "hung", OwnerID: "owner", Status: session.StateReady, CreatedAt: now, UpdatedAt: now},
+			},
+			terminals: map[string][]terminal.Record{
+				"healthy": {{ID: "tab", OwnerID: "owner", SessionID: "healthy", Title: "Terminal", State: terminal.StateRunning, DisplayState: terminal.DisplayLive, CreatedAt: now}},
+			},
+			delay: map[string]time.Duration{"hung": 10 * time.Second},
 		}
-		if message.Type == "snapshot.begin" {
-			data, _ := message.Data.(map[string]any)
-			health, _ := data["source_health"].(map[string]any)
-			degraded = health["runtime"] == "degraded"
+		manager, _ := NewManager(context.Background(), source, Config{RefreshEvery: time.Hour, ClientQueueBytes: 2 << 20, MaxConnections: 1})
+		defer manager.Close()
+		started := time.Now()
+		subscription, err := manager.Subscribe(context.Background(), "owner")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if message.Type == "snapshot.end" {
-			break
+		defer subscription.Close()
+		foundTab, degraded := false, false
+		for {
+			message := nextMessage(t, subscription)
+			if message.Kind == "terminal" && message.ID == "tab" {
+				foundTab = true
+			}
+			if message.Type == "snapshot.begin" {
+				data, _ := message.Data.(map[string]any)
+				health, _ := data["source_health"].(map[string]any)
+				degraded = health["runtime"] == "degraded"
+			}
+			if message.Type == "snapshot.end" {
+				break
+			}
 		}
-	}
-	if !foundTab || !degraded || time.Since(started) > 4*time.Second {
-		t.Fatalf("healthy resources were blocked by a hung sandbox: found=%v degraded=%v elapsed=%s", foundTab, degraded, time.Since(started))
-	}
+		if !foundTab || !degraded || time.Since(started) > 4*time.Second {
+			t.Fatalf("healthy resources were blocked by a hung sandbox: found=%v degraded=%v elapsed=%s", foundTab, degraded, time.Since(started))
+		}
+	})
 }
 
 func TestIntegrationVerificationPublishesWithoutBlockingWorkspaceInventory(t *testing.T) {

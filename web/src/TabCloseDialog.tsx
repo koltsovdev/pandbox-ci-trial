@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { Dialog } from "./ui/Dialog";
+import { formatCount } from "./ui/formatNumber";
 import { resourceError } from "./features/auth/authOutcome";
 import { useAccess } from "./features/auth/useProtectedRead";
+import { DeletionEntries } from "./features/sandbox/DeletionEntries";
 import { sandboxDeletionNotice } from "./features/sandbox/deletionNotice";
 import { CloseAnswer, type CloseCheck, type TabCloseOperation } from "./api";
 
@@ -28,7 +30,7 @@ export function TabCloseDialog({ operation, onAnswer, onDismiss }: Props) {
     catch (reason) { setError(resourceError(reason)); }
     finally { setBusy(false); }
   };
-  return <Dialog appearance="legacy" trapFocus={accessReady} title={operation.question ?? "Close sandbox"} onCancel={onDismiss} busy={busy}>
+  return <Dialog appearance="legacy" className="deletion-dialog" size="48rem" trapFocus={accessReady} title={operation.question ?? "Close sandbox"} onCancel={onDismiss} busy={busy}>
     {operation.inspection_unavailable && <p>Unsaved work could not be inspected.</p>}
     {operation.close_check && <CloseReport report={operation.close_check} />}
     <p>{sandboxDeletionNotice}</p>
@@ -42,10 +44,14 @@ export function TabCloseDialog({ operation, onAnswer, onDismiss }: Props) {
 
 function CloseReport({ report }: { report: CloseCheck }) {
   const files = [...report.modified_files, ...report.untracked_files, ...(report.ignored_files ?? [])];
+  // Local commits and stashes first: many files must not push them past the first 10.
+  const entries = [
+    ...report.local_commits.map((commit, index) => ({ key: `commit-${index}`, content: <>Local commit: {commit}</> })),
+    ...report.stashes.map((stash, index) => ({ key: `stash-${index}`, content: <>Stash: {stash}</> })),
+    ...files.map((file, index) => ({ key: `file-${index}`, content: <code>{file}</code> })),
+  ];
   return <>
-    {files.map((file, index) => <p key={`file-${index}`}><code>{file}</code></p>)}
-    {report.local_commits.map((commit, index) => <p key={`commit-${index}`}>Local commit: {commit}</p>)}
-    {report.stashes.map((stash, index) => <p key={`stash-${index}`}>Stash: {stash}</p>)}
+    <DeletionEntries count={`Unsaved work: ${formatCount(entries.length, "entry", "entries")}`} entries={entries} />
     <p>{report.active_executions} active executions will stop.</p>
   </>;
 }

@@ -4,6 +4,7 @@ import '@mantine/core/styles.css'
 import '@mantine/charts/styles.css'
 import { App } from './App'
 import './color-palette.css'
+import './geist.css'
 import './style.css'
 import './ui/DisabledControls.css'
 
