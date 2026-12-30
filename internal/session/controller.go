@@ -80,6 +80,7 @@ type Controller struct {
 	recoveryMu           sync.RWMutex
 	recovery             ResourceRecovery
 	outputGrants         OutputGrantRecovery
+	prepareDeletion      func(context.Context, string, string) error
 	changeMu             sync.RWMutex
 	onChange             func(string)
 	processing           atomic.Int64
@@ -89,6 +90,11 @@ type Controller struct {
 }
 
 func (c *Controller) SetFacade(service *Service) { c.actions = service }
+
+// SetDeletionPreparation installs the conversation stop hook before Start.
+func (c *Controller) SetDeletionPreparation(prepare func(context.Context, string, string) error) {
+	c.prepareDeletion = prepare
+}
 
 // SetEnvironmentProbeScope is configured before Start, including before the
 // initial scan can dispatch an abandoned probe's provisioning cursor.
@@ -352,6 +358,9 @@ func (c *Controller) advance(id string) (failure error) {
 			return e
 		}
 	}
+	if record.failedProvisioningSettled() {
+		return nil
+	}
 	failedCleanup := record.failedProvisioningCleanup()
 	d := record.Lifecycle.Delete
 	// An accepted close supersedes retention. A confirmed removal no longer
@@ -466,6 +475,10 @@ func (c *Controller) retry(record Record, operationID string, step LifecycleStep
 	if provisioning && next.After(lifecycle.Provision.Deadline) {
 		next = lifecycle.Provision.Deadline
 	}
+	// An optional service never waits into the time kept for the workspace.
+	if cutoff := serviceStartDeadline(lifecycle.Provision); provisioning && serviceStartStep(step) && next.After(cutoff) {
+		next = cutoff
+	}
 	if record.Status == StateIncompatible && (appRuntime.PermanentProvisioningError(cause) || lifecycle.Retry.Attempts >= 3) {
 		next = now.Add(time.Minute)
 	}
@@ -558,12 +571,11 @@ func boundedJitter(base time.Duration, key string, attempt int) time.Duration {
 }
 
 func (c *Controller) fail(record Record, operationID, reason string) error {
-	return c.failObserved(record, operationID, reason, nil)
+	return c.failWithCode(record, operationID, reason, record.Lifecycle.Retry.Reason)
 }
 
-// failObserved is fail with an optional service observation attached to the
-// provisioning_failed audit event.
-func (c *Controller) failObserved(record Record, operationID, reason string, service *ServiceObservation) error {
+// The audit code must be a fixed category, never an initializer error string.
+func (c *Controller) failWithCode(record Record, operationID, reason, code string) error {
 	lifecycle := record.Lifecycle.Clone()
 	lifecycle.RuntimeStoppedAt = nil
 	lifecycle.Provision.FailedStep = lifecycle.Provision.Step
@@ -578,7 +590,7 @@ func (c *Controller) failObserved(record Record, operationID, reason string, ser
 	}
 	_, applied, err := c.commit(record, operationID, LifecyclePatch{Status: &status, Failure: &reason, CleanupPending: &cleanup, RuntimeReachable: &reachable, Lifecycle: lifecycle})
 	if err == nil && applied {
-		c.audit(LifecycleObservation{Action: "provisioning_failed", SessionID: record.ID, OperationID: operationID, Step: string(lifecycle.Provision.FailedStep), Reason: lifecycle.Retry.Reason, Outcome: "failed", PhaseDurationMillis: c.now().Sub(lifecycle.Provision.StartedAt).Milliseconds(), Service: service})
+		c.audit(LifecycleObservation{Action: "provisioning_failed", SessionID: record.ID, OperationID: operationID, Step: string(lifecycle.Provision.FailedStep), Reason: code, Outcome: "failed", PhaseDurationMillis: c.now().Sub(lifecycle.Provision.StartedAt).Milliseconds()})
 	}
 	if err == nil && !applied {
 		return fmt.Errorf("lifecycle failure commit conflicted")

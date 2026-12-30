@@ -9,9 +9,6 @@ import (
 	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
-//go:embed workspace_activation.mjs
-var workspaceActivation []byte
-
 //go:embed workspace_verify.mjs
 var workspaceVerify []byte
 
@@ -34,6 +31,10 @@ type WorkspaceCheck struct {
 	ReasonCode string   `json:"reason_code,omitempty"`
 	Reason     string   `json:"reason,omitempty"`
 	Diagnostic string   `json:"diagnostic,omitempty"`
+	// How the Claude probe removed its temporary HOME; logged, never a verdict.
+	ProbeHomeCleanup          string `json:"probe_home_cleanup,omitempty"`
+	ProbeHomeCleanupCode      string `json:"probe_home_cleanup_code,omitempty"`
+	ProbeHomeStoppedProcesses int    `json:"probe_home_stopped_processes,omitempty"`
 }
 
 type WorkspaceVerification struct {

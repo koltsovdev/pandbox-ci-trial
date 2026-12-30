@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
+	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
 )
@@ -108,6 +109,96 @@ func TestTrafficSeparatesRefreshCausesTriggersCoalescingAndDuration(t *testing.T
 	}
 	if event["invalidations_mutation"] != nil {
 		t.Fatalf("attributed invalidation counted as mutation: %v", event)
+	}
+}
+
+func TestQuietSessionFrames(t *testing.T) {
+	previous := slog.Default()
+	var output bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	defer slog.SetDefault(previous)
+	diagnostics.FlushTraffic(nil)
+	output.Reset()
+
+	m := &Manager{cfg: DefaultConfig(), mobileDevices: make(map[string]*Subscription)}
+	m.cfg.Now = time.Now
+	owner := &ownerProjection{clients: make(map[*Subscription]struct{})}
+	card := Session{ID: "one", Title: "A", Status: session.StateReady, ReadyForWork: true, ViewRevision: 8,
+		UpdatedAt: standTime(1), Provisioning: &session.ProvisioningProjection{Revision: 3, State: "ready"}}
+	publish := func() { m.publishLocked("owner", owner, Snapshot{Sessions: []Session{card}}) }
+	check := func(frame Frame, kind string, sequence uint64) {
+		t.Helper()
+		var message struct {
+			Sequence uint64          `json:"sequence"`
+			Data     json.RawMessage `json:"data"`
+		}
+		want, err := json.Marshal(card)
+		if err != nil || json.Unmarshal(frame.Payload, &message) != nil || frame.Type != kind || frame.Kind != "session" ||
+			message.Sequence != sequence || !bytes.Equal(message.Data, want) {
+			t.Fatalf("got %s, want %s at %d with %s", frame.Payload, kind, sequence, want)
+		}
+	}
+	subscribe := func(sequence uint64) *Subscription {
+		t.Helper()
+		sub := &Subscription{manager: m, audience: audienceWeb, queue: make(chan Frame, 16)}
+		m.addClientLocked(owner, sub)
+		m.enqueueSnapshotLocked(owner, sub)
+		frames := available(t, sub)
+		if len(frames) != 3 {
+			t.Fatalf("snapshot = %s", payloads(frames))
+		}
+		check(frames[1], "snapshot.chunk", sequence)
+		return sub
+	}
+	publish()
+	web := subscribe(1)
+	m.addClientLocked(owner, &Subscription{manager: m, audience: audienceMobile, deviceID: "device"})
+	for i := range 2 {
+		card.UpdatedAt = standTime(2 + i)
+		card.ViewRevision++
+		card.Provisioning = &session.ProvisioningProjection{Revision: int64(4 + i), State: "ready"}
+		publish()
+		if frames := available(t, web); len(frames) != 0 || card.Provisioning.Revision != int64(4+i) {
+			t.Fatalf("poll changed the card or sent frames: %+v %s", card, payloads(frames))
+		}
+	}
+	subscribe(1) // A new reader gets current revisions even at the same boundary.
+	publish()    // An identical read saves no additional frames.
+
+	sequence := uint64(1)
+	upsert := func() {
+		t.Helper()
+		publish()
+		sequence++
+		frames := available(t, web)
+		if len(frames) != 1 {
+			t.Fatalf("update %d = %s", sequence, payloads(frames))
+		}
+		check(frames[0], "resource.upsert", sequence)
+	}
+	// A/10 -> B/11 -> A/12 between reads must fence the REST reply for B.
+	card.ViewRevision = 12
+	upsert()
+	card.ViewRevision++
+	publish() // Two web readers skip this update. The device has its own stream.
+	card.Title = "B"
+	upsert()
+	active := standTime(5)
+	card.LastActivityAt = &active
+	upsert()
+	card.ExecutionObservation = &appRuntime.ExecutionObservation{State: "observed"}
+	upsert()
+	card.ExecutionObservation = &appRuntime.ExecutionObservation{State: "observed", LastProgressAt: &active}
+	upsert()
+	card.Provisioning = &session.ProvisioningProjection{Revision: 5, State: "ready", Message: "Updated"}
+	upsert()
+	card.ReadyForWork = false
+	upsert()
+	card.ViewRevision++
+	upsert()
+	diagnostics.FlushTraffic(nil)
+	if got := trafficEventFields(t, &output)["session_frames_suppressed"]; got != float64(4) {
+		t.Fatalf("suppressed frames = %v, want 4", got)
 	}
 }
 

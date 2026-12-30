@@ -19,7 +19,7 @@ type themeAPI struct {
 	setting ownerSetting[installation.ThemeSettings]
 }
 
-func (api themeAPI) register(mux *http.ServeMux) {
+func (api themeAPI) register(mux routes) {
 	api.setting = ownerSetting[installation.ThemeSettings]{
 		path:            "/v1/settings/theme",
 		title:           "Theme settings",

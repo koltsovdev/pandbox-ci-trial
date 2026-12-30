@@ -13,6 +13,7 @@ import {
 } from "./workspaceStream";
 import { takeBrowserTraffic, utf8ByteLength } from "./trafficStats";
 import { observeIntegrations, selectCodexConnection } from "./features/auth/codexConnection";
+import { connectedLimits } from "./features/subscription-limits/subscriptionLimits";
 import type { IntegrationStatus } from "./api";
 
 class FakeSocket {
@@ -49,7 +50,7 @@ class FakeSocket {
 }
 
 const session = {
-  id: "sandbox",
+  id: "sandbox", display_title: "Sandbox sandbox",
   capabilities: [],
   status: "ready",
   created_at: "2026-09-14T00:00:00Z",
@@ -82,6 +83,28 @@ describe("WorkspaceCoordinator", () => {
     vi.restoreAllMocks();
   });
 
+  it("refreshes the owner view on each completed snapshot and on saved revisions", () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn();
+    const coordinator = new WorkspaceCoordinator("owner", () => {}, refresh);
+    activeCoordinators.push(coordinator);
+    coordinator.start();
+    const socket = FakeSocket.instances[0];
+    socket.open();
+    const snapshot = { epoch: "views", snapshot_id: "initial", snapshot_boundary: 0 };
+    socket.message({ ...snapshot, type: "snapshot.begin" });
+    expect(refresh).not.toHaveBeenCalled();
+    socket.message({ ...snapshot, type: "snapshot.end" });
+    const signal = { epoch: "views", type: "resource.upsert", kind: "owner_view", id: "owner" };
+    socket.message({ ...signal, sequence: 1, data: { revision: 7 } });
+    socket.message({ ...signal, sequence: 2, data: { revision: 8 } });
+    const replacement = { ...snapshot, snapshot_id: "next", snapshot_boundary: 2 };
+    socket.message({ ...replacement, type: "snapshot.begin" });
+    socket.message({ ...replacement, type: "snapshot.end" });
+    expect(refresh.mock.calls).toEqual([[], [7], [8], []]);
+    expect(socket.readyState).toBe(1);
+  });
+
   it("publishes closure and removals only with their resource delta", () => {
     vi.useFakeTimers();
     const publications: WorkspaceProjection[] = [];
@@ -104,6 +127,40 @@ describe("WorkspaceCoordinator", () => {
     socket.message({ type: "heartbeat", epoch: "removals", sequence: 2, cursor: "removals:2", fresh_for_ms: { runtime: 100 } });
     expect(publications.at(-1)?.closedTerminals).toEqual([]);
     expect(publications.at(-1)?.removedSessionIDs).toEqual([]);
+  });
+
+  it.each([
+    ["connected", { state: "connected", can_launch: true, reason: "", checked_at: "2026-09-14T00:00:00Z", last_success_at: "2026-09-14T00:00:00Z" }],
+    ["unverified", { state: "unavailable", can_launch: false, reason: "verification_stale", checked_at: "2026-09-14T00:00:00Z", last_success_at: "2026-09-14T00:00:00Z" }],
+    ["recovering", { state: "checking", can_launch: false, reason: "owner_recovering", checked_at: null }],
+  ])("delivers the limits of a %s Codex subscription, whose status has no credentials_saved", (_, codex) => {
+    const now = Date.parse("2026-09-14T00:00:00Z");
+    const windows = [{ duration_minutes: 10080, used_percent: 82, resets_at: "2026-09-15T00:00:00Z", measured_at: "2026-09-14T00:00:00Z" }];
+    // The first answer comes from GET /integrations, which has the field; the stream then replaces it whole.
+    let integrations = {
+      gitlab: false, codex_connection: { ...codex, credentials_saved: true, subscription_limits: { plan: "pro", measured_at: "2026-09-14T00:00:00Z", windows } },
+    } as unknown as IntegrationStatus;
+    const coordinator = new WorkspaceCoordinator("owner", (projection) => {
+      if (projection.integrations) integrations = observeIntegrations(integrations, projection.integrations);
+    });
+    activeCoordinators.push(coordinator);
+    coordinator.start();
+    const socket = FakeSocket.instances[0];
+    socket.open();
+    const snapshot = { epoch: "limits", snapshot_id: "initial", snapshot_boundary: 1 };
+    socket.message({ ...snapshot, type: "snapshot.begin" });
+    socket.message({
+      ...snapshot, type: "snapshot.chunk", kind: "integrations",
+      data: {
+        gitlab: false, github: false, openai: false, voice_max_seconds: 900,
+        codex_connection: { ...codex, instance_id: "runtime", generation: "generation", revision: 7, subscription_limits: { plan: "pro", measured_at: "2026-09-14T00:00:00Z", windows } },
+        claude_connection: { state: "verified", reason: "", can_launch: true, revision: 1, checked_at: null, published: true, check_running: false, subscription_limits: { plan: "pro", measured_at: "2026-09-14T00:00:00Z", windows } },
+      },
+    });
+    socket.message({ ...snapshot, type: "snapshot.end", cursor: "one" });
+    expect(integrations.voice_max_seconds).toBe(900);
+    expect(integrations.codex_connection.credentials_saved).toBeUndefined();
+    expect(connectedLimits(integrations, now)).toMatchObject([{ kind: "codex", plan: "Pro", windows }, { kind: "claude", windows }]);
   });
 
   it.each(["degraded", "healthy"])("keeps a renewed Codex verification distinct from a %s workspace source", async (health) => {
@@ -357,7 +414,7 @@ describe("WorkspaceCoordinator", () => {
         sequence: 2,
         cursor: "two",
         kind: "terminal",
-        data: { ...terminal, title: "Привет 🙂" },
+        data: { ...terminal, title: "Hello ø 🙂" },
       },
     ];
     for (const frame of frames) socket.message(frame);

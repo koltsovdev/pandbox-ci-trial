@@ -20,13 +20,6 @@ func (s *Service) boundChatWorker(ownerID string) (*worker, string) {
 	return w, w.bound.UserID
 }
 
-// CanOfferChatFileTool is checked when an execution starts. A chat room's
-// conversation can start before its channel link has been inserted.
-func (s *Service) CanOfferChatFileTool(ownerID string) bool {
-	w, _ := s.boundChatWorker(ownerID)
-	return w != nil
-}
-
 func (s *Service) ResolveChatFileTarget(ctx context.Context, ownerID, conversationID string) (conversation.FileExportRef, int64, error) {
 	w, owner := s.boundChatWorker(ownerID)
 	if w == nil {

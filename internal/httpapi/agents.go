@@ -34,7 +34,7 @@ type agentEffort struct {
 	Label string `json:"label"`
 }
 
-func (api agentAPI) register(mux *http.ServeMux) {
+func (api agentAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/agents", api.sessions.authorize("sessions:read", api.list))
 }
 

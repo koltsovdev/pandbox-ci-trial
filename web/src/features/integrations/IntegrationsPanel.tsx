@@ -4,7 +4,7 @@ import { isAuthInterruption } from "../auth/authOutcome";
 import { api, type IntegrationStatus } from "../../api";
 import { TokenConnection } from "../../TokenConnection";
 import { ClaudeConnection } from "../auth/ClaudeConnection";
-import { useCodexConnection, type CodexConnectionAction } from "../auth/codexConnection";
+import { codexCredentialsSaved, useCodexConnection, type CodexConnectionAction } from "../auth/codexConnection";
 import { OpenAIConnection } from "../voice/OpenAIConnection";
 import { MattermostSettings } from "./MattermostSettings";
 import { IntegrationIconsProvider } from "./IntegrationIcons";
@@ -23,7 +23,7 @@ function CodexConnection({ status, onCodexAction, onChanged }: Props) {
   const codex = status.codex_connection;
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState("");
-  const credentialsSaved = codex.credentials_saved ?? (codex.state === "connected" || Boolean(codex.last_success_at));
+  const credentialsSaved = codexCredentialsSaved(codex);
   const { state, action, message } = useCodexConnection(codex);
   const label = codex.reason === "owner_recovering"
     ? "Restoring Codex connection"
