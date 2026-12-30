@@ -76,7 +76,7 @@ func TestSessionTitlePatchUsesOwnerWriteScopeAndKeepsRecap(t *testing.T) {
 				return
 			}
 			var value struct{ Session session.Record }
-			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || value.Session.Title != title ||
+			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || value.Session.Title != title || value.Session.DisplayTitle != title ||
 				value.Session.ViewRevision != 9 || value.Session.RecapSettingRevision != 2 ||
 				value.Session.RecapEnabled == nil || !*value.Session.RecapEnabled {
 				t.Fatalf("incorrect title acknowledgement: %s (%v)", response.Body, err)

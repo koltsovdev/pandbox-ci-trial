@@ -1,0 +1,11 @@
+{
+  "operation": {
+    "id": "operation-6f4",
+    "kind": "cancel",
+    "participant": "primary",
+    "state": "completed",
+    "target_turn_id": "turn-9a",
+    "requested_at": "2026-12-02T12:08:00Z",
+    "completed_at": "2026-12-02T12:09:00Z"
+  }
+}

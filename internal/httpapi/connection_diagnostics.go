@@ -3,6 +3,7 @@ package httpapi
 import (
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/integrations"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -95,20 +96,32 @@ func connectionEndpoint(path, method string) string {
 	}
 	return ""
 }
-func observeConnectionHTTP(logger *slog.Logger, w http.ResponseWriter, r *http.Request, next http.Handler) {
+func observeConnectionHTTP(logger *slog.Logger, w http.ResponseWriter, r *http.Request, next http.Handler, metrics feedopen.Sink) {
 	category := connectionEndpoint(r.URL.Path, r.Method)
-	if r.URL.Path != "/v1/workspace/stream" {
-		counted := &trafficResponse{ResponseWriter: w}
+	if metrics != nil || r.URL.Path != "/v1/workspace/stream" {
+		counted := &trafficResponse{ResponseWriter: w, measure: metrics != nil}
 		w = counted
 		started := time.Now()
 		defer func() {
+			end := time.Now()
+			status := counted.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			group := performanceGroup(r.URL.Path)
+			if metrics != nil {
+				first := counted.first
+				if first.IsZero() {
+					first = end
+				}
+				metrics.RecordHTTP(group, status, first.Sub(started), end.Sub(started), counted.bytes)
+			}
+			if group == "workspace" {
+				return
+			}
 			category := trafficCategory(r)
 			diagnostics.CountTraffic("http_traffic_stats", category+"_requests", 1)
 			diagnostics.CountTraffic("http_traffic_stats", category+"_bytes", counted.bytes)
-			status := counted.status
-			if status == 0 {
-				status = 200
-			}
 			class := "2xx"
 			if status >= 500 {
 				class = "5xx"
@@ -116,7 +129,9 @@ func observeConnectionHTTP(logger *slog.Logger, w http.ResponseWriter, r *http.R
 				class = "4xx"
 			}
 			diagnostics.CountTraffic("http_traffic_stats", category+"_"+class, 1)
-			diagnostics.MaximumTraffic("http_traffic_stats", category+"_max_ms", time.Since(started).Milliseconds())
+			if group != "events" && group != "execution" && group != "attach" {
+				diagnostics.MaximumTraffic("http_traffic_stats", category+"_max_ms", end.Sub(started).Milliseconds())
+			}
 		}()
 	}
 	if category == "" {

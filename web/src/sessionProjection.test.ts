@@ -26,17 +26,17 @@ it('keeps sidebar conversation metadata across REST updates and accepts new work
 
 it.each(["recap first", "rename first"])("keeps a confirmed rename and recap through stale workspace data: %s", order => {
   const initial = {
-    id: "one", status: "ready", view_revision: 10, recap_setting_revision: 2, recap_enabled: true,
+    id: "one", status: "ready", display_title: "API session", view_revision: 10, recap_setting_revision: 2, recap_enabled: true,
     session_mode: "pair", last_activity_at: "2026-11-20T10:00:00Z",
   } as Session;
-  const renamed = { ...initial, title: "New name", view_revision: 11, session_mode: undefined, last_activity_at: undefined };
+  const renamed = { ...initial, title: "New name", display_title: "New name", view_revision: 11, session_mode: undefined, last_activity_at: undefined };
   const disabled = { ...renamed, view_revision: 12, recap_setting_revision: 3, recap_enabled: false };
   const responses = order === "recap first" ? [disabled, renamed] : [renamed, disabled];
   const current = responses.reduce(mergeSessionMetadata, initial);
   expect(mergeSessionProjection(current, initial)).toBe(current);
   expect(mergeSessionProjection(current, renamed)).toBe(current);
   expect(current).toMatchObject({
-    title: "New name", recap_enabled: false, recap_setting_revision: 3, view_revision: 12,
+    title: "New name", display_title: "New name", recap_enabled: false, recap_setting_revision: 3, view_revision: 12,
     session_mode: "pair", last_activity_at: initial.last_activity_at,
   });
   const oldRecap = { ...initial, recap_enabled: true, recap_setting_revision: 2 };
@@ -44,10 +44,26 @@ it.each(["recap first", "rename first"])("keeps a confirmed rename and recap thr
 });
 
 it("keeps a newer title when an earlier recap acknowledgement follows the rename", () => {
-  const initial = { id: "one", status: "ready", title: "Old name", view_revision: 3, recap_setting_revision: 1 } as Session;
+  const initial = { id: "one", status: "ready", title: "Old name", display_title: "Old name", view_revision: 3, recap_setting_revision: 1 } as Session;
   const recap = { ...initial, recap_enabled: false, recap_setting_revision: 2, view_revision: 4 };
-  const renamed = { ...recap, title: "Latest name", view_revision: 5 };
+  const renamed = { ...recap, title: "Latest name", display_title: "Latest name", view_revision: 5 };
   expect(mergeSessionMetadata(mergeSessionMetadata(initial, renamed), recap)).toMatchObject({
-    title: "Latest name", recap_enabled: false, recap_setting_revision: 2, view_revision: 5,
+    title: "Latest name", display_title: "Latest name", recap_enabled: false, recap_setting_revision: 2, view_revision: 5,
   });
+});
+
+it.each(["REST first", "stream first"])("keeps a reverted title across coalesced updates: %s", order => {
+  const initial = {
+    id: "one", status: "ready", ready_for_work: true, title: "A", display_title: "A", view_revision: 10,
+    provisioning: { operation_id: "provision", revision: 5 },
+  } as Session;
+  const renamed = { ...initial, title: "B", display_title: "B", view_revision: 11 };
+  // The stream read the session only after the title changed back.
+  const reverted = { ...initial, view_revision: 12 };
+  for (const applyREST of [mergeSessionProjection, mergeSessionMetadata]) {
+    const current = order === "REST first"
+      ? mergeSessionProjection(applyREST(initial, renamed), reverted)
+      : applyREST(mergeSessionProjection(initial, reverted), renamed);
+    expect(current).toMatchObject({ title: "A", display_title: "A", view_revision: 12 });
+  }
 });

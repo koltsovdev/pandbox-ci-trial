@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/execution"
@@ -397,12 +398,14 @@ func TestQuietPartnerIdlesWhileTheOtherStartWaits(t *testing.T) {
 	session := h.snapshot().View(Primary).ConversationID
 	h.claudeTurnOpens(primary, session, "t1")
 	h.eventually("primary working", func() bool { return h.snapshot().View(Primary).State == AgentWorking })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(2)
+	h.tick(idleTimeout)
+	h.housekeep(1)
 	if h.idleEnding(Primary) {
 		t.Fatal("a working partner was stopped for inactivity")
 	}
 	h.claudeTurnCloses(primary, session, "t1")
+	h.eventually("turn ended", func() bool { return h.snapshot().View(Primary).State == AgentReady })
+	h.tick(idleTimeout)
 	h.eventually("primary idle", func() bool { return h.idleEnding(Primary) })
 	h.eventually("primary ended", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
 	for _, e := range h.eventsOf(EventConversationStatus) {
@@ -470,10 +473,8 @@ func TestLateIdleStopBesideAStartedPartnerIsNoIdleConversation(t *testing.T) {
 	h.eventually("peer waiting", func() bool { return h.storedParticipant(Peer).Wait != nil })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.slowCancels = true })
 	primary := h.executionOf(Primary)
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
+	h.tick(idleTimeout)
 	h.eventually("primary ending", func() bool { return h.idleEnding(Primary) })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 }) // the peer is not stopped once it runs
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.createRefusal, f.slowCancels = nil, false })
 	h.housekeep(1)
 	h.eventually("peer ready", func() bool { return h.snapshot().View(Peer).State == AgentReady })
@@ -588,10 +589,8 @@ func TestLateIdleStopBesideBackgroundWorkIsNoIdleConversation(t *testing.T) {
 	h.eventually("peer waiting", func() bool { return h.storedParticipant(Peer).Wait != nil })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.slowCancels = true })
 	primary := h.executionOf(Primary)
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
+	h.tick(idleTimeout)
 	h.eventually("primary ending", func() bool { return h.idleEnding(Primary) })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.createRefusal, f.slowCancels = nil, false })
 	h.housekeep(1)
 	h.eventually("peer ready", func() bool { return h.snapshot().View(Peer).State == AgentReady })
@@ -616,31 +615,31 @@ func TestLateIdleStopBesideBackgroundWorkIsNoIdleConversation(t *testing.T) {
 // have been accepted. A Stop the runner still runs then keeps owning that
 // start: the conversation is not stopped until it is resolved.
 func TestStopDuringShutdownKeepsAStartThatMayExist(t *testing.T) {
-	h := newSoloHarness(t, "claude")
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
-	h.housekeep(1)
-	h.eventually("idle", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 3600 })
-	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.lostCreateAcks = 1 })
-	h.onRunner(func(r *runner) {
-		running := r.ctx
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		r.ctx = ctx // the Manager shuts down while the Create runs
-		r.startAgent(Primary, true, AgentStarting, "resumed_for_input")
-		if err := r.requestStop(StatusStopped, "user"); err != nil {
-			t.Error(err)
-		}
-		r.ctx = running
-		if r.conv.Status == StatusStopped {
-			t.Error("stopped beside a start that may exist")
+	synctest.Test(t, func(t *testing.T) {
+		h := newSoloHarness(t, "claude")
+		h.tick(idleTimeout)
+		h.eventually("idle", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
+		h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.lostCreateAcks = 1 })
+		h.onRunner(func(r *runner) {
+			running := r.ctx
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			r.ctx = ctx // the Manager shuts down while the Create runs
+			r.startAgent(Primary, true, AgentStarting, "resumed_for_input")
+			if err := r.requestStop(StatusStopped, "user"); err != nil {
+				t.Error(err)
+			}
+			r.ctx = running
+			if r.conv.Status == StatusStopped {
+				t.Error("stopped beside a start that may exist")
+			}
+		})
+		// The next commands resolve it (the replay finds the execution), stop
+		// it, and only then the conversation. The housekeeping timer does it
+		// (the runner ends with the stop, so the test cannot drive it).
+		h.within(3*housekeepingPeriod, "stopped once resolved", func() bool { return h.stored().Status == StatusStopped })
+		if accepted := h.executions.order[len(h.executions.order)-1]; !h.ended(accepted) {
+			t.Fatalf("the accepted execution %s was left running", accepted)
 		}
 	})
-	// The next commands resolve it (the replay finds the execution), stop
-	// it, and only then the conversation. The housekeeping timer does it
-	// (the runner ends with the stop, so the test cannot drive it).
-	h.within(3*housekeepingPeriod, "stopped once resolved", func() bool { return h.stored().Status == StatusStopped })
-	if accepted := h.executions.order[len(h.executions.order)-1]; !h.ended(accepted) {
-		t.Fatalf("the accepted execution %s was left running", accepted)
-	}
 }
