@@ -6,6 +6,7 @@ import { MantineProvider } from '@mantine/core'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type EnvironmentProfile } from '../../api'
 import { EnvironmentProfiles } from './EnvironmentProfiles'
+import { loadedEnvironmentAction } from "./wizard.test-utils";
 
 vi.mock("../auth/AuthGate", () => ({useAuthControls:()=>({requestFresh:vi.fn()})}));
 beforeEach(()=>{vi.spyOn(api,"apiConnections").mockResolvedValue({api_connections:[]})});
@@ -40,7 +41,7 @@ it.each(['create', 'update'] as const)('a list started before %s cannot replace 
   }
   render(<MantineProvider><Parent /></MantineProvider>)
   await waitFor(() => expect(screen.getByTestId('selection')).toHaveTextContent(action === 'create' ? 'default:1' : 'profile-a:1'))
-  fireEvent.click(screen.getByRole('button', { name: action === 'create' ? '+ Create profile' : /^Edit$/ }))
+  await loadedEnvironmentAction(action === 'create' ? '+ Create profile' : `Edit profile ${original.name}`)
   fireEvent.change(screen.getByRole('textbox', { name: 'Profile name' }), { target: { value: saved.name } })
   let releaseStale!: (value: { profiles: EnvironmentProfile[], server_time: string }) => void
   list.mockImplementationOnce(() => new Promise(resolve => { releaseStale = resolve }))

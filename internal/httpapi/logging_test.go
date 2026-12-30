@@ -73,13 +73,13 @@ func TestRepositoryAttributionUsesAuthorizedCallerAndBoundedRoute(t *testing.T) 
 	repositoryAPI{client: repositories.NewService(client, nil), sessions: sessionAPI{service: service, auth: authAPI{service: identity}}}.register(mux)
 	handler := requestLogging(slog.New(slog.NewJSONHandler(&logs, nil)), mux)
 	for _, fixture := range []struct{ path, route, kind string }{
-		{"/v1/repositories/42", "repository_get", repositoryBrowser},
-		{"/v1/repositories/recent", "repository_recent", repositoryService},
+		{"/v1/repositories/42", "repository_get", authBrowser},
+		{"/v1/repositories/recent", "repository_recent", authService},
 	} {
 		logs.Reset()
 		request := httptest.NewRequest(http.MethodGet, fixture.path, nil)
 		request.Header.Set("User-Agent", "raw-agent-canary")
-		if fixture.kind == repositoryBrowser {
+		if fixture.kind == authBrowser {
 			request.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "raw-cookie-canary"})
 		} else {
 			request.Header.Set("Authorization", "Bearer raw-token-canary")
@@ -127,6 +127,50 @@ func TestRepositoryDiagnosticsKeepRequestIDAndRedactSecrets(t *testing.T) {
 	for _, field := range []string{`"repository_route":"repository_list"`, `"auth_kind":"unknown"`, `"operation":"search"`, `"has_search":true`, `"outcome":"transport_error"`} {
 		if !strings.Contains(output, field) {
 			t.Fatalf("logs lack %s: %s", field, output)
+		}
+	}
+}
+
+func TestPerformanceGroupsAndFirstWrite(t *testing.T) {
+	for path, want := range map[string]string{
+		"/v1/workspace/stream": "workspace", "/v1/terminals/PRIVATE/attach": "attach",
+		"/v1/conversations/PRIVATE/events": "events", "/v1/executions/PRIVATE/stream": "execution",
+		"/v1/conversations/PRIVATE/history":                   "history",
+		"/v1/conversations/PRIVATE/history/42/file":           "history",
+		"/v1/conversations/PRIVATE/history-preview":           "conversations",
+		"/v1/conversations/PRIVATE/questions":                 "questions",
+		"/v1/conversations/PRIVATE/questions/7/images/0":      "questions",
+		"/v1/conversations/PRIVATE/merge-requests":            "questions",
+		"/v1/conversations/PRIVATE/merge-requests/7/pipeline": "questions",
+		"/v1/sessions/PRIVATE/conversations":                  "conversations",
+		"/v1/sessions/PRIVATE/conversations/42":               "conversations",
+		"/v1/sessions/PRIVATE/conversations-extra":            "sessions",
+		"/v1/settings/sandbox-limits":                         "limits",
+		"/v1/settings/updates":                                "updates", "/api/v1/voice/transcriptions": "voice",
+		"/v1/repositories/PRIVATE": "repositories", "/v1/PRIVATE": "other",
+		"/assets/PRIVATE.js": "assets", "/workspace/sandboxes/PRIVATE": "page",
+	} {
+		if got := performanceGroup(path); got != want {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+	for _, method := range []string{"header", "body", "flush"} {
+		w := &trafficResponse{ResponseWriter: httptest.NewRecorder(), measure: true}
+		status := 200
+		switch method {
+		case "header":
+			status = 201
+			w.WriteHeader(status)
+		case "body":
+			_, _ = w.Write([]byte("data"))
+		case "flush":
+			w.Flush()
+		}
+		first := w.first
+		before := w.bytes
+		_, _ = w.Write([]byte("more"))
+		if first.IsZero() || first != w.first || w.status != status || w.bytes != before+4 {
+			t.Fatal(method, w)
 		}
 	}
 }

@@ -1,5 +1,7 @@
-import { buildHistoryRows, historySource, textField, type HistoryRow, type HistorySource } from "./rows";
+import { buildHistoryRows, historySource, isRestart, questionNumber, textField, toolDetails, type HistoryRow } from "./rows";
+import type { HistorySource } from "./messageFilterCategories";
 import { inheritedRoots } from "./historyAnchors";
+import { matchPendingSends, type PendingSend } from "./outbox";
 import type { HistoryAnchor, HistoryEvent, HistoryPageEdges } from "./types";
 
 export type FeedPost = HistoryRow & {
@@ -14,15 +16,58 @@ export type FeedPost = HistoryRow & {
   toolStatus?: "ended" | "reconnecting";
   connectionLostAt?: string;
   updatedAt?: string;
+  // The text Pandbox gave this process, when the row shows it.
+  instructions?: string;
+  // local: a send the history does not show yet (outbox.ts).
+  local?: LocalSend;
 };
+
+export type LocalSend = { send: PendingSend; retry: () => void; restore: () => void };
+
+type PendingRows = {
+  sends: readonly PendingSend[];
+  aliases: ReadonlyMap<string, string>;
+  retry: (localKey: string) => void;
+  restore: (localKey: string) => void;
+};
+
+// withPendingRows puts the client's pending sends after the stored rows, as
+// rows of the same list. A stored user.input that matches a pending send (by
+// its client_ref, or by the message ID of its 202) replaces it and takes its
+// render key, so the row stays where it is and is never shown twice.
+// Matching never uses the text: two sends of the same words are two rows.
+export function withPendingRows(rows: FeedPost[], events: readonly HistoryEvent[], conversationID: string,
+  pending: PendingRows, showInput: boolean): FeedPost[] {
+  const { waiting, aliases } = matchPendingSends(pending.sends, events, pending.aliases);
+  const prefix = `${conversationID}:message:`;
+  const merged = aliases.size ? rows.map(row => {
+    const alias = row.key.startsWith(prefix) ? aliases.get(row.key.slice(prefix.length)) : undefined;
+    return alias ? { ...row, key: alias } : row;
+  }) : rows;
+  if (!showInput || !waiting.length) return merged;
+  return [...merged, ...waiting.map((send): FeedPost => ({
+    key: send.localKey,
+    seq: Number.MAX_SAFE_INTEGER,
+    event: {
+      conversation_id: conversationID, seq: Number.MAX_SAFE_INTEGER, type: "user.input", at: send.at,
+      data: { to: "primary", text: send.text, client_ref: send.ref,
+        ...(send.attachments ? { attachments: send.attachments } : {}),
+        ...(send.messageID ? { message_id: send.messageID } : {}) },
+    },
+    updates: [], tools: [], thinking: [], replies: [],
+    local: { send, retry: () => pending.retry(send.localKey), restore: () => pending.restore(send.localKey) },
+  }))];
+}
 
 const processEnded = new Set(["exited", "idle", "unavailable", "restarting", "stopped"]);
 const terminalConversations = new Set(["failed", "stopped"]);
 const cancelOutcomes = new Set(["completed", "failed", "unknown", "noop"]);
 
-function isRenderable({ type, data, generation }: HistoryEvent) {
+function isRenderable(event: HistoryEvent) {
+  const { type, data } = event;
   switch (type) {
     case "user.input":
+    case "user.question":
     case "message":
     case "message.refused":
     case "sandbox.message":
@@ -34,6 +79,7 @@ function isRenderable({ type, data, generation }: HistoryEvent) {
     case "agent.notice":
     case "agent.output_gap":
     case "agent.file.export":
+    case "agent.messenger":
       return true;
     case "agent.reasoning":
     case "agent.text":
@@ -41,7 +87,7 @@ function isRenderable({ type, data, generation }: HistoryEvent) {
     case "agent.turn":
       return data?.phase !== "started";
     case "agent.process":
-      return (generation ?? 0) > 1;
+      return isRestart(event) || Boolean(textField(data, "instructions"));
     case "agent.status":
       return data?.state === "exited" || data?.state === "unavailable" ||
         data?.reason === "start_failed" || data?.reason === "agent_error";
@@ -114,8 +160,50 @@ function annotateRunningTools(events: HistoryEvent[], tools: Map<number, FeedPos
   }
 }
 
+// The card of a question stands for the calls that asked and closed it. A call
+// that was refused has no card, so it stays.
+function hideQuestionCalls(posts: Iterable<FeedPost>, roots: Map<number | string, FeedPost>) {
+  const questions = new Set<number>();
+  for (const { event } of posts) {
+    const question = event.type === "user.question" ? questionNumber(event.data) : undefined;
+    if (question !== undefined) questions.add(question);
+  }
+  if (!questions.size) return;
+  const shown = (post: FeedPost) => {
+    const { data } = toolDetails(post);
+    if (!/(?:^|\W|_)(?:ask_user|close_question|request_merge)$/.test(textField(data, "name") ?? "")) return false;
+    // TestTheFeedKnowsTheCallsOfItsCards keeps V1 to these phrases.
+    const number = /^(?:Question #(\d+) is (?:open|closed)\.|Merge request (?:!\d+ is )?#(\d+)(?:\.| is not watched))/.exec(textField(data, "output") ?? "")?.slice(1).find(Boolean);
+    return number !== undefined && questions.has(Number(number));
+  };
+  for (const [id, post] of roots) {
+    if (!post.anchored) {
+      if (post.event.type === "agent.tool" && shown(post)) roots.delete(id);
+      continue;
+    }
+    const tools = post.tools.filter(tool => !shown(tool));
+    if (tools.length === post.tools.length) continue;
+    post.tools = tools;
+    if (post.hideBody && !tools.length && !post.thinking.length && !post.replies.length && !post.outcome) roots.delete(id);
+  }
+}
+
+// A restart shows its instructions only when they differ from the last ones the
+// loaded history knows for the same role, or when it knows none.
+function showInstructions(rows: Iterable<FeedPost>) {
+  const known = new Map<HistoryEvent["role"], string>();
+  for (const post of rows) {
+    const { type, role, data } = post.event;
+    const text = type === "agent.process" ? textField(data, "instructions") : undefined;
+    if (!text) continue;
+    if (!isRestart(post.event) || known.get(role) !== text) post.instructions = text;
+    known.set(role, text);
+  }
+}
+
 export function projectFeed(events: HistoryEvent[], anchors: HistoryAnchor[] = [], pages: ReadonlyMap<number, HistoryPageEdges> = new Map()): FeedPost[] {
   const rows = new Map(buildHistoryRows(events).filter(row => isRenderable(row.event)).map(row => [row.event.seq, postFor(row)]));
+  showInstructions(rows.values());
   const references = new Map(anchors.map(anchor => [anchor.seq, anchor]));
   const tools = new Map<number, FeedPost>();
   const invocations = new Map<string, FeedPost>();
@@ -202,6 +290,7 @@ export function projectFeed(events: HistoryEvent[], anchors: HistoryAnchor[] = [
     roots.set(seq, post);
   }
   annotateRunningTools(events, tools);
+  hideQuestionCalls(rows.values(), roots);
   return Array.from(roots.values()).sort((a, b) => a.seq - b.seq);
 }
 

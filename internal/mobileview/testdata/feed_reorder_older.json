@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "floor": 0,
+  "through": 100,
+  "range": {
+    "from_seq": 1,
+    "through_seq": 60
+  },
+  "items": [
+    {
+      "id": "m:msg-20",
+      "origin_seq": 20,
+      "rev": 20,
+      "kind": "user_message",
+      "at": "2026-12-02T12:00:20Z",
+      "updated_at": "2026-12-02T12:00:20Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-20",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Deploy to staging",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:00:20Z"
+      },
+      "fallback_text": "Your message"
+    }
+  ]
+}

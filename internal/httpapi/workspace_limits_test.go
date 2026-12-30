@@ -128,6 +128,7 @@ func TestWorkspaceLimitsHTTPContract(t *testing.T) {
 		{appRuntime.ErrInvalidWorkspaceLimits, 400, "invalid_sandbox_limits"},
 		{appRuntime.ErrWorkspaceLimitConflict, 409, "revision_conflict"},
 		{appRuntime.ErrWorkspaceLimitsUnset, 409, "sandbox_limits_unset"},
+		{appRuntime.ErrWorkspaceLimitsAutomatic, 409, "sandbox_limits_automatic"},
 		{appRuntime.ErrWorkspaceCapacityUnknown, 503, "engine_capacity_unknown"},
 		{errors.New(private), 503, "sandbox_limits_unavailable"},
 	} {
