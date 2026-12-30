@@ -11,6 +11,8 @@ import (
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
+const deletionPreparationTimeout = 3 * time.Second
+
 func (c *Controller) advanceDelete(record Record) error {
 	force := record.Lifecycle.Delete != nil && record.Lifecycle.Delete.Force || record.Lifecycle.PendingDelete != nil && record.Lifecycle.PendingDelete.Force
 	if p := record.Lifecycle.ProjectPreparation; !force && p != nil && p.ExecutionID != "" && (p.State == "running" || p.State == "canceling") {
@@ -132,7 +134,7 @@ func (c *Controller) inspectBeforeDelete(record Record) error {
 		}
 	}
 	lifecycle := record.Lifecycle.Clone()
-	report, truncated := boundedCloseReport(report, 64<<10)
+	report, truncated := boundedCloseReport(report, closeReportLimit)
 	lifecycle.Delete.Report = report
 	lifecycle.Delete.ReportTruncated = truncated
 	if !report.Clean && !d.Force {
@@ -146,7 +148,7 @@ func (c *Controller) inspectBeforeDelete(record Record) error {
 func (c *Controller) rejectDelete(record Record, report CloseReport, reason string) error {
 	lifecycle := record.Lifecycle.Clone()
 	d := lifecycle.Delete
-	report, truncated := boundedCloseReport(report, 64<<10)
+	report, truncated := boundedCloseReport(report, closeReportLimit)
 	lifecycle.Delete.Report = report
 	lifecycle.Delete.ReportTruncated = truncated
 	lifecycle.Delete.Step = StepReopenAdmission
@@ -221,6 +223,27 @@ func (c *Controller) deleteResources(record Record) error {
 		// Pending means the stable resource does not exist. Because this
 		// session key is serialized, no older create call can still publish it.
 	}
+	if !d.RequestedAt.IsZero() && record.Status != StateDeleting {
+		// An explicit deletion retry may resume from StateFailed. Persist
+		// StateDeleting again before the runtime can report a process exit.
+		lifecycle := record.Lifecycle.Clone()
+		if result := lifecycle.LastDeleteResult; result != nil && result.OperationID == d.OperationID {
+			lifecycle.LastDeleteResult = nil
+		}
+		status := StateDeleting
+		return c.commitAndNotify(record, d.OperationID, LifecyclePatch{Status: &status, Lifecycle: immediate(lifecycle, c.now)})
+	}
+	if c.prepareDeletion != nil && !d.RequestedAt.IsZero() {
+		// Give the conversation engine a bounded chance to save the stop
+		// before a process exit can trigger a restart.
+		ctx, cancel := context.WithTimeout(c.ctx, deletionPreparationTimeout)
+		err := c.prepareDeletion(ctx, record.OwnerID, record.ID)
+		cancel()
+		if err != nil {
+			c.logger.Warn("continuing sandbox deletion without confirmed conversation stop", "session_id", diagnostics.ID(record.ID),
+				"operation_id", diagnostics.ID(d.OperationID), "error", err)
+		}
+	}
 	if record.ContainerID != "" {
 		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 		err := c.sandbox.Delete(ctx, workspaceIdentity(record))
@@ -263,29 +286,40 @@ func (c *Controller) failDelete(record Record, reason string, cause error) error
 	return err
 }
 
+// closeReportLimit bounds the JSON of a stored close report.
+const closeReportLimit = 64 << 10
+
+// BoundedCloseReport is a report bounded as a stored delete result is:
+// flags and counts are kept and lists shortened, so truncation never makes
+// a report clean.
+func BoundedCloseReport(report CloseReport) (CloseReport, bool) {
+	return boundedCloseReport(report, closeReportLimit)
+}
+
 func boundedCloseReport(report CloseReport, limit int) (CloseReport, bool) {
 	encoded, _ := json.Marshal(report)
-	if len(encoded) <= limit {
+	size := len(encoded)
+	if size <= limit {
 		return report, false
 	}
 	// Keep safety-relevant booleans/counts and a bounded prefix for operator
 	// diagnostics. Truncation can never turn a dirty report into clean.
-	for len(encoded) > limit {
-		switch {
-		case len(report.IgnoredFiles) > 0:
-			report.IgnoredFiles = report.IgnoredFiles[:len(report.IgnoredFiles)-1]
-		case len(report.UntrackedFiles) > 0:
-			report.UntrackedFiles = report.UntrackedFiles[:len(report.UntrackedFiles)-1]
-		case len(report.ModifiedFiles) > 0:
-			report.ModifiedFiles = report.ModifiedFiles[:len(report.ModifiedFiles)-1]
-		case len(report.LocalCommits) > 0:
-			report.LocalCommits = report.LocalCommits[:len(report.LocalCommits)-1]
-		case len(report.Stashes) > 0:
-			report.Stashes = report.Stashes[:len(report.Stashes)-1]
-		default:
+	// Entries leave from the end of each list, the lists in this order,
+	// until the JSON fits. The size is kept by subtraction, each entry
+	// encoded once: a report of many short names costs one pass.
+	for _, list := range []*[]string{&report.IgnoredFiles, &report.UntrackedFiles, &report.ModifiedFiles, &report.LocalCommits, &report.Stashes} {
+		for len(*list) > 0 && size > limit {
+			last := len(*list) - 1
+			entry, _ := json.Marshal((*list)[last])
+			size -= len(entry)
+			if last > 0 {
+				size-- // its comma
+			}
+			*list = (*list)[:last]
+		}
+		if size <= limit {
 			return report, true
 		}
-		encoded, _ = json.Marshal(report)
 	}
 	return report, true
 }

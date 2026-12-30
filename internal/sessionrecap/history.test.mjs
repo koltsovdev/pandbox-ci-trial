@@ -30,11 +30,11 @@ test('active bound tool work advances the idle clock without adding prompt text'
  assert.deepEqual(value.completed,[]);
 });
 test('only successful completed turns count; tools and reasoning never enter the prompt',()=>{
- const rows=[meta,event('user_message',{message:'Исправить вход'}),event('task_started'),event('exec_command_end',{output:'PRIVATE_TOOL_OUTPUT'}),event('agent_reasoning',{text:'PRIVATE_REASONING'}),event('agent_message',{message:'Исправлено, тесты не запускались'}),event('task_complete',{turn_id:'a'}),event('task_complete',{turn_id:'a'}),event('task_complete',{turn_id:'b',error:{message:'failed'}})];
+ const rows=[meta,event('user_message',{message:'Fix login'}),event('task_started'),event('exec_command_end',{output:'PRIVATE_TOOL_OUTPUT'}),event('agent_reasoning',{text:'PRIVATE_REASONING'}),event('agent_message',{message:'Fixed, tests not run'}),event('task_complete',{turn_id:'a'}),event('task_complete',{turn_id:'a'}),event('task_complete',{turn_id:'b',error:{message:'failed'}})];
  const value=parseHistory(lines(rows)+'{"partial":');
  assert.equal(value.completed.length,1);assert.equal(value.state,'unknown');
- assert.match(value.recent.at(-1).text,/тесты не запускались/);assert.doesNotMatch(JSON.stringify(value),/PRIVATE/);
- const active=parseHistory(lines([...rows,event('task_started'),event('user_message',{message:'Новая задача'})]));
+ assert.match(value.recent.at(-1).text,/tests not run/);assert.doesNotMatch(JSON.stringify(value),/PRIVATE/);
+ const active=parseHistory(lines([...rows,event('task_started'),event('user_message',{message:'New task'})]));
  assert.equal(active.state,'busy');assert.notEqual(active.last_input,value.last_input);
  assert.equal(parseHistory(lines([{...meta,payload:{id,source:{subagent:'parent'}}},...rows.slice(1)])).identity,undefined);
 });

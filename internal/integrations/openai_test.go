@@ -31,7 +31,8 @@ func TestOpenAIKeyIsStatusOnlyAndDisconnects(t *testing.T) {
 		t.Fatalf("status = %+v, %v", status, err)
 	}
 	encoded, _ := json.Marshal(status)
-	if strings.Contains(string(encoded), "sk-test-canary") || !strings.Contains(string(encoded), `"openai":true`) {
+	if strings.Contains(string(encoded), "sk-test-canary") || !strings.Contains(string(encoded), `"openai":true`) ||
+		!strings.Contains(string(encoded), `"voice_max_seconds":900`) {
 		t.Fatalf("status DTO = %s", encoded)
 	}
 	if err := service.Disconnect(context.Background(), "owner", "openai"); err != nil {
