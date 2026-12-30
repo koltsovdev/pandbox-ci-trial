@@ -1,0 +1,19 @@
+{
+  "body": {
+    "message": {
+      "accepted_at": "2026-12-02T12:02:00Z",
+      "attachments": [
+        {
+          "file": "screenshot.png"
+        }
+      ],
+      "delivery": "steer",
+      "id": "message-31c",
+      "revision": 1,
+      "state": "accepted",
+      "text": "Fix the failing test",
+      "to": "primary"
+    }
+  },
+  "status": 202
+}

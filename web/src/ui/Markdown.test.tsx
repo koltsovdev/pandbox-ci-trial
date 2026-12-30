@@ -28,10 +28,13 @@ it("highlights supported short code and keeps long or unknown code intact", asyn
     "```js", long.trimEnd(), "```", "",
     "```custom", "raw tokens", "```",
   ].join("\n");
+  // Keep module loading outside the deadline for applying the highlight.
+  await import("./markdownHighlight");
   const { container } = render(<Markdown text={text} />);
   await waitFor(() => expect(container.querySelector(".hljs-keyword")).toHaveTextContent("const"));
   const code = container.querySelectorAll("pre code");
   expect(code).toHaveLength(3);
+  expect(screen.queryByRole("button", { name: "Copy code" })).toBeNull();
   expect(code[1].textContent).toBe(long);
   expect(code[1]).not.toHaveClass("hljs");
   expect(code[2].textContent).toBe("raw tokens\n");

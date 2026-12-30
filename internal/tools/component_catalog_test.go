@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/environment"
@@ -20,11 +21,17 @@ type testVersionSnapshot struct {
 type demandCatalogFixture struct {
 	workerRepositoryStub
 	Repository
-	mu       sync.Mutex
-	registry MiseRegistryState
-	versions map[string]testVersionSnapshot
-	catalogs map[string]ComponentCatalog
-	requests int
+	mu                sync.Mutex
+	registry          MiseRegistryState
+	versions          map[string]testVersionSnapshot
+	catalogs          map[string]ComponentCatalog
+	requests          int
+	publishedKeys     []ComponentCatalogKey
+	listedPlatforms   []string
+	catalogRequests   map[ComponentCatalogKey][]CatalogRequest
+	failingRequestKey ComponentCatalogKey
+	failFirstPublish  bool
+	registryPublishes int
 }
 
 func testComponentCatalog(backend, latest string, versions []MiseVersion, now time.Time) ComponentCatalog {
@@ -35,11 +42,25 @@ func testComponentCatalog(backend, latest string, versions []MiseVersion, now ti
 	return ComponentCatalog{Revision: 1, Complete: true, Releases: releases, Latest: &ComponentLatest{Release: ComponentRelease{Version: latest, Backend: backend, SourceIdentity: backend + "@" + latest}, ObservedAt: now, ValidUntil: now.Add(time.Hour)}, Refresh: CatalogRefresh{Phase: CatalogIdle}}
 }
 func (r *demandCatalogFixture) MiseRegistry(context.Context) (MiseRegistryState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.registry, nil
 }
 func (r *demandCatalogFixture) PublishMiseRegistry(_ context.Context, entries []MiseRegistryEntry, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.registryPublishes++
+	if r.failFirstPublish && r.registryPublishes == 1 {
+		return errors.New("registry publish failed")
+	}
 	r.registry = MiseRegistryState{Entries: entries, CheckedAt: now}
 	return nil
+}
+func (r *demandCatalogFixture) ListPublishedComponentCatalogKeys(_ context.Context, platform string, _ time.Time) ([]ComponentCatalogKey, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.listedPlatforms = append(r.listedPlatforms, platform)
+	return r.publishedKeys, nil
 }
 func (r *demandCatalogFixture) ReadComponentCatalog(_ context.Context, key ComponentCatalogKey) (ComponentCatalog, error) {
 	r.mu.Lock()
@@ -58,6 +79,12 @@ func (r *demandCatalogFixture) RequestComponentCatalog(_ context.Context, key Co
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requests++
+	if r.catalogRequests != nil {
+		r.catalogRequests[key] = append(r.catalogRequests[key], request)
+	}
+	if key == r.failingRequestKey {
+		return ComponentCatalog{}, errors.New("catalog request failed")
+	}
 	if r.catalogs == nil {
 		r.catalogs = map[string]ComponentCatalog{}
 	}
@@ -70,6 +97,74 @@ func (r *demandCatalogFixture) RequestComponentCatalog(_ context.Context, key Co
 }
 func (r *demandCatalogFixture) ListDesiredEnvironmentProfiles(context.Context) ([]environment.Profile, error) {
 	return nil, nil
+}
+
+func TestPreparationSupervisorRefreshesPublishedCatalogsOnceOnStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		config := ServiceConfig{Platform: "linux/amd64"}
+		codex := config.ComponentKey("tools", "codex")
+		failing := config.ComponentKey("tools", "python")
+		healthy := config.ComponentKey("services", "mongo")
+		otherSource := config.ComponentKey("tools", "go")
+		otherSource.Source = "old-mise"
+		otherPlatform := config.ComponentKey("tools", "ruby")
+		otherPlatform.Platform = "linux/arm64"
+		repo := &demandCatalogFixture{
+			publishedKeys:     []ComponentCatalogKey{codex, otherSource, failing, otherPlatform, healthy},
+			catalogRequests:   make(map[ComponentCatalogKey][]CatalogRequest),
+			failingRequestKey: failing,
+			failFirstPublish:  true,
+		}
+		w := &Worker{repository: repo, now: time.Now, config: WorkerConfig{
+			Service: config, Mise: fixedMiseInput{}, PollEvery: time.Second, RefreshEvery: time.Minute,
+		}}
+		startup := time.Now().UTC().Truncate(time.Millisecond)
+		inspect := func(check func()) {
+			synctest.Wait()
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			check()
+		}
+		go w.runPreparationSupervisor(ctx)
+		inspect(func() {
+			if repo.registryPublishes != 1 || len(repo.listedPlatforms) != 0 || repo.requests != 0 {
+				t.Fatalf("failed registry publish ran discovery: publishes=%d, lists=%v, requests=%d", repo.registryPublishes, repo.listedPlatforms, repo.requests)
+			}
+		})
+
+		time.Sleep(10 * time.Second)
+		inspect(func() {
+			if len(repo.listedPlatforms) != 1 || repo.listedPlatforms[0] != config.Platform {
+				t.Fatalf("catalog list platforms = %v", repo.listedPlatforms)
+			}
+			for _, key := range []ComponentCatalogKey{codex, failing, healthy} {
+				got := repo.catalogRequests[key]
+				if len(got) != 1 || got[0].Action != "ensure" || !got[0].RefreshBefore.Equal(startup) {
+					t.Fatalf("startup requests for %s = %+v, want cutoff %s", key.ID, got, startup)
+				}
+			}
+			if len(repo.catalogRequests[otherSource]) != 0 || len(repo.catalogRequests[otherPlatform]) != 0 {
+				t.Fatalf("unexpected requests outside the configured source and platform: %+v", repo.catalogRequests)
+			}
+		})
+
+		time.Sleep(10 * time.Second)
+		inspect(func() {
+			if repo.registryPublishes != 2 || len(repo.catalogRequests[failing]) != 1 {
+				t.Fatal("a single catalog error retried the registry pass")
+			}
+		})
+
+		time.Sleep(50 * time.Second)
+		inspect(func() {
+			got := repo.catalogRequests[codex]
+			if repo.registryPublishes != 3 || len(repo.listedPlatforms) != 1 || len(got) != 2 || !got[1].RefreshBefore.IsZero() {
+				t.Fatalf("scheduled refresh retained startup state: publishes=%d, lists=%v, requests=%+v", repo.registryPublishes, repo.listedPlatforms, got)
+			}
+		})
+	})
 }
 
 func TestComponentCatalogReadsNeverRequestDiscoveryAndPreserveFailureData(t *testing.T) {

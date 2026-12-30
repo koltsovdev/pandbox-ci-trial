@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "feed_unavailable",
+    "message": "The conversation feed is temporarily unavailable."
+  }
+}

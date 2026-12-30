@@ -53,7 +53,28 @@ type HistoryRepository interface {
 	ConversationHistoryWindow(ctx context.Context, id string, query HistoryQuery) (HistoryWindow, error)
 }
 
+// HistoryObservation describes only the returned window. Continuation is
+// derived from bounded anchor placement, not a stored conversation marker.
+type HistoryObservation struct {
+	SessionID                          string
+	FirstSeq, LastSeq, ContinuationSeq uint64
+	ContinuationKind                   string
+}
+
+// add records one served event: the page's seq range and its newest
+// continuation placement.
+func (o *HistoryObservation) add(seq uint64, placement anchorplacement.HistoryPlacement) {
+	if o.FirstSeq == 0 || seq < o.FirstSeq {
+		o.FirstSeq = seq
+	}
+	o.LastSeq = max(o.LastSeq, seq)
+	if placement.Part == anchorplacement.Continuation && seq > o.ContinuationSeq {
+		o.ContinuationSeq, o.ContinuationKind = seq, string(placement.ChildPart)
+	}
+}
+
 type HistoryPage struct {
+	Observation      HistoryObservation                  `json:"-"`
 	Events           []json.RawMessage                   `json:"events"`
 	Anchors          []anchorplacement.Reference[Role]   `json:"anchors"`
 	AnchorEdges      []anchorplacement.HistoryEdge[Role] `json:"anchor_edges,omitempty"`
@@ -93,7 +114,8 @@ func (s *Service) History(ctx context.Context, ownerID, id string, query History
 	if !query.valid() {
 		return HistoryPage{}, ErrInvalidInput
 	}
-	if _, err := s.repository.HistorySession(ctx, ownerID, id); err != nil {
+	sessionID, err := s.repository.HistorySession(ctx, ownerID, id)
+	if err != nil {
 		return HistoryPage{}, err
 	}
 	query.Limit = HistoryPageLimit
@@ -102,7 +124,11 @@ func (s *Service) History(ctx context.Context, ownerID, id string, query History
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	return historyPage(window, query)
+	page, err := historyPage(window, query)
+	if err == nil {
+		page.Observation.SessionID = sessionID
+	}
+	return page, err
 }
 
 func historyPage(window HistoryWindow, query HistoryQuery) (HistoryPage, error) {
@@ -162,6 +188,7 @@ func historyPage(window HistoryWindow, query HistoryQuery) (HistoryPage, error) 
 			break
 		}
 		page.Events = append(page.Events, raw)
+		page.Observation.add(event.Seq, position.Placement)
 		if event.Seq > endSeq {
 			endSeq, page.AnchorEdges = event.Seq, position.Outgoing
 		}

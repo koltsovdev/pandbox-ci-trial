@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"time"
 
@@ -19,7 +20,7 @@ const (
 	// The upload has its own read deadline instead of the Manager's 30-second
 	// ReadTimeout. net/http clears it once the body is consumed, so a client
 	// disconnect while OpenAI answers still cancels the request context.
-	voiceUploadTimeout = 2 * time.Minute
+	voiceUploadTimeout = 5 * time.Minute
 )
 
 // Base media types accepted from the browser and the extension OpenAI uses
@@ -34,13 +35,25 @@ var voiceAudioTypes = map[string]string{
 // readVoiceUpload accepts exactly one "audio" part, bounded before parsing
 // and read into memory without temporary files.
 func readVoiceUpload(w http.ResponseWriter, r *http.Request) (openai.Audio, *apiFailure) {
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(voiceUploadTimeout))
+	if r.ContentLength > maxVoiceRequestBytes {
+		return openai.Audio{}, errAudioTooLarge
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxVoiceRequestBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
 		return openai.Audio{}, errOneAudioPart
 	}
-	audio, failure := readAudioPart(reader)
+	// A context deadline alone does not interrupt a blocked body read.
+	var expiry time.Time
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		expiry, _ = r.Context().Deadline()
+		if !expiry.IsZero() && time.Until(expiry) < 30*time.Second {
+			if err := http.NewResponseController(w).SetReadDeadline(expiry); err != nil {
+				return openai.Audio{}, errVoiceUnavailable
+			}
+		}
+	}
+	audio, failure := readAudioPart(w, reader, expiry)
 	if failure == nil {
 		failure = requireNoMoreParts(reader)
 	}
@@ -50,7 +63,7 @@ func readVoiceUpload(w http.ResponseWriter, r *http.Request) (openai.Audio, *api
 	return audio, failure
 }
 
-func readAudioPart(reader *multipart.Reader) (openai.Audio, *apiFailure) {
+func readAudioPart(w http.ResponseWriter, reader *multipart.Reader, expiry time.Time) (openai.Audio, *apiFailure) {
 	part, err := reader.NextPart()
 	if err != nil {
 		return openai.Audio{}, uploadFailure(err, errOneAudioPart)
@@ -58,6 +71,14 @@ func readAudioPart(reader *multipart.Reader) (openai.Audio, *apiFailure) {
 	audio, failure := audioHeader(part)
 	if failure != nil {
 		return audio, failure
+	}
+	// Keep the ordinary deadline until a valid part header has been read.
+	deadline := time.Now().Add(voiceUploadTimeout)
+	if !expiry.IsZero() && expiry.Before(deadline) {
+		deadline = expiry
+	}
+	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil {
+		return audio, errVoiceUnavailable
 	}
 	audio.Data, err = io.ReadAll(io.LimitReader(part, openai.MaxAudioBytes+1))
 	if err != nil {
@@ -98,6 +119,10 @@ func uploadFailure(err error, fallback *apiFailure) *apiFailure {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		return errAudioTooLarge
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return errVoiceUploadTimeout
 	}
 	return fallback
 }
