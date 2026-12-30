@@ -28,7 +28,7 @@ func TestSessionRecapFencesAndTerminalRebinding(t *testing.T) {
 		t.Fatal(outcome, err)
 	}
 	sandbox = saved
-	value := &recap.Record{Summary: "Исправляем вход.", ThreadID: "private-thread", SourceExecutionID: "private-execution",
+	value := &recap.Record{Summary: "Fixing login.", ThreadID: "private-thread", SourceExecutionID: "private-execution",
 		UpdatedAt: now, CadenceBucket: 1, IdleEvent: "private-event", Cadence: &recap.Cadence{LastCompleted: "private-marker", Count: 4}}
 	if ok, err := store.SaveSessionRecap(ctx, sandbox, nil, value); !ok || err != nil {
 		t.Fatal(ok, err)
@@ -69,6 +69,7 @@ func TestSessionRecapFencesAndTerminalRebinding(t *testing.T) {
 	}
 	metadata := *tab.Agent
 	metadata.Revision++
+	metadata.BindingState, metadata.ObserverState, metadata.ObservedAt = "bound", "available", &now
 	if ok, err := store.UpdateTerminalAgent(ctx, tab.ID, tab.State, tab.Generation, tab.RuntimeIncarnation, metadata); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
@@ -79,12 +80,17 @@ func TestSessionRecapFencesAndTerminalRebinding(t *testing.T) {
 	}
 	metadata.Binding = "thread-2"
 	metadata.Revision++
+	later := now.Add(time.Second)
+	metadata.ObservedAt = &later
 	if ok, err := store.UpdateTerminalAgent(ctx, tab.ID, tab.State, tab.Generation, tab.RuntimeIncarnation, metadata); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	current, err = store.TerminalByID(ctx, tab.ID)
 	if err != nil || current.Recap != nil || current.RecapRevision != 2 {
 		t.Fatal("new conversation retained old recap", err)
+	}
+	if current.FirstAgentBoundAt == nil || !current.FirstAgentBoundAt.Equal(now) {
+		t.Fatal("later bindings changed the first confirmed launch time", current.FirstAgentBoundAt)
 	}
 	if ok, err := store.SaveSessionRecap(ctx, sandbox, &tab, value); ok || err != nil {
 		t.Fatal("old binding overwrote new conversation", ok, err)

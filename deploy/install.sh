@@ -99,7 +99,6 @@ valid_public_url() {
 	[ -z "$url_port" ] || valid_port "$url_port"
 }
 atomic_write() { local destination=$1 mode=$2 temporary; temporary=$(mktemp "${destination}.tmp.XXXXXX") || return; if ! cat >"$temporary" || ! chmod "$mode" "$temporary" || ! mv -f "$temporary" "$destination"; then rm -f "$temporary"; return 1; fi; }
-atomic_write_owned() { destination=$1; mode=$2; owner=$3; temporary=$(mktemp "${destination}.tmp.XXXXXX"); cat >"$temporary"; host_chown "$owner" "$temporary"; host_chmod_owned "$mode" "$temporary"; mv -f "$temporary" "$destination"; }
 # JSON is authoritative; env is a derived compatibility-free shell projection.
 write_manifest_env() {
  jq -r 'to_entries[] | "\(.key|ascii_upcase)=\(.value|tostring)"' "$MANIFEST_JSON" | atomic_write "$MANIFEST_ENV" 0600
@@ -159,7 +158,7 @@ if [ -n "$CONFIG_FILE" ]; then
 	# Accept the old canonical fields on a repeat invocation. They do not
 	# supply runtime settings or influence a new installation.
 	jq -e '(has("workspace_build_cache")|not) or (.workspace_build_cache == "")' "$CONFIG_FILE" >/dev/null ||
-		fail "workspace_build_cache is retired; local BuildKit cache is used and only the previous empty value is accepted"
+		fail "workspace_build_cache is retired; only the previous empty value is accepted"
 	jq -e '(has("execution_output_storage_limit_bytes")|not) or (.execution_output_storage_limit_bytes == 1073741824)' "$CONFIG_FILE" >/dev/null ||
 		fail "execution_output_storage_limit_bytes is retired from installation config; only the previous 1 GiB default is accepted"
 	jq -e 'has("tls_mode")|not' "$CONFIG_FILE" >/dev/null || jq -e '.tls_mode == "edge" or .tls_mode == "managed"' "$CONFIG_FILE" >/dev/null || fail "tls_mode must be edge or managed"
@@ -252,8 +251,11 @@ cleanup_docker() {
 docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required"
 docker buildx version >/dev/null 2>&1 || fail "Docker Buildx is required"
 docker info >/dev/null 2>&1 || fail "the local Docker Engine is unavailable"
+pool_overlay=
 if [ "$INSTALL_HOST" = Darwin ]; then
  docker info --format '{{.OperatingSystem}}' | grep -F 'Docker Desktop' >/dev/null || fail "the selected Engine must be local Docker Desktop"
+ pool_overlay=$(python3 -B "$ROOT_DIR/deploy/desktop_cpu.py") || fail "could not read physical Mac CPU count"
+ [ -n "$pool_overlay" ] || fail "missing physical Mac CPU count"
 fi
 engine_host=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)
 case $engine_host in unix://*) ;; *) fail "installer supports only a local rootful Docker Engine";; esac
@@ -377,9 +379,30 @@ exec 9>"$STATE_DIR/install.lock"
 host_lock "$LOCK_FD" || fail "another installer is already using $STATE_DIR"
 # Keep the new public state fresh until the exact authenticated inputs commit.
 if [ -z "$PUBLIC_RELEASE_DIR" ]; then INSTALL_STATE_OWNED=1; fi
+pool_file=
+# Between the stop for a slice change and its preparation, any refusal or
+# interruption starts again exactly the services that ran before the stop,
+# as the same containers. A slice unit already changed keeps its new limits.
+slice_owners=
+slice_window=0
+restore_slice_owners() {
+ local owner service
+ [ "$slice_window" = 1 ] || return 0
+ slice_window=0
+ for owner in $slice_owners; do
+  service=${owner%%:*}
+  if cleanup_docker start "${owner#*:}" >/dev/null 2>&1; then
+   printf '%s: started %s again as it ran before; the sandbox slice may already have its new limits\n' "$PROGRAM" "$service" >&2
+  else
+   printf '%s: %s did not start again; repeat this same apply command after Docker recovers\n' "$PROGRAM" "$service" >&2
+  fi
+ done
+}
 finish_install() {
  result=$?
  trap - EXIT
+ restore_slice_owners
+ if [ -n "${pool_file:-}" ]; then rm -f -- "$pool_file"; fi
  if [ "$result" -ne 0 ] && [ "$INSTALL_FAILURE_RECORDED" = 0 ]; then INSTALL_REASON_CODE=${INSTALL_REASON_CODE:-${CURRENT_STAGE}_operation_failed}; record_install_status failed "command failed during $CURRENT_STAGE (exit $result)" || true; fi
  if command -v cleanup_source >/dev/null 2>&1; then cleanup_source; fi
  exit "$result"
@@ -391,6 +414,7 @@ interrupt_install() {
  INSTALL_FAILURE_RECORDED=1
  INSTALL_REASON_CODE=installation_interrupted
  record_install_status interrupted "installation interrupted"
+ restore_slice_owners
  if command -v stop_source_build >/dev/null 2>&1; then stop_source_build; fi
  exit 130
 }
@@ -414,10 +438,7 @@ elif [ -f "$STATE_DIR/public/config.json" ]; then
 fi
 mkdir -p "$STATE_DIR/worker" "$STATE_DIR/worker/buildx" "$STATE_DIR/worker/cache" "$STATE_DIR/worker/tmp" "$STATE_DIR/worker/docker-config" "$STATE_DIR/secrets" "$STATE_DIR/diagnostics"
 if [ "$PRIVATE_GATEWAY" -eq 1 ]; then mkdir -p "$STATE_DIR/caddy"; chmod 0750 "$STATE_DIR/caddy"; fi
-[ ! -L "$STATE_DIR/diagnostics" ] || fail "diagnostics state must not be a symlink"
-host_chown 65532:65532 "$STATE_DIR/diagnostics"
-host_chmod_owned 0700 "$STATE_DIR/diagnostics"
-if [ ! -e "$STATE_DIR/diagnostics/lease" ]; then printf '' | atomic_write_owned "$STATE_DIR/diagnostics/lease" 0600 65532:65532; fi
+host_prepare_diagnostics "$STATE_DIR/diagnostics"
 chmod 0750 "$STATE_DIR" "$STATE_DIR/worker" "$STATE_DIR/secrets"
 chmod 0700 "$STATE_DIR/worker/buildx" "$STATE_DIR/worker/cache" "$STATE_DIR/worker/tmp"
 if [ -f "$MANIFEST_JSON" ]; then
@@ -587,6 +608,13 @@ export PANDBOX_PORT="$PORT" PANDBOX_BIND_ADDRESS=127.0.0.1
 [ -z "$PANDBOX_CONFIG_BIND" ] || PANDBOX_BIND_ADDRESS=$PANDBOX_CONFIG_BIND
 export PANDBOX_TOOL_PLATFORM="$TOOL_PLATFORM" PANDBOX_PUBLIC_ORIGIN="$URL"
 compose() { docker compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" --profile managed-mongo --profile managed-proxy "$@" </dev/null; }
+# A diagnostic is optional: it never calls fail, so it cannot replace the
+# failure being reported, and it is skipped near the work deadline.
+optional_compose() {
+ local remaining=$((INSTALL_WORK_DEADLINE - $(date +%s) - 5))
+ [ "$remaining" -ge 5 ] || return 0
+ command "$TIMEOUT_BIN" --signal=TERM --kill-after=2s "$((remaining < 30 ? remaining : 30))s" docker --context "$PINNED_DOCKER_CONTEXT" compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" --profile managed-mongo --profile managed-proxy "$@" </dev/null || true
+}
 bounded_compose_exec() { remaining=$((INSTALL_WORK_DEADLINE - $(date +%s))); [ "$remaining" -gt 0 ] || fail "installation work deadline expired"; command "$TIMEOUT_BIN" --signal=TERM --kill-after=15s "$((remaining < 660 ? remaining : 660))s" docker --context "$PINNED_DOCKER_CONTEXT" compose --env-file /dev/null --project-name "$PROJECT_NAME" --file "$COMPOSE_FILE" exec -T --interactive=false "$@" </dev/null; }
 PANDBOX_DEPLOYMENT_OWNER="$PROJECT_NAME"
 PANDBOX_INSTALL_ATTEMPT="$INSTALL_ATTEMPT_ID"
@@ -594,27 +622,85 @@ export PANDBOX_INSTALL_ATTEMPT
 export PANDBOX_DEPLOYMENT_OWNER
 compose config >/dev/null
 
-# Pull the preparation daemon before stopping the existing release.
-set_stage prepare_builder
-builder_image=$(python3 -B "$ROOT_DIR/deploy/release.py" buildkit-image) || fail "invalid pinned BuildKit image"
-remaining=$((INSTALL_WORK_DEADLINE - $(date +%s)))
-[ "$remaining" -gt 0 ] || fail "installation work deadline expired before BuildKit preparation"
-if ! docker image inspect "$builder_image" --format '{{.Id}}' >/dev/null 2>&1; then
- command "$TIMEOUT_BIN" --signal=TERM --kill-after=1s "$((remaining < 60 ? remaining : 60))s" docker pull --platform "$TOOL_PLATFORM" "$builder_image" >/dev/null || fail "could not prefetch the pinned BuildKit image"
-fi
-builder_platform=$(docker image inspect "$builder_image" --format '{{.Os}}/{{.Architecture}}') || fail "cannot confirm the pinned BuildKit image"
-[ "$builder_platform" = "$TOOL_PLATFORM" ] || fail "pinned BuildKit image platform does not match the selected Engine"
-
 # Quiesce both durable mutation owners before dependency replacement.
 set_stage quiesce
 if [ -f "$STATE_DIR/applied-release.json" ]; then
  [ "$(jq -r '.docker_context' "$STATE_DIR/applied-release.json")" = "$PINNED_DOCKER_CONTEXT" ] && [ "$(jq -r '.engine_id' "$STATE_DIR/applied-release.json")" = "$(docker info --format '{{.ID}}')" ] || fail "state belongs to another Docker context/Engine"
 fi
+# A local systemd Engine runs sandboxes in this installation's slice. Only
+# that case depends on the running Manager below; cgroupfs, an Engine without
+# systemd and Docker Desktop keep the ordinary repair path.
+engine_info=
+slice_used=false
+# Every slice step shares the remaining work budget. systemd_pool.py bounds
+# its own systemctl calls by --seconds on its monotonic clock; the outer
+# timeout, with room for its kill, ends before the work deadline, so the
+# cleanup reserve stays for restoring the previous services. A spent budget
+# returns 124, as timeout(1) does, and only the caller records the reason:
+# fail inside a command substitution would not reach the parent shell.
+SLICE_KILL_SECONDS=3
+# A slice change on a repeated install needs the stop of both services (20 s
+# and its check) and then the preparation with its activation reserve.
+SLICE_STOP_SECONDS=25
+SLICE_PREPARE_SECONDS=20
+slice_cli() {
+ local seconds=$((INSTALL_WORK_DEADLINE - $(date +%s) - SLICE_KILL_SECONDS))
+ [ "$seconds" -gt 0 ] || { printf '%s: installation work deadline reached before the sandbox slice step\n' "$PROGRAM" >&2; return 124; }
+ printf '%s' "$engine_info" | command "$TIMEOUT_BIN" --signal=TERM --kill-after=2s "${seconds}s" python3 -I "$ROOT_DIR/deploy/systemd_pool.py" --seconds "$seconds" "$@"
+}
+slice_failed() {
+ [ "$1" -ne 124 ] || INSTALL_REASON_CODE=installation_deadline_exceeded
+ shift
+ fail "$*"
+}
+if [ "$INSTALL_HOST" = Linux ]; then
+ engine_info=$(docker info --format '{{json .}}') || fail "the local Docker Engine is unavailable"
+ printf '%s' "$engine_info" | jq -e --arg engine "$SELECTED_ENGINE_ID" '.ID == $engine' >/dev/null || { INSTALL_REASON_CODE=local_engine_mismatch; fail "the selected Docker Engine changed"; }
+ slice_used=$(printf '%s' "$engine_info" | python3 -I "$ROOT_DIR/deploy/systemd_pool.py" --applies) || fail "cannot confirm the systemd sandbox slice"
+fi
+# On a repeated install the running Manager confirms its installation ID and
+# the slice is checked, without changes, before anything stops. The services
+# that run are remembered by container ID, so a refusal after the stop starts
+# exactly them again. Owners that run, restart or pause without a confirmed
+# ID are not stopped. A fresh installation prepares the slice once it has ID.
+slice_id=
+if [ "$slice_used" = true ] && [ "$EXISTING_MANIFEST" -eq 1 ]; then
+ manager_running=0
+ for service in pandbox tool-worker; do
+  owner_id=$(compose ps -a -q "$service") || fail "cannot observe $service before the stop; nothing was stopped"
+  [ -n "$owner_id" ] || continue
+  case $owner_id in *[!A-Za-z0-9]*) fail "cannot observe one $service container before the stop; nothing was stopped";; esac
+  owner_state=$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.State.Paused}}' "$owner_id") || fail "cannot observe $service before the stop; nothing was stopped"
+  case $owner_state in
+   'true false false') slice_owners="$slice_owners $service:$owner_id"; [ "$service" = tool-worker ] || manager_running=1;;
+   'false false false') ;;
+   *) fail "$service is restarting or paused, so the installation ID cannot be confirmed; nothing was stopped";;
+  esac
+ done
+ if [ "$manager_running" -eq 1 ]; then
+  running_status=$(compose exec -T --interactive=false pandbox /app/pandbox auth bootstrap-status --output json) || fail "the running Manager did not confirm the installation ID; nothing was stopped"
+  slice_id=$(printf '%s' "$running_status" | jq -er '.installation_id | select(type == "string" and test("^[a-f0-9]{32}$"))') || fail "the running Manager did not confirm the installation ID; nothing was stopped"
+  [ -z "$INSTALLATION_ID" ] || [ "$INSTALLATION_ID" = "$slice_id" ] || fail "the running Manager belongs to another installation; nothing was stopped"
+ elif [ -n "$slice_owners" ]; then
+  fail "the tool worker runs without a Manager that confirms the installation ID; nothing was stopped"
+ fi
+ if [ -n "$slice_id" ]; then
+  slice_cli --check "$slice_id" >/dev/null || slice_failed $? "cannot confirm the systemd sandbox slice; nothing was stopped"
+  [ $((INSTALL_WORK_DEADLINE - $(date +%s))) -ge $((SLICE_STOP_SECONDS + SLICE_PREPARE_SECONDS + SLICE_KILL_SECONDS)) ] || { INSTALL_REASON_CODE=installation_deadline_exceeded; fail "too little installation time remains to stop the services and prepare the sandbox slice; nothing was stopped"; }
+ fi
+fi
+[ -z "$slice_id" ] || slice_window=1
 compose --profile tools stop --timeout 20 pandbox tool-worker || fail "could not stop installation mutation owners"
 for service in pandbox tool-worker; do
  old_id=$(compose ps -a -q "$service")
  [ -z "$old_id" ] || [ "$(docker inspect --format '{{.State.Running}}' "$old_id")" = false ] || fail "mutation owner remains running"
 done
+# A room can start between the check and the stop, so the decision is taken
+# again now, with the write and activation, before any dependency changes.
+if [ -n "$slice_id" ]; then
+ pool_overlay=$(slice_cli "$slice_id") || slice_failed $? "cannot prepare the systemd sandbox slice after the stop"
+ slice_window=0
+fi
 if [ "$PRIVATE_GATEWAY" -eq 1 ] && [ "$HTTPS_MODE" = edge ]; then
  # Stop only this installation's previously managed ingress, when switching
  # to an existing edge. Never touch the legacy project's ingress or ports.
@@ -642,13 +728,11 @@ machine_run() {
  fi
  return "$result"
 }
-progress "verifying local artifact build/load and manager Engine access"
-set_stage local_artifact_verification
-local_probe=$(machine_run tool-worker local-artifact verify) || { INSTALL_REASON_CODE=local_artifact_verification_failed; fail "worker local build/load failed; inspect the preceding bounded provider error"; }
-probe_image=$(printf '%s' "$local_probe" | jq -er '.local_image.image_id | select(test("^sha256:[0-9a-f]{64}$"))') || fail "local artifact canary returned no exact image identity"
-[ "$(printf '%s' "$local_probe" | jq -r .local_image.engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$local_probe" | jq -r .local_image.platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "worker artifact does not belong to the selected Engine/platform"; }
-proxy_probe=$(machine_run -e DOCKER_HOST=tcp://docker-proxy:2375 -e "PANDBOX_LOCAL_IMAGE=$probe_image" -e "PANDBOX_LOCAL_ENGINE_ID=$SELECTED_ENGINE_ID" tool-worker local-artifact inspect) || { INSTALL_REASON_CODE=local_artifact_unavailable; fail "manager proxy cannot inspect the worker's exact local image"; }
-[ "$(printf '%s' "$proxy_probe" | jq -r .local_image.engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$proxy_probe" | jq -r .local_image.image_id)" = "$probe_image" ] && [ "$(printf '%s' "$proxy_probe" | jq -r .local_image.platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager proxy reports another local Engine/image/platform"; }
+progress "checking the worker's Docker Engine and sandbox base"
+set_stage worker_runtime_identity
+worker_engine=$(machine_run --entrypoint docker tool-worker info --format '{{.ID}}') || fail "worker Docker Engine unavailable"
+worker_base=$(machine_run --entrypoint docker tool-worker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$BASE_IMAGE_ID") || fail "worker sandbox base unavailable"
+[ "$worker_engine" = "$SELECTED_ENGINE_ID" ] && [ "$worker_base" = "$BASE_IMAGE_ID $TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "worker reports another Engine or sandbox base"; }
 set_stage owner_bootstrap
 status=$(machine_run pandbox auth bootstrap-status --output json) || fail "owner bootstrap status unavailable"
 owner_setup=$(printf '%s' "$status" | jq -er 'if (.setup_state|type)=="string" then .setup_state else error("invalid owner setup state") end') || fail "invalid owner bootstrap status"
@@ -687,23 +771,29 @@ fi
 status=$(machine_run pandbox auth bootstrap-status --output json)
 INSTALLATION_ID=$(printf '%s' "$status" | jq -er .installation_id)
 case $INSTALLATION_ID in ''|*[!a-f0-9]*) fail "installation ID could not be verified";; esac
+[ -z "$slice_id" ] || [ "$INSTALLATION_ID" = "$slice_id" ] || fail "installation ID changed after the sandbox slice was prepared"
 write_manifest_json
 
 progress "verifying real manager Docker capabilities"
 set_stage runtime_capabilities
-machine_run pandbox runtime verify --installation-id "$INSTALLATION_ID" || fail "manager Docker capabilities unavailable"
-manager_probe=$(machine_run pandbox runtime verify-local-image --installation-id "$INSTALLATION_ID" --engine-id "$SELECTED_ENGINE_ID" --image-id "$probe_image" --platform "$TOOL_PLATFORM") || { INSTALL_REASON_CODE=local_artifact_unavailable; fail "manager runtime cannot use the verified worker local image"; }
-[ "$(printf '%s' "$manager_probe" | jq -r .engine_id)" = "$SELECTED_ENGINE_ID" ] && [ "$(printf '%s' "$manager_probe" | jq -r .image_id)" = "$probe_image" ] && [ "$(printf '%s' "$manager_probe" | jq -r .platform)" = "$TOOL_PLATFORM" ] || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager runtime reports another local Engine/image/platform"; }
-printf '%s' "$local_probe" | jq --argjson manager_verified true '. + {manager_verified:$manager_verified}' | atomic_write "$STATE_DIR/local-artifact-verification.json" 0600
-# A canary is unpublished and never becomes an accepted binding.
-machine_run -e "PANDBOX_LOCAL_IMAGE=$probe_image" -e "PANDBOX_LOCAL_ENGINE_ID=$SELECTED_ENGINE_ID" tool-worker local-artifact cleanup >/dev/null || { INSTALL_REASON_CODE=local_canary_cleanup_failed; fail "local artifact canary cleanup failed"; }
-
-
+manager_probe=$(machine_run pandbox runtime verify --installation-id "$INSTALLATION_ID") || fail "manager Docker capabilities unavailable"
+printf '%s' "$manager_probe" | jq -e --arg engine "$SELECTED_ENGINE_ID" --arg base "$BASE_IMAGE_ID" --arg platform "$TOOL_PLATFORM" '.status=="ready" and .local_image=={engine_id:$engine,image_id:$base,platform:$platform}' >/dev/null || { INSTALL_REASON_CODE=local_engine_mismatch; fail "manager reports another Engine or sandbox base"; }
+printf '%s\n' "$manager_probe" | atomic_write "$STATE_DIR/runtime-verification.json" 0600
 
 progress "starting backend and tool worker"
 set_stage application_readiness
-compose --profile tools up -d --no-build pandbox tool-worker
-if [ "$PRIVATE_GATEWAY" -eq 1 ] && [ "$HTTPS_MODE" = managed ]; then compose up -d --no-build public-gateway; fi
+if [ "$slice_used" = true ] && [ -z "$slice_id" ]; then
+ pool_overlay=$(slice_cli "$INSTALLATION_ID") || slice_failed $? "cannot confirm the systemd sandbox slice"
+fi
+if [ -n "$pool_overlay" ]; then
+ pool_file=$(mktemp "$STATE_DIR/pool-override.XXXXXX")
+ printf '%s\n' "$pool_overlay" >"$pool_file"
+fi
+# Every start that can create or recreate the Manager uses the same host
+# overlay. The gateway depends on a healthy Manager, so Compose reconciles it.
+runtime_compose() { if [ -n "$pool_file" ]; then compose --file "$pool_file" "$@"; else compose "$@"; fi; }
+runtime_compose --profile tools up -d --no-build pandbox tool-worker
+if [ "$PRIVATE_GATEWAY" -eq 1 ] && [ "$HTTPS_MODE" = managed ]; then runtime_compose up -d --no-build public-gateway; fi
 for _ in $(awk 'BEGIN { for (i=1; i<=60; i++) print i }'); do compose exec -T --interactive=false pandbox /app/pandbox healthcheck >/dev/null 2>&1 && break; sleep 1; done
 if ! compose exec -T --interactive=false pandbox /app/pandbox healthcheck >/dev/null 2>&1; then
 	compose ps --all >&2 || true
@@ -743,18 +833,54 @@ check_worker_confirmation_socket() {
 }
 check_worker_confirmation_socket
 
-progress "requesting Default environment preparation"
 set_stage default_preparation
-if ! reconcile_output=$(bounded_compose_exec pandbox /app/pandbox tools reconcile --wait --require-ready default --timeout 10m 2>&1); then
-	printf 'Tool reconciliation failed:\n' >&2
+# The wait command bounds its whole run by --timeout and, when that ends
+# first, prints the last Default observation as one line. The timeout ends
+# 20 seconds inside the work window so that line is still read and saved.
+reconcile_window=$((INSTALL_WORK_DEADLINE - $(date +%s) - 20))
+[ "$reconcile_window" -le 600 ] || reconcile_window=600
+[ "$reconcile_window" -ge 10 ] || { INSTALL_REASON_CODE=installation_deadline_exceeded; fail "installation work deadline reached before Default preparation"; }
+# The mode follows the state found on entry. A fresh installation requests
+# nothing: Default prepares from the pins shipped in this release, and the
+# wait ends when Default admits sandboxes on a verified release. Existing
+# state, an interrupted first apply included, keeps the strict wait for a
+# requested reconcile.
+if [ "$EXISTING_MANIFEST" -eq 0 ]; then
+	progress "waiting for the Default environment"
+	default_confirmation='Default admits sandboxes on release '
+	default_unconfirmed='Pandbox did not confirm that Default admits sandboxes'
+	default_wait() { bounded_compose_exec pandbox /app/pandbox tools wait --require-admitted default --timeout "${reconcile_window}s"; }
+else
+	progress "requesting Default environment preparation"
+	default_confirmation='Default profile ready at revision '
+	default_unconfirmed='Pandbox did not confirm that Default is ready at the requested revision'
+	default_wait() { bounded_compose_exec pandbox /app/pandbox tools reconcile --wait --require-ready default --timeout "${reconcile_window}s"; }
+fi
+if ! reconcile_output=$(default_wait 2>&1); then
+	printf 'Default preparation did not finish:\n' >&2
 	printf '%s\n' "$reconcile_output" | tail -c 4096 >&2
-	compose exec -T --interactive=false pandbox /app/pandbox tools status --output json >&2 || true
-	compose logs --no-color --tail 100 tool-worker >&2 || true
-	fail "required tool warmup failed"
+	# The wait's plain line: what Default waits for at the deadline, or why
+	# its preparation failed. A failure line carries its own remedy.
+	observation=$(printf '%s\n' "$reconcile_output" | grep -E '^Default (is|could) |^Default preparation failed: ' | tail -n 1 || true)
+	# The full Worker state and log stay on this machine, in a private file:
+	# stderr may be published, as in hosted CI.
+	diagnostics=$({ optional_compose exec -T --interactive=false pandbox /app/pandbox tools status --output json; optional_compose logs --no-color --tail 100 tool-worker; } 2>&1)
+	if [ -n "$diagnostics" ] && printf '%s\n' "$diagnostics" | atomic_write "$STATE_DIR/default-preparation-diagnostics.txt" 0600; then
+		printf 'Default preparation diagnostics: %s\n' "$STATE_DIR/default-preparation-diagnostics.txt" >&2
+	fi
+	# A rerun waits for Default again; a retry time says when that can help.
+	case $observation in
+		'Default preparation failed: '*) instruction=;;
+		*' Pandbox will retry at '*) instruction='Run the installer again after that time.';;
+		?*) instruction='Run the installer again.';;
+		*) instruction=;;
+	esac
+	fail "${observation:-required tool warmup failed}${instruction:+ $instruction}"
 fi
 tools_status=$(compose exec -T --interactive=false pandbox /app/pandbox tools status --output json)
-printf '%s' "$tools_status" | grep -q '"status":"ready"' || fail "tool builder is not ready"
-printf '%s' "$reconcile_output" | grep -F 'Default profile ready at revision ' >/dev/null || fail "Default profile was not confirmed Ready"
+# Nested Metadata, Builder and Materializer conditions also carry a status.
+printf '%s' "$tools_status" | jq -e '.status == "ready"' >/dev/null || fail "tool builder is not ready"
+printf '%s' "$reconcile_output" | grep -F "$default_confirmation" >/dev/null || fail "$default_unconfirmed"
 if [ "$PRIVATE_GATEWAY" -eq 0 ]; then check_worker_confirmation_socket; fi
 
 record_completed_installation() {

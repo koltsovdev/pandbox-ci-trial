@@ -18,9 +18,16 @@ const (
 	argonKeyLen  = 32
 )
 
-func HashPassword(password string) (string, error) {
+func validatePassword(password string) error {
 	if len(password) < 12 || len(password) > 1024 {
-		return "", errors.New("password must contain between 12 and 1024 characters")
+		return errors.New("password must contain between 12 and 1024 characters")
+	}
+	return nil
+}
+
+func HashPassword(password string) (string, error) {
+	if err := validatePassword(password); err != nil {
+		return "", err
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {

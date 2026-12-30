@@ -8,6 +8,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/environment"
 	"github.com/koltsovdev/pandbox/internal/integrations"
 	"github.com/koltsovdev/pandbox/internal/observability"
+	"github.com/koltsovdev/pandbox/internal/openai"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -33,19 +34,20 @@ type ServiceSource struct {
 
 func (s ServiceSource) IntegrationStatus(ctx context.Context, ownerID string) (IntegrationStatus, error) {
 	if s.Integrations == nil {
-		return IntegrationStatus{Codex: CodexConnectionStatus{State: "not_connected"}, Claude: ClaudeConnectionStatus{State: "not_connected"}}, nil
+		return IntegrationStatus{VoiceMaxSeconds: openai.MaxRecordingSeconds, Codex: CodexConnectionStatus{State: "not_connected"}, Claude: ClaudeConnectionStatus{State: "not_connected"}}, nil
 	}
 	status, err := s.Integrations.Status(ctx, ownerID)
 	if err != nil {
 		return IntegrationStatus{}, err
 	}
-	return IntegrationStatus{Login: s.loginFlow(ownerID), GitLab: status.GitLab, GitHub: status.GitHub, OpenAI: status.OpenAI, Claude: ClaudeConnectionStatus(status.Claude), Codex: CodexConnectionStatus{
-		CanLaunch: status.Codex.CanLaunch, InstanceID: status.Codex.InstanceID, RecoveryReason: status.Codex.RecoveryReason, State: status.Codex.State, Reason: status.Codex.Reason, Generation: status.Codex.Generation,
-		RuntimeRevision: status.Codex.RuntimeRevision, Revision: status.Codex.Revision, CredentialRevision: status.Codex.CredentialRevision,
-		CheckedAt: status.Codex.CheckedAt, LastSuccessAt: status.Codex.LastSuccessAt,
-		FreshUntil: status.Codex.FreshUntil, AccessExpiresAt: status.Codex.AccessExpiresAt,
-		FreshForMS: status.Codex.FreshForMS,
-	}}, nil
+	return IntegrationStatus{Login: s.loginFlow(ownerID), GitLab: status.GitLab, GitHub: status.GitHub, OpenAI: status.OpenAI,
+		VoiceMaxSeconds: status.VoiceMaxSeconds, Claude: ClaudeConnectionStatus(status.Claude), Codex: CodexConnectionStatus{
+			credentialsSaved: status.Codex.CredentialsSaved, CanLaunch: status.Codex.CanLaunch, InstanceID: status.Codex.InstanceID, RecoveryReason: status.Codex.RecoveryReason, State: status.Codex.State, Reason: status.Codex.Reason, Generation: status.Codex.Generation,
+			RuntimeRevision: status.Codex.RuntimeRevision, Revision: status.Codex.Revision, CredentialRevision: status.Codex.CredentialRevision,
+			CheckedAt: status.Codex.CheckedAt, LastSuccessAt: status.Codex.LastSuccessAt,
+			FreshUntil: status.Codex.FreshUntil, AccessExpiresAt: status.Codex.AccessExpiresAt,
+			FreshForMS: status.Codex.FreshForMS, SubscriptionLimits: status.Codex.SubscriptionLimits,
+		}}, nil
 }
 
 func (s ServiceSource) LatestPIDSample(ctx context.Context, sessionID string) (*observability.PIDSample, error) {
@@ -86,6 +88,11 @@ type ProfileRepository interface {
 	ProjectEnvironmentProfiles(context.Context, []environment.Profile, tools.ServiceConfig, time.Time) ([]environment.Profile, error)
 }
 
+func (s ServiceSource) ListEnvironmentProfiles(ctx context.Context, ownerID string) ([]environment.Profile, error) {
+	profiles, _, err := s.EnvironmentProfiles(ctx, ownerID)
+	return profiles, err
+}
+
 func (s ServiceSource) EnvironmentProfiles(ctx context.Context, ownerID string) ([]environment.Profile, time.Time, error) {
 	if s.Profiles == nil {
 		return nil, time.Time{}, errSourceDisabled
@@ -98,6 +105,15 @@ func (s ServiceSource) EnvironmentProfiles(ctx context.Context, ownerID string) 
 	profiles, err = s.Profiles.ProjectEnvironmentProfiles(ctx, profiles, s.ProfileCatalog, now)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	// The owner's own last service starts are display only; a failed read
+	// leaves them out rather than failing the profiles.
+	if marks, ok := s.Profiles.(interface {
+		AttachServiceStarts(context.Context, string, []environment.Profile, time.Time) ([]environment.Profile, error)
+	}); ok {
+		if marked, markErr := marks.AttachServiceStarts(ctx, ownerID, profiles, now); markErr == nil {
+			profiles = marked
+		}
 	}
 	for i := range profiles {
 		profiles[i] = profiles[i].PublicAt(now)
