@@ -3,9 +3,11 @@ package conversation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -839,6 +841,253 @@ func TestRefusedReplayOfAStartOfUnknownOutcomeProvesNothing(t *testing.T) {
 			h.sandboxes.mu.Unlock()
 			h.onRunner(func(r *runner) { r.housekeeping() })
 			h.eventually("stopped once the sandbox is gone", func() bool { return h.stored().Status == StatusStopped })
+		})
+	}
+}
+
+func TestSandboxDeletionStopsTheConversationWithoutRestarting(t *testing.T) {
+	h := newSoloHarness(t, "claude")
+	first := h.executionOf(Primary)
+	h.sandboxes.mu.Lock()
+	h.sandboxes.existing = map[string]session.Record{h.pair.SessionID: {
+		ID: h.pair.SessionID, OwnerID: "owner", Status: session.StateDeleting,
+		Lifecycle: session.Lifecycle{Delete: &session.DeleteLifecycle{OperationID: "delete-sandbox", Step: session.StepDeleteResources}},
+	}}
+	h.sandboxes.mu.Unlock()
+	if err := h.service.PrepareSandboxDeletion(t.Context(), "owner", h.pair.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if stored := h.stored(); stored.StopReason != ReasonSandboxClosed || stored.Status.Terminal() {
+		t.Fatalf("deletion did not save a pending stop: %+v", stored)
+	}
+
+	h.executions.end(first, 137)
+	h.eventually("agent stopped after runtime exit", func() bool { return h.storedParticipant(Primary).State == AgentStopped })
+	if h.stored().Status.Terminal() {
+		t.Fatal("conversation ended before sandbox deletion was confirmed")
+	}
+	if err := h.service.PrepareSandboxDeletion(t.Context(), "owner", h.pair.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	h.sandboxes.mu.Lock()
+	h.sandboxes.existing[h.pair.SessionID] = session.Record{ID: h.pair.SessionID, OwnerID: "owner", Status: session.StateDeleted}
+	h.sandboxes.mu.Unlock()
+	h.onRunner(func(r *runner) { r.housekeeping() })
+	h.eventually("conversation stop published", func() bool { return len(h.eventsOf(EventConversationStatus)) >= 2 })
+	for _, event := range h.eventsOf(EventAgentStatus) {
+		if event.Data["state"] == string(AgentRestarting) || event.Data["state"] == string(AgentUnavailable) {
+			t.Fatalf("unexpected restart or failure after deletion: %s", h.describeEvents())
+		}
+	}
+	statuses := h.eventsOf(EventConversationStatus)
+	h.executions.mu.Lock()
+	executionCount := len(h.executions.order)
+	h.executions.mu.Unlock()
+	if len(statuses) != 2 || statuses[1].Data["reason"] != ReasonSandboxClosed || h.stored().Status != StatusStopped || executionCount != 1 {
+		t.Fatalf("deletion did not close the original execution with one terminal event: %s", h.describeEvents())
+	}
+}
+
+func TestSandboxDeletionPreparationWithoutLiveRunner(t *testing.T) {
+	h := newSoloHarness(t, "claude")
+	h.service.Close()
+	service := h.newService()
+	t.Cleanup(service.Close)
+	service.recovered.Store(true)
+	if id, err := service.OpenConversationID(t.Context(), "owner", h.pair.SessionID); err != nil || id != h.pair.ID {
+		t.Fatalf("open conversation=%q, error=%v", id, err)
+	}
+	if err := service.PrepareSandboxDeletion(t.Context(), "owner", h.pair.SessionID); err != nil {
+		t.Fatalf("an open conversation without a runner blocked deletion: %v", err)
+	}
+}
+
+func TestSandboxDeletionStopsAfterPreparationFails(t *testing.T) {
+	for _, preparationErr := range []error{ErrRecovering, context.DeadlineExceeded} {
+		t.Run(preparationErr.Error(), func(t *testing.T) {
+			h := newSoloHarness(t, "claude")
+			first := h.executionOf(Primary)
+			h.sandboxes.mu.Lock()
+			h.sandboxes.existing = map[string]session.Record{h.pair.SessionID: {
+				ID: h.pair.SessionID, OwnerID: "owner", Status: session.StateDeleting,
+				Lifecycle: session.Lifecycle{Delete: &session.DeleteLifecycle{OperationID: "delete-sandbox", Step: session.StepDeleteResources}},
+			}}
+			h.sandboxes.mu.Unlock()
+			var err error
+			if errors.Is(preparationErr, ErrRecovering) {
+				h.service.Close()
+				h.service = h.newService()
+				err = h.service.PrepareSandboxDeletion(t.Context(), "owner", h.pair.SessionID)
+				if startErr := h.service.Start(t.Context()); startErr != nil {
+					t.Fatal(startErr)
+				}
+			} else {
+				entered, release := make(chan struct{}), make(chan struct{})
+				if !h.runner().post(t.Context(), func() { close(entered); <-release }) {
+					t.Fatal("could not hold the runner")
+				}
+				<-entered
+				ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+				err = h.service.PrepareSandboxDeletion(ctx, "owner", h.pair.SessionID)
+				cancel()
+				close(release)
+			}
+			if !errors.Is(err, preparationErr) || h.stored().StopStatus != "" {
+				t.Fatalf("preparation=%v, stop=%s", err, h.stored().StopStatus)
+			}
+			h.executions.end(first, 137)
+			h.eventually("agent stopped after runtime removal", func() bool { return h.storedParticipant(Primary).State == AgentStopped })
+			if h.stored().Status.Terminal() {
+				t.Fatal("conversation ended before sandbox deletion was confirmed")
+			}
+			h.sandboxes.mu.Lock()
+			h.sandboxes.existing[h.pair.SessionID] = session.Record{ID: h.pair.SessionID, OwnerID: "owner", Status: session.StateDeleted}
+			h.sandboxes.mu.Unlock()
+			h.onRunner(func(r *runner) { r.housekeeping() })
+			h.eventually("conversation stop published", func() bool { return len(h.eventsOf(EventConversationStatus)) >= 2 })
+			statuses := h.eventsOf(EventConversationStatus)
+			if len(statuses) != 2 || statuses[1].Data["reason"] != ReasonSandboxClosed || statuses[1].Data["status"] != string(StatusStopped) {
+				t.Fatalf("expected one terminal close event: %s", h.describeEvents())
+			}
+			for _, event := range h.eventsOf(EventAgentStatus) {
+				if state := event.Data["state"]; state == string(AgentRestarting) || state == string(AgentUnavailable) {
+					t.Fatalf("published %s after runtime removal: %s", state, h.describeEvents())
+				}
+			}
+		})
+	}
+}
+
+type blockedProcessEndSandboxRead struct {
+	Sandboxes
+	block            atomic.Bool
+	started, release chan struct{}
+}
+
+func (s *blockedProcessEndSandboxRead) Get(ctx context.Context, ownerID, id string) (session.Record, error) {
+	if s.block.CompareAndSwap(true, false) {
+		close(s.started)
+		<-s.release
+		return session.Record{Status: session.StateDeleted}, nil
+	}
+	return s.Sandboxes.Get(ctx, ownerID, id)
+}
+
+func TestProcessEndSandboxLookupTimeoutDoesNotBlockRunnerOrLoseExit(t *testing.T) {
+	h := newBareHarness(t)
+	read := &blockedProcessEndSandboxRead{Sandboxes: h.sandboxes, started: make(chan struct{}), release: make(chan struct{})}
+	defer close(read.release)
+	h.service.sandboxes = read
+	request := h.createRequest("claude", "claude")
+	request.Peer = nil
+	pair, err := h.service.Create(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.pair = pair
+	h.startParticipants()
+	h.attached(Primary)
+	first := h.executionOf(Primary)
+	read.block.Store(true)
+	h.executions.end(first, 1)
+	select {
+	case <-read.started:
+	case <-time.After(processEndSandboxLookupTimeout):
+		t.Fatal("the terminal frame did not start a sandbox read")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), processEndSandboxLookupTimeout/2)
+	defer cancel()
+	if err := h.runner().call(ctx, func() error { return nil }); err != nil {
+		t.Fatalf("sandbox read stalled the command loop: %v", err)
+	}
+	h.eventually("ordinary restart after sandbox lookup timed out", func() bool {
+		return h.storedParticipant(Primary).Generation == 2
+	})
+}
+
+func TestIdleProcessEndDoesNotReadSandbox(t *testing.T) {
+	h := newSoloHarness(t, "claude")
+	reads := h.sandboxReads()
+	h.onRunner(func(r *runner) { r.endAgent(Primary, AgentIdle, "inactivity") })
+	h.eventually("agent became idle", func() bool { return h.storedParticipant(Primary).State == AgentIdle })
+	if got := h.sandboxReads(); got != reads {
+		t.Fatalf("idle end performed %d sandbox reads", got-reads)
+	}
+}
+
+type deletionPreparationRepository struct {
+	*memoryRepository
+	lookup func() error
+}
+
+func (r deletionPreparationRepository) OpenConversationIDOn(context.Context, string, string) (string, error) {
+	return "", r.lookup()
+}
+
+func TestSandboxDeletionPreparationRetriesOnlyTransientErrorsOnce(t *testing.T) {
+	storeFailure := errors.New("conversation store unavailable")
+	for _, test := range []struct {
+		name          string
+		first, second error
+		attempts      int
+	}{
+		{name: "permanent error", first: storeFailure, attempts: 1},
+		{name: "persistent timeout", first: context.DeadlineExceeded, second: context.DeadlineExceeded, attempts: 2},
+		{name: "recovers on retry", first: ErrRecovering, attempts: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			repo := deletionPreparationRepository{memoryRepository: newMemoryRepository(), lookup: func() error {
+				attempts++
+				if attempts == 1 {
+					return test.first
+				}
+				return test.second
+			}}
+			service := NewService(repo, nil, nil, nil)
+			t.Cleanup(service.Close)
+			wantErr := test.first
+			if test.attempts == 2 {
+				wantErr = test.second
+			}
+			if err := service.PrepareSandboxDeletion(t.Context(), "owner", "sandbox"); !errors.Is(err, wantErr) || attempts != test.attempts {
+				t.Fatalf("preparation returned %v after %d calls, want %v after %d calls", err, attempts, wantErr, test.attempts)
+			}
+		})
+	}
+}
+
+func TestConversationSettlesWhenSandboxDeletionDoesNotReachDeleted(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		record     session.Record
+		err        error
+		wantReason string
+	}{
+		{name: "missing sandbox", err: session.ErrNotFound, wantReason: ReasonSandboxClosed},
+		{name: "abandoned deletion", record: session.Record{Status: session.StateReady}, wantReason: ReasonSandboxDeleteIncomplete},
+		{name: "failed deletion retaining its cursor", record: session.Record{Status: session.StateFailed, Lifecycle: session.Lifecycle{
+			Delete:           &session.DeleteLifecycle{OperationID: "delete-sandbox", Step: session.StepDeleteResources},
+			LastDeleteResult: &session.DeleteResult{OperationID: "delete-sandbox", Outcome: "failed"},
+		}}, wantReason: ReasonSandboxDeleteIncomplete},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newSoloHarness(t, "claude")
+			first := h.executionOf(Primary)
+			if err := h.service.PrepareSandboxDeletion(t.Context(), "owner", h.pair.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			h.sandboxes.mu.Lock()
+			test.record.ID, test.record.OwnerID = h.pair.SessionID, "owner"
+			h.sandboxes.existing = map[string]session.Record{h.pair.SessionID: test.record}
+			h.sandboxes.getErr = test.err
+			h.sandboxes.mu.Unlock()
+			h.executions.end(first, 137)
+			h.eventually("conversation stop published", func() bool { return len(h.eventsOf(EventConversationStatus)) >= 2 })
+			last := h.eventsOf(EventConversationStatus)[1]
+			if last.Data["status"] != string(StatusStopped) || last.Data["reason"] != test.wantReason {
+				t.Fatalf("terminal event=%+v, want stopped with reason %q", last, test.wantReason)
+			}
 		})
 	}
 }

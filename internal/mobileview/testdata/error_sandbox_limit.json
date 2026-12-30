@@ -1,0 +1,10 @@
+{
+  "body": {
+    "error": {
+      "code": "sandbox_limit_reached",
+      "limit": 5,
+      "message": "Sandbox limit reached"
+    }
+  },
+  "status": 409
+}

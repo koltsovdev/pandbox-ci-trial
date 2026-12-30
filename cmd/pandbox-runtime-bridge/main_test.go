@@ -59,7 +59,7 @@ func TestBridgeAuthenticatesAndCarriesBoundedFramesOverUnixSocket(t *testing.T) 
 	}()
 
 	var input bytes.Buffer
-	if err := runtimewire.WriteFrame(&input, map[string]string{"type": "request", "value": "Привет"}); err != nil {
+	if err := runtimewire.WriteFrame(&input, map[string]string{"type": "request", "value": "Hello ø"}); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
@@ -73,7 +73,7 @@ func TestBridgeAuthenticatesAndCarriesBoundedFramesOverUnixSocket(t *testing.T) 
 	if err := runtimewire.ReadFrame(&output, &response); err != nil {
 		t.Fatal(err)
 	}
-	if response["value"] != "Привет" {
+	if response["value"] != "Hello ø" {
 		t.Fatalf("bridge response = %#v", response)
 	}
 }

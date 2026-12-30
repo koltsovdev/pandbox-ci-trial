@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,6 +22,7 @@ const (
 	miseFailureResponse    = "invalid_response"
 	miseFailureUpstream    = "upstream_failed"
 	miseFailureUnsupported = "unsupported_selection"
+	miseFailureNoBuild     = "no_platform_build"
 )
 
 func miseFailureLogAttrs(err error) []any {
@@ -59,11 +61,13 @@ type MiseCommandError struct {
 	Dependency     string
 	Version        string
 	TargetPlatform string
+	LockIssue      string // Fixed code from frozen lock validation.
 	ExitCode       *int
 	Signal         string
 	TimedOut       bool
 	HTTPStatus     int
 	Transient      bool
+	Source         string
 	Err            error
 }
 
@@ -80,12 +84,27 @@ func (e *MiseCommandError) Error() string {
 	if e.Kind == miseFailureUnsupported {
 		return "mise has no verified Python artifact for the selected target platform"
 	}
+	if e.Kind == miseFailureNoBuild {
+		return "mise found no Python build for the selected target platform"
+	}
 	return fmt.Sprintf("mise %s command failed", e.Stage)
 }
 
 func (e *MiseCommandError) Unwrap() error { return e.Err }
 
-var miseHTTPStatus = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:= ]+)\s*([1-5][0-9]{2})\b`)
+var miseHTTPStatus = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:= ]+|HTTP status (?:client|server) error \()\s*([1-5][0-9]{2})\b`)
+
+func miseHTTPCode(stderr []byte) int {
+	if match := miseHTTPStatus.FindSubmatch(stderr); len(match) == 2 {
+		status, _ := strconv.Atoi(string(match[1]))
+		return status
+	}
+	return 0
+}
+
+func retryableMiseHTTP(status int) bool {
+	return status == 429 || status >= 500
+}
 
 func miseContextError(stage, backend string, err error) *MiseCommandError {
 	timedOut := errors.Is(err, context.DeadlineExceeded)
@@ -94,6 +113,14 @@ func miseContextError(stage, backend string, err error) *MiseCommandError {
 		kind = miseFailureTimeout
 	}
 	return &MiseCommandError{Stage: stage, Backend: backend, Kind: kind, TimedOut: timedOut, Err: err}
+}
+
+// miseNetworkFailures are the phrases of a request that got no answer.
+var miseNetworkFailures = []string{"error sending request", "timed out", "temporary failure in name resolution", "connection refused", "connection reset", "network is unreachable"}
+
+func miseNetworkFailure(text string) bool {
+	lower := strings.ToLower(text)
+	return slices.ContainsFunc(miseNetworkFailures, func(phrase string) bool { return strings.Contains(lower, phrase) })
 }
 
 func classifyMiseProcessError(stage, backend string, err error, stderr []byte) *MiseCommandError {
@@ -116,22 +143,17 @@ func classifyMiseProcessError(stage, backend string, err error, stderr []byte) *
 			failure.Dependency = "bash"
 			return failure
 		}
-		if matches := miseHTTPStatus.FindStringSubmatch(text); len(matches) == 2 {
-			if status, parseErr := strconv.Atoi(matches[1]); parseErr == nil {
-				failure.HTTPStatus = status
-				failure.Transient = status == 429 || status >= 500
-				failure.Kind = miseFailureUpstream
-			}
+		if status := miseHTTPCode(stderr); status != 0 {
+			failure.HTTPStatus = status
+			failure.Transient = retryableMiseHTTP(status)
+			failure.Kind = miseFailureUpstream
 		}
-		lower := strings.ToLower(text)
-		for _, phrase := range []string{"temporary failure in name resolution", "connection refused", "connection reset", "connection timed out", "network is unreachable"} {
-			if strings.Contains(lower, phrase) {
-				failure.Transient = true
-				break
-			}
+		if miseNetworkFailure(text) {
+			failure.Transient = true
 		}
 		if failure.Transient {
 			failure.Kind = miseFailureUpstream
+			failure.Source = miseUpstreamSource(stderr)
 		}
 		return failure
 	}
@@ -162,4 +184,27 @@ func knownMissingBashDiagnostic(stderr string) bool {
 
 func invalidMiseResponse(stage, backend string, err error) error {
 	return &MiseCommandError{Stage: stage, Backend: backend, Kind: miseFailureResponse, Err: err}
+}
+
+func miseUpstreamSource(output []byte) string {
+	lines := strings.Split(strings.ToLower(string(output)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		if !buildxDependencyFailure([]byte(line)) {
+			continue
+		}
+		switch {
+		case strings.Contains(line, "registry.npmjs.org"):
+			return browserLockSource
+		case strings.Contains(line, "registry-1.docker.io") || strings.Contains(line, "auth.docker.io"):
+			return serviceImageSource
+		case strings.Contains(line, "go.dev") || strings.Contains(line, "golang.org"):
+			return "Go releases"
+		case strings.Contains(line, "python.org"):
+			return "Python releases"
+		case strings.Contains(line, "github.com") || strings.Contains(line, "githubusercontent.com"):
+			return "GitHub releases"
+		}
+	}
+	return ""
 }

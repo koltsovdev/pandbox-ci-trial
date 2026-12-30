@@ -7,7 +7,7 @@ import { clearConnectionDiagnostics } from '../../connectionDiagnostics';
 import { useSandboxDeletion } from './useSandboxDeletion';
 import { SANDBOX_DELETE_READBACK_TIMEOUT_MS, type SandboxDeletionCallbacks } from './sandboxDeletion';
 
-const target: Session = { id: 'target', status: 'ready', capabilities: [], created_at: '2026-10-26T00:00:00Z' };
+const target: Session = { id: 'target', display_title: 'Sandbox target', status: 'ready', capabilities: [], created_at: '2026-10-26T00:00:00Z' };
 const closeCheck = { clean: true, active_terminal: false, active_executions: 0, modified_files: [], untracked_files: [], ignored_files: [], local_commits: [], stashes: [], ahead_by: 0, has_upstream: false, active_file_writes: 0 };
 function deferred<T>() {
   let resolve!: (value: T) => void;
