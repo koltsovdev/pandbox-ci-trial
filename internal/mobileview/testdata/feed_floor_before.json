@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "floor": 3800,
+  "through": 4310,
+  "range": {
+    "from_seq": 4231,
+    "through_seq": 4310
+  },
+  "items": [
+    {
+      "id": "p:4231",
+      "origin_seq": 4231,
+      "rev": 4263,
+      "kind": "plan",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:10:02Z",
+      "updated_at": "2026-12-02T12:12:06Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "plan_key": {
+          "role": "primary",
+          "generation": 1,
+          "turn_id": "turn-17"
+        },
+        "items": [
+          {
+            "text": "Run the race tests",
+            "status": "in_progress"
+          }
+        ]
+      },
+      "fallback_text": "Plan"
+    },
+    {
+      "id": "t:4240",
+      "origin_seq": 4240,
+      "rev": 4241,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:11:00Z",
+      "updated_at": "2026-12-02T12:11:01Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "completed",
+      "data": {
+        "name": "Bash",
+        "summary": "go test ./...",
+        "input_preview": "{\"command\":\"go test ./...\"}",
+        "output_preview": "ok  \texample.com/app\t1.204s",
+        "exit_code": 0,
+        "duration_ms": 1204,
+        "started_at": "2026-12-02T12:11:00Z",
+        "completed_at": "2026-12-02T12:11:01Z"
+      },
+      "fallback_text": "Tool call"
+    }
+  ],
+  "before": "f1.cDF8YmVmb3JlfDQyMzE",
+  "changes": "f1.cDF8Y2hhbmdlc3w0MzEw"
+}

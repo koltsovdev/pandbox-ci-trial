@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -49,7 +48,7 @@ func fileFixture(t *testing.T, sourcePost post, upload attachmentUpload, member,
 	t.Helper()
 	f := &incomingFileFixture{input: make(chan conversation.SendRequest, 8), notices: make(chan string, 8)}
 	f.current.Store(&sourcePost)
-	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		reply := json.NewEncoder(out)
 		switch req.URL.Path {
 		case "/api/v4/channels/room":
@@ -88,7 +87,7 @@ func fileFixture(t *testing.T, sourcePost post, upload attachmentUpload, member,
 	service.deps.Links = inboundLinks{}
 	service.deps.Conversations = attachmentConversations{inboundConversations: inboundConversations{input: f.input}, wrongRoom: wrongRoom}
 	service.deps.Attachments = upload
-	f.worker = connectMembershipTestWorker(t, service, server.URL)
+	f.worker = connectMembershipTestServer(t, service, server)
 	return f
 }
 
@@ -163,14 +162,14 @@ func TestFilesRequireProofAndACompleteUpload(t *testing.T) {
 		{name: "eleven files", files: make([]string, 11), noticeSubstring: "at most 10 files"},
 		{name: "large metadata", files: []string{"large-metadata"}, noticeSubstring: "10 MiB"},
 		{name: "underreported body", files: []string{"large-body"}, downloads: 1, noticeSubstring: "10 MiB"},
-		{name: "broken body", files: []string{"broken-body"}, downloads: 1, noticeSubstring: "not sent"},
+		{name: "broken body", files: []string{"broken-body"}, downloads: 3, noticeSubstring: "upload the files in Pandbox"},
 		{name: "wrong room", files: []string{"file-a"}, wrongRoom: true, noticeSubstring: "not sent"},
 		{name: "wrong post channel", files: []string{"file-a"}, wrongPost: true, noticeSubstring: "not sent"},
 		{name: "non-member", files: []string{"file-a"}, nonMember: true},
 		{name: "non-owner", files: []string{"file-a"}, nonOwner: true},
 		{name: "second upload fails", files: []string{"file-a", "file-b"}, downloads: 2, failedUpload: true, noticeSubstring: "not sent"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(test.name, withVirtualTime(func(t *testing.T) {
 			ownerPost := post{ID: "owner-post", UserID: "new-owner", ChannelID: "room", FileIDs: test.files}
 			source := ownerPost
 			if test.wrongPost {
@@ -198,7 +197,7 @@ func TestFilesRequireProofAndACompleteUpload(t *testing.T) {
 			} else if got := inboundReceive(t, f.notices); !strings.Contains(got, test.noticeSubstring) {
 				t.Fatalf("wrong refusal: %q", got)
 			}
-		})
+		}))
 	}
 }
 

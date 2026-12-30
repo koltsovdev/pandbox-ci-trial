@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, APIError, type OwnerView, type OwnerViewSettings } from "../../api";
 import { OwnerViewProvider, useOwnerView } from "./OwnerViewProvider";
@@ -15,13 +15,13 @@ afterEach(() => {
 });
 
 function Controls() {
-  const { view, available, busy, error, save, setFeedSourceHidden } = useOwnerView();
+  const { view, available, busy, error, save, setFeedSourcesHidden } = useOwnerView();
   return <>
     <output aria-label="View">{JSON.stringify(view)}</output>
     <button disabled={!available} onClick={() => save({ session_show: "pairs" })}>Show pairs</button>
     <button disabled={!available} onClick={() => save({ session_show: "solo" })}>Show solo</button>
-    <button onClick={() => setFeedSourceHidden("primary", true)}>Hide Primary</button>
-    <button onClick={() => setFeedSourceHidden("primary", false)}>Show Primary</button>
+    <button onClick={() => setFeedSourcesHidden(["primary"], true)}>Hide Primary</button>
+    <button onClick={() => setFeedSourcesHidden(["primary"], false)}>Show Primary</button>
     <output aria-label="Saving">{busy ? "Saving" : "Idle"}</output>
     {error && <p role="alert">{error}</p>}
   </>;
@@ -286,4 +286,124 @@ it("reverts a definitely rejected choice, reports it, and still saves the queued
   expect(write).toHaveBeenLastCalledWith(0, saved, expect.any(AbortSignal));
   expect(viewOnScreen()).toEqual(saved);
   expect(savedInCache("owner")).toEqual(saved);
+});
+
+function liveView() {
+  return renderHook(useOwnerView, {
+    wrapper: ({ children }) => <OwnerViewProvider ownerID="owner">{children}</OwnerViewProvider>,
+  }).result;
+}
+
+it("refreshes remote filters without remounting or writing them back", async () => {
+  const read = vi.spyOn(api, "ownerViewSettings").mockResolvedValueOnce({ revision: 0 })
+    .mockResolvedValueOnce({ revision: 3, view: { ...defaults, hidden_feed_sources: ["tools"] } });
+  const write = vi.spyOn(api, "saveOwnerViewSettings");
+  const result = liveView();
+  await waitFor(() => expect(result.current.available).toBe(true));
+  const refresh = result.current.refresh;
+  await act(async () => refresh(3));
+  expect(result.current.view.hidden_feed_sources).toEqual(["tools"]);
+  expect(result.current.refresh).toBe(refresh);
+  act(() => { refresh(2); refresh(3); });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each([2, undefined])("recovers from a failed initial read on refresh(%s) without focus", async revision => {
+  const read = vi.spyOn(api, "ownerViewSettings")
+    .mockRejectedValueOnce(unavailable()).mockRejectedValueOnce(unavailable())
+    .mockResolvedValueOnce({ revision: 2, view: { ...defaults, hidden_feed_sources: ["tools"] } });
+  const result = liveView();
+  const refresh = result.current.refresh;
+  await waitFor(() => expect(result.current.error).toBe("View settings could not be loaded."));
+  expect(read).toHaveBeenCalledTimes(2);
+  await act(async () => refresh(revision));
+  expect(result.current.view.hidden_feed_sources).toEqual(["tools"]);
+  expect(result.current.available).toBe(true);
+  expect(result.current.refresh).toBe(refresh);
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it("does not retry an unsupported view on refresh or focus", async () => {
+  const read = vi.spyOn(api, "ownerViewSettings")
+    .mockRejectedValue(new APIError({ status: 404, code: "not_found", body: {}, message: "Not found" }));
+  const result = liveView();
+  await waitFor(() => expect(result.current.error).toBe("View settings could not be loaded."));
+  act(() => result.current.refresh(2));
+  act(() => result.current.refresh());
+  fireEvent.focus(window);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("picks up a save before subscription even when the initial read is still in flight", async () => {
+  let finish!: (settings: OwnerViewSettings) => void;
+  const read = vi.spyOn(api, "ownerViewSettings")
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce({ revision: 2, view: { ...defaults, hidden_feed_sources: ["input"] } });
+  const result = liveView();
+  act(() => result.current.refresh());
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => finish({ revision: 1, view: defaults }));
+  expect(result.current.view.hidden_feed_sources).toEqual(["input"]);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("keeps rapid toggles through their own signals and acknowledgements without a GET", async () => {
+  const read = vi.spyOn(api, "ownerViewSettings").mockResolvedValueOnce({ revision: 0 });
+  let finish!: () => void;
+  const write = vi.spyOn(api, "saveOwnerViewSettings").mockImplementation((revision, view) =>
+    new Promise(resolve => { finish = () => resolve({ revision: revision + 1, view }); }));
+  const result = liveView();
+  await waitFor(() => expect(result.current.available).toBe(true));
+  act(() => {
+    result.current.setFeedSourcesHidden(["primary"], true);
+    result.current.refresh(1);
+    result.current.setFeedSourcesHidden(["primary"], false);
+  });
+  expect(result.current.view.hidden_feed_sources).toEqual([]);
+  await act(async () => finish());
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(result.current.view.hidden_feed_sources).toEqual([]);
+  act(() => result.current.refresh(2));
+  await act(async () => finish());
+  expect(result.current.view.hidden_feed_sources).toEqual([]);
+  expect(result.current.busy).toBe(false);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("waits for the PUT and rebases queued edits on the newest remote revision", async () => {
+  const remote = { ...defaults, hidden_feed_sources: ["tools"] } satisfies OwnerView;
+  const read = vi.spyOn(api, "ownerViewSettings").mockResolvedValueOnce({ revision: 0 })
+    .mockResolvedValueOnce({ revision: 4, view: remote });
+  let finish!: () => void;
+  const write = vi.spyOn(api, "saveOwnerViewSettings")
+    .mockImplementationOnce((_, view) => new Promise(resolve => { finish = () => resolve({ revision: 1, view }); }))
+    .mockImplementation(async (revision, view) => ({ revision: revision + 1, view }));
+  const result = liveView();
+  await waitFor(() => expect(result.current.available).toBe(true));
+  act(() => {
+    result.current.save({ session_show: "pairs" });
+    result.current.refresh(4);
+    result.current.refresh(1);
+    result.current.setFeedSourcesHidden(["primary"], true);
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => finish());
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenLastCalledWith(4, { ...remote, hidden_feed_sources: ["primary", "tools"] }, expect.any(AbortSignal));
+  expect(result.current.view.hidden_feed_sources).toEqual(["primary", "tools"]);
+});
+
+it("retries a failed refresh on focus without a pending edit", async () => {
+  const read = vi.spyOn(api, "ownerViewSettings").mockResolvedValueOnce({ revision: 0 })
+    .mockRejectedValueOnce(unavailable()).mockRejectedValueOnce(unavailable())
+    .mockResolvedValueOnce({ revision: 2, view: { ...defaults, hidden_feed_sources: ["system"] } });
+  const result = liveView();
+  await waitFor(() => expect(result.current.available).toBe(true));
+  act(() => result.current.refresh(2));
+  await waitFor(() => expect(result.current.error).toBe("View settings could not be loaded."));
+  fireEvent.focus(window);
+  await waitFor(() => expect(result.current.view.hidden_feed_sources).toEqual(["system"]));
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(result.current.error).toBe("");
 });

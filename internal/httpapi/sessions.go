@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -23,13 +25,19 @@ type sessionAPI struct {
 	auth         authAPI
 	lifecycleCtx context.Context
 	workspace    *workspace.Manager
+	// mobileUploads bounds a device's uploads in progress; tests set their own.
+	mobileUploads *deviceSlots
+	// deleteOperation deletes a session; tests set their own, the service's
+	// otherwise.
+	deleteOperation func(ctx context.Context, ownerID, id string, opts session.DeleteOptions) (session.CloseReport, string, error)
 }
 
-func (api sessionAPI) register(mux *http.ServeMux) {
+func (api sessionAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/sessions", api.authorize("sessions:read", api.list))
 	mux.HandleFunc("POST /v1/sessions", api.authorize("sessions:write", api.create))
+	mux.HandleFunc("POST /v1/sessions/resolve-creation", api.authorize("sessions:write", api.resolveCreation))
 	mux.HandleFunc("GET /v1/sessions/{id}", api.authorize("sessions:read", api.get))
-	mux.HandleFunc("PATCH /v1/sessions/{id}", api.authorize("sessions:write", api.updateSession))
+	mux.HandleFunc("PATCH /v1/sessions/{id}", api.authorize("sessions:write", api.patchSession))
 	mux.HandleFunc("GET /v1/instance", api.authorize("sessions:read", api.instance))
 	mux.HandleFunc("PATCH /v1/sessions/{id}/agent-selection", api.authorize("sessions:write", api.updateAgentSelection))
 	mux.HandleFunc("GET /v1/sessions/{id}/close-check", api.authorize("sessions:read", api.closeCheck))
@@ -80,6 +88,21 @@ func (api sessionAPI) uploadFile(w http.ResponseWriter, r *http.Request, ownerID
 		writeAPIError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/octet-stream")
 		return
 	}
+	if principal, call := mobileCaller(r); call == mobileCallVerified {
+		// The body is held in memory until the session is checked: a device
+		// uploads a bounded number of files at once, refused before reading.
+		uploads := api.mobileUploads
+		if uploads == nil {
+			uploads = mobileUploadSlots
+		}
+		release, ok := uploads.acquire(principal.Device.ID)
+		if !ok {
+			w.Header().Set("Retry-After", "2")
+			writeAPIError(w, http.StatusTooManyRequests, "too_many_uploads", "This device has too many uploads in progress")
+			return
+		}
+		defer release()
+	}
 	content, err := io.ReadAll(http.MaxBytesReader(w, r.Body, session.MaxUploadBytes))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -106,6 +129,13 @@ func (api sessionAPI) uploadFile(w http.ResponseWriter, r *http.Request, ownerID
 		writeAPIError(w, http.StatusServiceUnavailable, "upload_unavailable", "File could not be uploaded")
 		return
 	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		// A device is never told a workspace path: the stored file's name,
+		// the key it sends back in a message's attachments.
+		name, _ := session.AttachmentName(r.PathValue("name"))
+		writeJSON(w, http.StatusCreated, map[string]string{"file": name})
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]string{"path": destination})
 }
 
@@ -123,17 +153,51 @@ func (api sessionAPI) closeCheck(w http.ResponseWriter, r *http.Request, ownerID
 		writeAPIError(w, http.StatusServiceUnavailable, "close_check_unavailable", "Session could not be inspected")
 		return
 	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		view, truncated := mobileview.FromCloseReport(report)
+		writeJSON(w, http.StatusOK, map[string]any{"close_check": view, "report_truncated": truncated})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"close_check": report})
 }
 
 func (api sessionAPI) delete(w http.ResponseWriter, r *http.Request, ownerID string) {
-	force := r.URL.Query().Get("force") == "true"
-	report, err := api.service.Delete(r.Context(), ownerID, r.PathValue("id"), force)
+	opts := session.DeleteOptions{Force: r.URL.Query().Get("force") == "true", CancelCreation: r.URL.Query().Get("cancel_creation") == "true"}
+	_, call := mobileCaller(r)
+	mobile := call == mobileCallVerified
+	deleteOperation := api.deleteOperation
+	if deleteOperation == nil {
+		deleteOperation = api.service.DeleteOperation
+	}
+	// The request's context, as the web's: a client gone before admission
+	// admits nothing; an admitted deletion is durable and runs on in the
+	// lifecycle controller whatever happens to the request.
+	report, operationID, err := deleteOperation(r.Context(), ownerID, r.PathValue("id"), opts)
 	if api.workspace != nil {
 		api.workspace.Invalidate(ownerID)
 	}
+	if errors.Is(err, session.ErrCreationAlreadyReady) {
+		writeAPIError(w, http.StatusConflict, "sandbox_already_ready", "Sandbox creation can no longer be canceled")
+		return
+	}
 	if errors.Is(err, session.ErrUnsafeClose) {
+		if mobile {
+			view, truncated := mobileview.FromCloseReport(report)
+			answer := map[string]any{"error": map[string]string{"code": "unsaved_work", "message": "Session contains work that may be lost"},
+				"close_check": view, "report_truncated": truncated}
+			if operationID != "" {
+				answer["deletion_operation_id"] = operationID
+			}
+			writeJSON(w, http.StatusConflict, answer)
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "unsaved_work", "message": "Session contains work that may be lost"}, "close_check": report})
+		return
+	}
+	if mobile && operationID != "" && err != nil {
+		// Admitted: whatever followed (the session gone by the time it was
+		// read, a failed observation), the device learns the id.
+		api.deletionAccepted(w, r, ownerID, operationID, err)
 		return
 	}
 	if errors.Is(err, session.ErrExplicitForceRequired) {
@@ -146,6 +210,10 @@ func (api sessionAPI) delete(w http.ResponseWriter, r *http.Request, ownerID str
 	}
 	if errors.Is(err, session.ErrSessionBusy) {
 		writeAPIError(w, http.StatusConflict, "session_busy", "Session is busy")
+		return
+	}
+	if mobile && err != nil {
+		api.deletionAccepted(w, r, ownerID, operationID, err)
 		return
 	}
 	if errors.Is(err, session.ErrOperationPending) {
@@ -167,10 +235,70 @@ func (api sessionAPI) delete(w http.ResponseWriter, r *http.Request, ownerID str
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// deletionAccepted answers a device's deletion that neither finished nor
+// was refused. One rule: 202 carries the id of the deletion this request was
+// admitted into, and its outcome comes in the workspace stream; the
+// session is added when it could be read. An error after admission (the
+// wait, a failed read, a lost connection) does not hide the known id.
+// Without an id nothing proves the request was applied (a force retry
+// that was not confirmed): 503, not 202.
+func (api sessionAPI) deletionAccepted(w http.ResponseWriter, r *http.Request, ownerID, operationID string, err error) {
+	if operationID == "" {
+		if !errors.Is(err, session.ErrOperationPending) {
+			logRequestError(r, "delete session", err)
+		}
+		w.Header().Set("Retry-After", "1")
+		writeAPIError(w, http.StatusServiceUnavailable, "deletion_unavailable", "Could not confirm deletion")
+		return
+	}
+	if !errors.Is(err, session.ErrOperationPending) && r.Context().Err() == nil {
+		logRequestError(r, "observe accepted session deletion", err)
+	}
+	answer := map[string]any{"deletion_operation_id": operationID}
+	if record, loadErr := api.service.Get(r.Context(), ownerID, r.PathValue("id")); loadErr == nil {
+		answer["session"] = mobileview.FromSession(record, true)
+		w.Header().Set("Location", "/v1/sessions/"+record.ID)
+	}
+	writeJSON(w, http.StatusAccepted, answer)
+}
+
 type sessionHandler func(http.ResponseWriter, *http.Request, string)
+
+type requestAuthKindKey struct{}
+
+const (
+	authBrowser = "browser_cookie"
+	authService = "service_bearer"
+)
+
+func requestAuthKind(ctx context.Context) string {
+	kind, _ := ctx.Value(requestAuthKindKey{}).(string)
+	return kind
+}
+
+func sandboxCreationOrigin(ctx context.Context) session.CreationOrigin {
+	switch requestAuthKind(ctx) {
+	case authBrowser, authMobile:
+		return session.CreationOriginWeb
+	case authService:
+		return session.CreationOriginAPI
+	default:
+		return ""
+	}
+}
 
 func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A mobile request was authenticated by mobileGate; its principal comes
+		// only from the context, and service-token scopes do not apply to it.
+		switch principal, call := mobileCaller(r); call {
+		case mobileCallVerified:
+			next(w, r, principal.Owner.ID)
+			return
+		case mobileCallInconsistent:
+			refuseInconsistentMobile(w, r)
+			return
+		}
 		if authorization := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authorization, "Bearer ") {
 			if _, cookieErr := r.Cookie(auth.SessionCookieName); cookieErr == nil {
 				writeAPIError(w, http.StatusBadRequest, "ambiguous_credentials", "Use either a browser session or a bearer token")
@@ -180,7 +308,7 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "Valid service credentials are required")
 				return
 			}
-			next(w, r.WithContext(context.WithValue(r.Context(), repositoryAuthKindKey{}, repositoryService)), "owner")
+			next(w, r.WithContext(context.WithValue(r.Context(), requestAuthKindKey{}, authService)), "owner")
 			return
 		}
 		principal, err := api.auth.service.AuthenticatePrincipal(r.Context(), r)
@@ -194,8 +322,21 @@ func (api sessionAPI) authorize(scope string, next sessionHandler) http.HandlerF
 		}
 		requestCtx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
-		next(w, r.WithContext(context.WithValue(requestCtx, repositoryAuthKindKey{}, repositoryBrowser)), principal.Owner.ID)
+		next(w, r.WithContext(context.WithValue(requestCtx, requestAuthKindKey{}, authBrowser)), principal.Owner.ID)
 	}
+}
+
+func (api sessionAPI) writeOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	// A device has no Origin; it is let through on the gate's proof of the
+	// mobile kind in the request context, never on a missing header.
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		return true
+	}
+	if requestAuthKind(r.Context()) == authService || api.auth.validOrigin(r) {
+		return true
+	}
+	writeAPIError(w, http.StatusForbidden, "origin_forbidden", "Request origin is not trusted")
+	return false
 }
 
 func (api sessionAPI) list(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -208,7 +349,7 @@ func (api sessionAPI) list(w http.ResponseWriter, r *http.Request, ownerID strin
 	if records == nil {
 		records = []session.Record{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": records})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessionsForCaller(r, records)})
 }
 
 func (api sessionAPI) get(w http.ResponseWriter, r *http.Request, ownerID string) {
@@ -222,10 +363,14 @@ func (api sessionAPI) get(w http.ResponseWriter, r *http.Request, ownerID string
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Could not load session")
 		return
 	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		writeJSON(w, http.StatusOK, map[string]any{"session": mobileview.DetailedSession(record, true)})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"session": record})
 }
 
-func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+func readSessionCreation(w http.ResponseWriter, r *http.Request, ownerID string) (session.CreateRequest, bool) {
 	var input struct {
 		ProfileID       string                         `json:"profile_id"`
 		ProfileRevision int64                          `json:"profile_revision"`
@@ -244,9 +389,45 @@ func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID str
 		ExcludeFromRecentRepositories bool              `json:"exclude_from_recent_repositories"`
 	}
 	if !decodeJSON(w, r, &input) {
+		return session.CreateRequest{}, false
+	}
+	return session.CreateRequest{TaskDescription: input.TaskDescription, OwnerID: ownerID, RepositoryID: input.RepositoryID, Checkout: input.Checkout, RepositoryOrigin: input.RepositoryOrigin, ExcludeFromRecentRepositories: input.ExcludeFromRecentRepositories, Capabilities: input.Capabilities, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")), InitialTerminal: input.InitialTerminal, ProfileID: input.ProfileID, ProfileRevision: input.ProfileRevision, ReleaseID: input.ReleaseID, AgentFullAccess: input.AgentFullAccess, LaunchMode: input.LaunchMode, AgentSelection: input.AgentSelection, RecapEnabled: input.RecapEnabled, CreationOrigin: sandboxCreationOrigin(r.Context())}, true
+}
+
+func (api sessionAPI) resolveCreation(w http.ResponseWriter, r *http.Request, ownerID string) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
-	record, err := api.service.Create(r.Context(), session.CreateRequest{TaskDescription: input.TaskDescription, OwnerID: ownerID, RepositoryID: input.RepositoryID, Checkout: input.Checkout, RepositoryOrigin: input.RepositoryOrigin, ExcludeFromRecentRepositories: input.ExcludeFromRecentRepositories, Capabilities: input.Capabilities, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")), InitialTerminal: input.InitialTerminal, ProfileID: input.ProfileID, ProfileRevision: input.ProfileRevision, ReleaseID: input.ReleaseID, AgentFullAccess: input.AgentFullAccess, LaunchMode: input.LaunchMode, AgentSelection: input.AgentSelection, RecapEnabled: input.RecapEnabled})
+	input, ok := readSessionCreation(w, r, ownerID)
+	if !ok {
+		return
+	}
+	record, err := api.service.ResolveCreation(r.Context(), input)
+	outcome, reason := "accepted", ""
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"outcome": outcome, "session": record})
+	case errors.Is(err, session.ErrCreationNotAdmitted):
+		outcome = "not_admitted"
+		writeJSON(w, http.StatusOK, map[string]string{"outcome": outcome})
+	case errors.Is(err, session.ErrInvalidInput):
+		outcome, reason = "rejected", "invalid_request"
+		writeAPIError(w, http.StatusBadRequest, reason, "Session request is invalid")
+	default:
+		outcome, reason = "unknown", "creation_resolution_unavailable"
+		writeAPIError(w, http.StatusServiceUnavailable, reason, "Repeat resolution with the original key and request")
+	}
+	if logger, ok := r.Context().Value(loggerContextKey{}).(*slog.Logger); ok {
+		logger.Info("Session creation resolution", "event", "session_creation_resolution", "operation", "resolve_creation", "outcome", outcome, "reason_code", reason)
+	}
+}
+
+func (api sessionAPI) create(w http.ResponseWriter, r *http.Request, ownerID string) {
+	input, ok := readSessionCreation(w, r, ownerID)
+	if !ok {
+		return
+	}
+	record, err := api.service.Create(r.Context(), input)
 	if err != nil {
 		writeSessionCreateError(w, r, err)
 		return
@@ -305,8 +486,16 @@ func sessionCreateErrorStatus(err error) int {
 }
 
 // writeSessionCreateError maps sandbox creation failures; pair creation
-// reuses it so both APIs report the same codes.
+// reuses it so both APIs report the same codes. A device gets the same
+// codes, with the profile and session in their mobile views and no free
+// text of V1's.
 func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) {
+	_, call := mobileCaller(r)
+	mobile := call == mobileCallVerified
+	if errors.Is(err, session.ErrCreationNotAdmitted) {
+		writeAPIError(w, http.StatusConflict, "creation_not_admitted", "This creation key was permanently closed")
+		return
+	}
 	if writeUnsupportedSelection(w, err) {
 		return
 	}
@@ -336,7 +525,18 @@ func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) 
 		if environmentError.Profile.Status == "failed" {
 			code = "environment_failed"
 		}
+		if mobile {
+			writeJSON(w, status, mobileEnvironmentRefusal(code, environmentError.Profile))
+			return
+		}
 		writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": environmentError.Error()}, "profile": environmentError.Profile})
+		return
+	}
+	var launch *appRuntime.AgentLaunchError
+	if mobile && errors.As(err, &launch) {
+		device := *launch
+		device.Reason = mobileview.Code(launch.Reason)
+		writeAgentLaunchError(w, &device)
 		return
 	}
 	if writeAgentLaunchError(w, err) {
@@ -353,7 +553,7 @@ func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) 
 	if errors.As(err, &creationConflict) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":   map[string]string{"code": creationConflict.Code, "message": "Session creation cannot be resumed"},
-			"session": creationConflict.Session,
+			"session": sessionForCaller(r, creationConflict.Session),
 		})
 		return
 	}
@@ -365,7 +565,7 @@ func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) 
 	if errors.As(err, &provisioningError) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error":   map[string]string{"code": "provisioning_failed", "message": "Session provisioning failed and requires operator action"},
-			"session": provisioningError.Session,
+			"session": sessionForCaller(r, provisioningError.Session),
 		})
 		return
 	}
@@ -379,4 +579,19 @@ func writeSessionCreateError(w http.ResponseWriter, r *http.Request, err error) 
 		logRequestError(r, "provision session", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "provisioning_unavailable", "Session could not be provisioned")
 	}
+}
+
+// mobileEnvironmentRefusal is a device's refusal while the profile is not
+// ready: the profile as a device reads it, and a message without the
+// failure text, which can quote the build's output.
+func mobileEnvironmentRefusal(code string, profile environment.Profile) map[string]any {
+	message := "Environment profile is preparing"
+	if code == "environment_failed" {
+		message = "Environment profile preparation failed"
+	}
+	body := map[string]any{"error": map[string]string{"code": code, "message": message}}
+	if mobileview.Visible(profile) {
+		body["profile"] = mobileview.FromProfile(profile)
+	}
+	return body
 }

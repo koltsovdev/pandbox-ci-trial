@@ -53,3 +53,23 @@ func TestVersionJSONDoesNotNeedRuntimeDependencies(t *testing.T) {
 		t.Fatalf("version command handled=%t output=%q err=%v", handled, output.String(), err)
 	}
 }
+
+func TestUpdateSmokeRequiresTheRoomCheckingUpdater(t *testing.T) {
+	handled, err := runCommand(t.Context(), []string{"environment-probe", "smoke"}, func(string) string { return "" }, nil, &bytes.Buffer{}, &bytes.Buffer{})
+	if !handled || err == nil || !strings.Contains(err.Error(), "open rooms") {
+		t.Fatalf("runCommand() = %t, %v", handled, err)
+	}
+}
+
+func TestUpdateSmokeRejectsCgroupfsOnlyUpdater(t *testing.T) {
+	env := func(name string) string {
+		if name == "PANDBOX_UPDATE_ROOM_CHECK" {
+			return "1"
+		}
+		return ""
+	}
+	handled, err := runCommand(t.Context(), []string{"environment-probe", "smoke"}, env, nil, &bytes.Buffer{}, &bytes.Buffer{})
+	if !handled || err == nil || !strings.Contains(err.Error(), "systemd sandbox slice") {
+		t.Fatalf("runCommand() = %t, %v", handled, err)
+	}
+}
