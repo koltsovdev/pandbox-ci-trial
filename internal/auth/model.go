@@ -18,6 +18,10 @@ var (
 	ErrRecentAuthRequired    = errors.New("recent authentication is required")
 	ErrRateLimited           = errors.New("too many second-factor attempts")
 	ErrConflict              = errors.New("authentication state changed")
+	// ErrNotFound marks a definitely absent record, as opposed to a storage
+	// failure; mobile authentication answers the two differently.
+	ErrNotFound            = errors.New("authentication record not found")
+	ErrTwoFactorNotEnabled = errors.New("two-factor authentication is not enabled")
 )
 
 const OwnerID = "owner"
@@ -104,6 +108,11 @@ type Owner struct {
 	PasswordFailures        []time.Time `bson:"password_failures,omitempty" json:"-"`
 	CreatedAt               time.Time   `bson:"created_at" json:"created_at"`
 	UpdatedAt               time.Time   `bson:"updated_at" json:"updated_at"`
+	// MobileDeviceEpoch is a random value replaced by "revoke all mobile
+	// devices". A device issued under another epoch is invalid; web sessions
+	// are unaffected.
+	MobileDeviceEpoch string             `bson:"mobile_device_epoch,omitempty" json:"-"`
+	MobileLoginGrants []mobileLoginGrant `bson:"mobile_login_grants,omitempty" json:"-"`
 }
 
 func (o Owner) MFAEnabled() bool { return o.MFA != nil }
@@ -138,12 +147,14 @@ const (
 	CredentialPasswordSetup CredentialType = "password_setup"
 	CredentialLoginMFA      CredentialType = "login_mfa"
 	CredentialService       CredentialType = "service"
+	CredentialMobile        CredentialType = "mobile_device"
 )
 
 type Principal struct {
 	Type             CredentialType `json:"credential_type"`
 	Owner            Owner          `json:"owner"`
 	Session          *WebSession    `json:"-"`
+	Device           *MobileDevice  `json:"-"`
 	MFAEnabled       bool           `json:"mfa_enabled"`
 	MFARequired      bool           `json:"mfa_required"`
 	RecentUntil      *time.Time     `json:"recent_until,omitempty"`
