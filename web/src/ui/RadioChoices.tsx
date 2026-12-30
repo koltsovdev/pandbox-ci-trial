@@ -7,6 +7,7 @@ type RadioOption<T extends string> = {
   value: T;
   label: string;
   hint?: ReactNode;
+  disabled?: boolean;
 };
 
 export function RadioChoices<T extends string>({ label, value, options, disabled, busy, appearance = "popover", onChange }: {
@@ -22,7 +23,7 @@ export function RadioChoices<T extends string>({ label, value, options, disabled
   const unavailable = disabled || busy;
   const inputProps = (option: RadioOption<T>) => ({
     type: "radio", name, value: option.value, checked: value === option.value,
-    disabled: unavailable, onChange: () => onChange(option.value),
+    disabled: unavailable || option.disabled, onChange: () => onChange(option.value),
   });
   if (appearance === "stacked") {
     return <fieldset className="ui-radio-choices" data-appearance={appearance} aria-busy={busy} disabled={unavailable}>

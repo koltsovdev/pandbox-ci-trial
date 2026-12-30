@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
 	"github.com/koltsovdev/pandbox/internal/workspace"
@@ -113,6 +115,83 @@ func TestWorkspaceSubscribeStartsFullSnapshot(t *testing.T) {
 		for read(t, second, "").Type != "heartbeat" {
 		}
 	})
+}
+
+func TestWorkspaceStreamWithPerformanceMetrics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	manager, err := workspace.NewManager(ctx, workspaceStreamSource{}, workspace.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	cfg := readyHandlerConfig(NewReadiness(), "")
+	cfg.Auth, err = auth.NewService(browserDiagnosticRepository{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordedFeedOpens{}
+	cfg.Sessions, cfg.Workspace, cfg.FeedOpens = &session.Service{}, manager, sink
+	handler, err := NewHandler(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The close handshake can finish before the handler records the stream.
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	diagnostics.FlushTraffic(nil)
+	conn, _, err := websocket.Dial(ctx, server.URL+"/v1/workspace/stream", &websocket.DialOptions{
+		Subprotocols: []string{workspace.Subprotocol},
+		HTTPHeader:   http.Header{"Cookie": {auth.SessionCookieName + "=browser-secret"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if err := wsjson.Write(ctx, conn, workspace.Subscribe{Type: "subscribe"}); err != nil {
+		t.Fatal(err)
+	}
+	var frame workspace.Message
+	if err := wsjson.Read(ctx, conn, &frame); err != nil || frame.Type != "snapshot.begin" {
+		t.Fatalf("first frame = %q, err = %v", frame.Type, err)
+	}
+	if err := conn.Close(websocket.StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if len(sink.groups) != 1 || sink.groups[0] != "workspace" {
+		t.Fatalf("HTTP groups = %v", sink.groups)
+	}
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	diagnostics.FlushTraffic(nil)
+	decoder := json.NewDecoder(&logs)
+	for decoder.More() {
+		var event map[string]any
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event["event"] == "http_traffic_stats" {
+			for key := range event {
+				if strings.HasSuffix(key, "_requests") {
+					t.Fatalf("workspace counted as ordinary HTTP: %v", event)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("missing HTTP traffic report")
 }
 
 func TestWorkspaceCloseRetainsProtocolCodeAndRedactsPeerReason(t *testing.T) {

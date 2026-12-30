@@ -78,16 +78,22 @@ func (s *eventSender) authorizeFileDispatch(ctx context.Context) error {
 }
 
 func (s *eventSender) writeFile(ctx context.Context, send func(context.Context) error) error {
+	prepare := func(ctx context.Context) (delivery.PreparedWrite, error) {
+		if err := s.checkFileAuthority(ctx); err != nil {
+			return delivery.PreparedWrite{}, err
+		}
+		return delivery.PreparedWrite{
+			Authorize: s.authorizeFileDispatch,
+			Send:      func() error { return send(ctx) },
+		}, nil
+	}
+	if isMarkedPost(ctx) {
+		request, cancel := context.WithTimeout(ctx, restRequestTimeout)
+		defer cancel()
+		return s.pacer.AttemptPrepared(request, prepare)
+	}
 	for delay := outputAuthorityRetryInterval; ; delay = min(2*delay, filePostAuthorityRetryMax) {
-		err := s.pacer.WritePrepared(ctx, func(ctx context.Context) (delivery.PreparedWrite, error) {
-			if err := s.checkFileAuthority(ctx); err != nil {
-				return delivery.PreparedWrite{}, err
-			}
-			return delivery.PreparedWrite{
-				Authorize: s.authorizeFileDispatch,
-				Send:      func() error { return send(ctx) },
-			}, nil
-		})
+		err := s.pacer.WritePrepared(ctx, prepare)
 		if !errors.Is(err, errFileRoomUnconfirmed) {
 			return err
 		}
@@ -130,14 +136,11 @@ func (s *eventSender) sendFileExport(ctx context.Context, room conversation.Conv
 	if scope, ok := ctx.Value(replayWriteContextKey{}).(replayWriteScope); ok {
 		var key deliveryWriteKey
 		receipt, key = scope.receipt("create/" + scope.key.part)
-		found, err := receipt.readback(ctx, s.worker.client, key, scope.writes.recovering, s.checkLink)
+		found, err := receipt.readback(ctx, s.worker.client, key, scope.writes.recovering, s.checkLink, validFilePostReceipt)
 		if err != nil {
 			return delivery.Result{Outcome: delivery.Unconfirmed, Err: err}
 		}
 		if found.ID != "" {
-			if len(found.FileIDs) != 1 {
-				return delivery.Result{Outcome: delivery.Unconfirmed, Err: errResponse}
-			}
 			return s.attachExport(ctx, room, event, found.FileIDs[0])
 		}
 		if receipt.uploadedFileID != "" {
@@ -255,6 +258,10 @@ func fileReadReason(err error) error {
 	default:
 		return errFileReadFailed
 	}
+}
+
+func validFilePostReceipt(found post) bool {
+	return len(found.FileIDs) == 1 && found.FileIDs[0] != ""
 }
 
 func (s *eventSender) attachExport(ctx context.Context, room conversation.Conversation, event conversation.Event, fileID string) delivery.Result {

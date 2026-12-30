@@ -18,7 +18,7 @@ type telegramAPI struct {
 	auth    authAPI
 }
 
-func (api telegramAPI) register(mux *http.ServeMux) {
+func (api telegramAPI) register(mux routes) {
 	const base = "/api/v1/integrations/telegram"
 	mux.HandleFunc("GET "+base, api.auth.requireBrowserPrincipal(api.get))
 	mux.HandleFunc("PUT "+base, api.auth.ownerBrowserMutation(api.configure))
