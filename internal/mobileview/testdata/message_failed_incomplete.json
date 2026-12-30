@@ -1,0 +1,20 @@
+{
+  "message": {
+    "id": "message-5e3",
+    "to": "peer",
+    "state": "failed",
+    "state_reason": "provider_refused",
+    "delivery": "steer",
+    "revision": 1,
+    "text": "A text stored before its block was V1's",
+    "attachments": [
+      {
+        "file": "screenshot.png"
+      }
+    ],
+    "accepted_at": "2026-12-02T12:08:00Z",
+    "incomplete": {
+      "reason_code": "text_composed"
+    }
+  }
+}

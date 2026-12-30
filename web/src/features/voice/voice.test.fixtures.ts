@@ -1,6 +1,7 @@
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
 import { VoiceController, type VoiceTarget } from "./voiceController";
+import type { VoiceDependencies } from "./voiceTypes";
 
 export class FakeTrack {
   stopped = false;
@@ -25,14 +26,21 @@ export class FakeRecorder {
   }
 }
 
-export function harness(options: { transcribe?: (audio: Blob) => Promise<{ text: string }>; startFails?: boolean } = {}) {
+export function harness(options: {
+  transcribe?: (audio: Blob) => Promise<{ text: string }>;
+  startFails?: boolean;
+  maxSeconds?: VoiceDependencies["maxSeconds"];
+  openLevel?: VoiceDependencies["openLevel"];
+  drafts?: VoiceDependencies["drafts"];
+} = {}) {
   const recorders: FakeRecorder[] = [];
   const streams: FakeTrack[][] = [];
   let grant: (stream: MediaStream) => void = () => {};
   let deny: (reason: unknown) => void = () => {};
   const getUserMedia = vi.fn(() => new Promise<MediaStream>((resolve, reject) => { grant = resolve; deny = reject; }));
-  const transcribe = vi.fn((audio: Blob, _name: string, _signal: AbortSignal) => (options.transcribe ?? (async () => ({ text: "hello\nworld" })))(audio));
+  const transcribe = vi.fn((audio: Blob, _name: string, _signal: AbortSignal, _recordingMs?: number) => (options.transcribe ?? (async () => ({ text: "hello\nworld" })))(audio));
   const controller = new VoiceController({
+    owner: "test-owner",
     getUserMedia,
     createRecorder: () => {
       const recorder = new FakeRecorder();
@@ -40,8 +48,10 @@ export function harness(options: { transcribe?: (audio: Blob) => Promise<{ text:
       recorders.push(recorder);
       return recorder as unknown as MediaRecorder;
     },
+    openLevel: options.openLevel,
+    drafts: options.drafts,
     transcribe,
-    now: () => 1_000,
+    maxSeconds: options.maxSeconds,
   });
   const pasted: string[] = [];
   let pasteAllowed = true;

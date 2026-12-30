@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "conversation_not_active",
+      "message": "Conversation does not take messages now"
+    }
+  },
+  "status": 409
+}
