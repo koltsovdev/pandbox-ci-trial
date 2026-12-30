@@ -7,6 +7,34 @@ import (
 	"time"
 )
 
+func TestWebInputProvenanceSurvivesLostPayloadAcknowledgement(t *testing.T) {
+	h := newSoloHarness(t, "codex")
+	request := SendRequest{OwnerID: "owner", ConversationID: h.pair.ID, IdempotencyKey: "first", To: Primary,
+		Text: "line one\nline two", FromWeb: true}
+	h.fault(func(m *memoryRepository, _ *fakeExecutions) { m.lostPayloadAcks = 1 })
+	if _, err := h.service.SendMessage(t.Context(), request); !errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("lost payload acknowledgment = %v", err)
+	}
+	request.FromWeb = false
+	first, err := h.service.SendMessage(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := h.service.SendMessage(t.Context(), request)
+	if err != nil || same.ID != first.ID {
+		t.Fatalf("replayed message = %+v, %v", same, err)
+	}
+	request.IdempotencyKey = "api"
+	if _, err := h.service.SendMessage(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("both distinct inputs stored", func() bool { return len(h.eventsOf(EventUserInput)) == 2 })
+	events := h.eventsOf(EventUserInput)
+	if events[0].WebInputText() != request.Text || events[0].Data["message_id"] != first.ID || events[1].WebInputText() != "" {
+		t.Fatalf("input provenance: %+v", events)
+	}
+}
+
 // A user's message to Claude that runs a session-switching command is
 // refused before it is stored: the process would go on under a session V1
 // does not follow, and the message would wait forever. Other commands and

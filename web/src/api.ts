@@ -1,5 +1,5 @@
 import type { ConversationSnapshot, ConversationSummary, HistoryCursor, HistoryPage } from "./features/conversationHistory/types";
-import type { HistorySource } from "./features/conversationHistory/rows";
+import type { MessageFilterCategory } from "./features/conversationHistory/messageFilterCategories";
 import type { StorageView } from "./features/statistics/types";
 import type { AgentKind, LaunchKind } from "./agents";
 import {
@@ -68,24 +68,57 @@ export interface TimeZoneSettings {
   revision: number;
 }
 
-export type SandboxLimitIssueCode = "unconfirmed" | "identity_conflict" | "cpu_quota_conflict" | "update_rejected";
+export interface GitIdentity {
+  name: string;
+  email: string;
+}
 
-export interface SandboxLimitApplication {
-  total: number | null;
-  applied: number;
-  failed: number;
-  unconfirmed: number;
-  code?: "inventory_unconfirmed";
-  issues?: { container_id: string; code: SandboxLimitIssueCode }[];
+// Empty name and email mean nothing is saved and new sandboxes use default.
+export interface GitIdentitySettings extends GitIdentity {
+  revision: number;
+  default: GitIdentity;
+}
+
+export interface SandboxPoolAmount {
+  nano_cpus: number;
+  memory_bytes: number;
+}
+
+/** The saved sandbox limits. Revision 0: none were ever saved. */
+export interface SandboxLimitSettings {
+  revision: number;
+  cpu_percent?: number;
+  memory_gb?: number;
+}
+
+/** Null until Docker Engine capacity is known and current. */
+export interface SandboxEngineCapacity {
+  cpus: number;
+  memory_bytes: number;
+  observed_at: string;
 }
 
 export interface SandboxLimits {
-  settings: { revision: number; cpu_percent?: number; memory_gb?: number };
-  capacity: { cpus: number; memory_bytes: number; observed_at: string } | null;
-  apply?: SandboxLimitApplication;
+  settings: SandboxLimitSettings;
+  capacity: SandboxEngineCapacity | null;
+  pool?: SandboxPool;
 }
 
-export type OwnerFeedSource = HistorySource;
+export interface SandboxPool {
+  state: "active" | "blocked" | "unavailable";
+  outcome: "protected" | "unavailable" | "close_sandboxes" | "not_confirmed";
+  reason?: string;
+  container_id?: string;
+  budget?: { host_physical_cpus?: number; capacity: SandboxPoolAmount; reserved: SandboxPoolAmount; budget: SandboxPoolAmount };
+  applied?: SandboxPoolAmount;
+  cpu_update_pending?: boolean;
+  sandbox?: SandboxPoolAmount;
+  usage?: SandboxPoolAmount;
+  affected?: string[];
+  containers?: { sandboxes: number; services: number; preparation: number; outside: number };
+}
+
+export type OwnerFeedSource = MessageFilterCategory["ownerSources"][number];
 
 export interface OwnerView {
   hidden_feed_sources: OwnerFeedSource[];
@@ -115,17 +148,6 @@ export interface ThemeSettings {
   sandbox_name_style?: SandboxNameStyle;
 }
 import { newIdentity } from "./identity";
-
-/** Experimental pair mode limits, stored on the server. */
-export interface PairSettings {
-  revision: number;
-  idle_seconds: number;
-  max_message_chars: number;
-  queue_limit: number;
-  messages_per_minute: number;
-}
-export type PairSettingKey = Exclude<keyof PairSettings, "revision">;
-export type PairSettingsLimits = Record<PairSettingKey, { min: number; max: number }>;
 
 export type MattermostChannelHeaderMode = "off" | "without_context" | "full";
 
@@ -160,12 +182,15 @@ export type TelegramStatusCardMode = "off" | "without_context" | "full";
 
 export type ChatAuthorDisplay = "automatic" | "line" | "bot_only";
 
+export type ChatMessageSource = Extract<MessageFilterCategory, { messengerOptional: true }>["id"];
+
 export interface ChatPresentation {
   thinking_details: boolean;
   author_display: ChatAuthorDisplay;
+  disabled_message_sources?: ChatMessageSource[];
 }
 
-export type MattermostPresentationPatch = Partial<Pick<ChatPresentation, "author_display">>;
+export type MattermostPresentationPatch = Partial<Pick<ChatPresentation, "author_display" | "disabled_message_sources">>;
 
 export interface TelegramSettings {
   bot_id: string;
@@ -203,6 +228,12 @@ export interface AuthState {
   token_action_until?: string;
   recheck_at?: string;
   session_expires_at?: string;
+}
+// Manager names the diagnostics it collects; a missing flag is off.
+export interface CurrentSessionReply {
+  owner: Owner;
+  auth: AuthState;
+  diagnostics?: { feed_open_timing?: boolean };
 }
 export interface LoginResult {
   next_action: "authenticated" | "set_password" | "verify_two_factor";
@@ -285,9 +316,16 @@ export interface Preparation {
   max_attempts: number;
   infrastructure_retries: number;
   next_attempt_at?: string;
+  source?: string;
+  solving?: boolean;
   retry_available_at?: string;
   reason_code?: string;
   reason?: string;
+  // Display name of the component the reason is about, e.g. "PostgreSQL".
+  component?: string;
+  // How the profile selects that component's version.
+  selector_kind?: "latest" | "exact";
+  failed_at?: string;
   can_retry: boolean;
   observed_at: string;
   percentage: number | null;
@@ -344,6 +382,29 @@ export interface PreparationQueue {
   reason?: string;
   observed_at: string;
   revision: number;
+  // The live Worker's service image observations, one per digest. Service
+  // downloads run outside the preparation slots and never change the counts.
+  service_images?: ServiceImageStatus[];
+}
+// Display only: a profile is admitted without its service images.
+export interface ServiceImageStatus {
+  id: string;
+  version: string;
+  image: string;
+  state: "available" | "pulling" | "waiting_for_download" | "waiting" | "blocked" | "unknown";
+  reason_code?: string;
+  reason?: string;
+  next_attempt_at?: string;
+  observed_at?: string;
+  // The viewer's own last sandbox start of this image in this release.
+  last_start?: ServiceStartMark;
+}
+export interface ServiceStartMark {
+  outcome: "started" | "failed" | "not_checked";
+  stage?: ServiceStartFailure["stage"];
+  reason_code?: string;
+  exit_code?: number;
+  at?: string;
 }
 export interface EnvironmentProfilesSnapshot {
   profiles: EnvironmentProfile[];
@@ -383,6 +444,7 @@ export interface EnvironmentProfile {
   ready?: EnvironmentResolution;
   status: "preparing" | "ready" | "failed";
   failure?: string;
+  service_images?: ServiceImageStatus[];
 }
 export interface MiseTool {
   short: string;
@@ -526,6 +588,14 @@ export type AgentCatalogEntry = {
   efforts: AgentOption[];
 };
 export type AgentCatalog = Partial<Record<AgentKind, AgentCatalogEntry>>;
+export type AgentSelection = { kind: AgentKind; model: string; effort: string };
+/** The messenger between sandboxes: off, the sandboxes of the same repository, or all of the owner's. */
+export type MessengerMode = "off" | "project" | "all";
+export type RecentConversationConfiguration = {
+  participants: { role: "primary" | "peer"; agent: AgentSelection }[]; succeeded_at?: string;
+  messenger?: boolean; messenger_scope?: "project"; ask_questions?: boolean;
+};
+export type RecentAgentModel = AgentSelection & { succeeded_at?: string };
 
 /** Activity evidence of one execution. A runtime older than pending_since leaves it absent: activity unknown. */
 export type ExecutionObservation = {
@@ -538,12 +608,35 @@ export type ExecutionObservation = {
   pending_operations?: { boundary: string; started_at: string }[];
 };
 
+// Why a service did not start in this sandbox, from its first start or its
+// last retry. It stays while a retry is recovering.
+export interface ServiceStartFailure {
+  stage: "not_started" | "exited" | "not_ready";
+  reason_code: string;
+  exit_code?: number;
+  message: string;
+  observed_at: string;
+}
+
+export interface SessionService {
+  id: string;
+  version: string;
+  image: string;
+  connection: string;
+  state: "preparing" | "ready_at_start" | "ready" | "recovering" | "degraded" | "deleting" | (string & {});
+  start_failure?: ServiceStartFailure;
+}
+
 export interface Session {
+  display_title: string;
   title?: string;
   session_mode?: "pair" | "solo";
-  session_integration?: "api" | "mattermost" | "telegram" | "unknown";
+  session_integration?: "api" | "mattermost" | "telegram" | "none" | "unknown";
   conversation_activity?: { working: boolean | null } | null;
   last_activity_at?: string;
+  /** Its agent can put questions to the user. */
+  asks_questions?: boolean;
+  open_questions?: number[];
   execution_observation?: ExecutionObservation | null;
   recap?: { summary: string; updated_at: string };
   recap_enabled?: boolean;
@@ -551,7 +644,10 @@ export interface Session {
   task_description?: string;
   launch_mode?: "interactive" | "headless";
   repository_path?: string;
-  agent_selection?: { kind: AgentKind; model: string; effort: string };
+  repository_web_url?: string;
+  checkout_branch?: string;
+  checkout_commit?: string;
+  agent_selection?: AgentSelection;
   agent_selection_revision?: number;
   view_revision?: number;
   first_work_ready_at?: string;
@@ -575,15 +671,10 @@ export interface Session {
   profile_id?: string;
   profile_revision?: number;
   environment?: EnvironmentResolution;
-  services?: {
-    id: string;
-    version: string;
-    image: string;
-    connection: string;
-    state: string;
-  }[];
+  services?: SessionService[];
   status: string;
   failure?: string;
+  cleanup_pending?: boolean;
   provisioning_phase?: string;
   provisioning?: Provisioning;
   deletion_requested_at?: string;
@@ -596,6 +687,148 @@ export interface Session {
   created_at: string;
 }
 
+export interface QuestionImage {
+  caption: string;
+  type: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  width: number;
+  height: number;
+  size: number;
+}
+export interface QuestionOption {
+  label: string;
+  pros: string;
+  cons: string;
+  effort_hours: number;
+}
+export interface QuestionForm {
+  context: string;
+  problem: string;
+  options: QuestionOption[];
+  recommended: number;
+  reason: string;
+  details?: string;
+}
+/** The place of a card on the Questions page and what it is about. */
+interface CardPlace {
+  /** Counts the questions and the merge requests of a conversation together. */
+  number: number;
+  question: string;
+  asked_at: string;
+  blocks_task: boolean;
+  conversation_id: string;
+  session_id: string;
+  sandbox?: Session["display_identity"];
+  repository?: string;
+}
+export interface QuestionAction {
+  action_id?: string;
+  conversation_id: string;
+  number: number;
+  kind: "answer" | "merge_decision";
+  action?: MergeAction;
+  sha?: string;
+  target_branch?: string;
+  state: "pending" | "executing" | "checking" | "cancelled" | "executed" | "failed";
+  undo_until?: string;
+  waiting_since?: string;
+  can_undo: boolean;
+  choice?: number;
+  choice_label?: string;
+  text?: string;
+  reason_code?: string;
+  reason?: string;
+}
+export type QuestionActionResponse = { action: QuestionAction; server_time: string };
+export type PendingQuestion = (Question | MergeQuestion) & {
+  action: QuestionAction & { state: "pending" | "executing" | "checking"; action_id: string; undo_until: string };
+};
+/** An open question. */
+export interface Question extends CardPlace, QuestionForm {
+  images?: QuestionImage[];
+  last_action?: QuestionAction;
+  state: "open" | (string & {});
+}
+/** A closed question keeps its wording, images and outcome. */
+export interface ClosedQuestion extends CardPlace, Partial<QuestionForm> {
+  images?: QuestionImage[];
+  last_action?: QuestionAction;
+  state: "answered" | "withdrawn" | "room_closed" | (string & {});
+  closed_at?: string;
+  choice?: number;
+  choice_label?: string;
+  answer?: string;
+  close_reason?: string;
+  message_state?: "accepted" | "sending" | "delivered" | "unknown" | "failed" | "canceled" | (string & {});
+}
+/** A merge request that waits for the user: its checks have passed. */
+export interface MergeQuestion extends CardPlace {
+  last_action?: QuestionAction;
+  merge: {
+    host?: "github";
+    merge_method?: "squash" | "rebase";
+    iid: number;
+    url: string;
+    done: string;
+    checked: string;
+    attention: string;
+    source_branch: string;
+    target_branch: string;
+    /** The commit the user decides about. */
+    sha: string;
+    files: number;
+    additions: number;
+    deletions: number;
+    /** The connected token may merge and close it. */
+    can_decide: boolean;
+    /** Absent when the project has no pipeline for it. */
+    pipeline?: { id: number; url: string; status: string; seconds: number; finished_at?: string; optional_failed?: number };
+  };
+}
+export type MergeAction = "merge" | "merge_delete_branch" | "close" | "return";
+export interface Finding {
+  severity: "blocker" | "critical" | "major" | "minor" | "info" | (string & {});
+  description: string;
+  path: string;
+  line?: number;
+  url?: string;
+}
+export interface PipelineJob {
+  name: string;
+  stage: string;
+  status: string;
+  url: string;
+  optional: boolean;
+  seconds: number;
+  runs: number;
+  /** The Code Quality report of a failed job; `more` counts findings beyond these. */
+  code_quality?: { unreadable: boolean; findings: Finding[]; more: number };
+}
+export interface PipelineJobs {
+  jobs: PipelineJob[];
+  /** The host has more jobs than these. */
+  more: boolean;
+}
+export interface QuestionList {
+  answer_max_chars?: number;
+  pending?: PendingQuestion[];
+  server_time?: string;
+  open: Question[];
+  /** Absent in the answer of an older V1. */
+  merges?: MergeQuestion[];
+  closed: ClosedQuestion[];
+}
+/** How many sandboxes the owner has and may have. Used can exceed a lowered maximum. */
+export interface SandboxCount {
+  used: number;
+  maximum: number;
+  ceiling: number;
+  revision: number;
+}
+export interface SandboxNames {
+  set: string;
+  revision: number;
+  sets: { key: string; label: string; examples: string[] }[];
+}
 export interface RecapDefaults {
   recap_enabled: boolean;
   revision: number;
@@ -728,6 +961,7 @@ export interface ClaudeContextSettings {
  percentage_base: "threshold" | "window";
 }
 export interface IntegrationStatus {
+  voice_max_seconds?: number;
   login?: CodexLogin;
   gitlab: boolean;
   github?: boolean;
@@ -746,9 +980,26 @@ export interface IntegrationStatus {
     check_running?: boolean;
     check_stage?: string;
     diagnostic?: string;
+    subscription_limits?: SubscriptionUsage;
   };
 }
+/** Usage of a connected subscription. No windows is an answer: the provider limits nothing now. */
+export interface SubscriptionUsage {
+  plan?: string;
+  measured_at: string;
+  windows: SubscriptionWindow[];
+}
+/** One usage limit; its scope and duration identify it. */
+export interface SubscriptionWindow {
+  /** The model the limit is for: its name from Codex, an opaque key from Claude Code. A general limit has none. */
+  scope?: string;
+  duration_minutes: number;
+  used_percent: number;
+  resets_at: string;
+  measured_at: string;
+}
 export interface CodexConnectionStatus {
+  subscription_limits?: SubscriptionUsage;
   can_launch: boolean;
   credentials_saved?: boolean;
   instance_id?: string;
@@ -957,11 +1208,40 @@ async function request<T>(
   return body as T;
 }
 
+// Keep small answers alive if the tab closes. Fetch shares 64 KiB across
+// outstanding keepalive bodies, including unrelated requests from the page.
+const maxKeepaliveAnswerBytes = 32 * 1024;
+const answerKeepaliveBudgetBytes = 60 * 1024;
+let pendingAnswerBytes = 0;
+
+async function postQuestionAction(path: string, value: object, key: string) {
+  const body = JSON.stringify({ ...value, undo: true });
+  const bytes = new TextEncoder().encode(body).length;
+  const keepalive = bytes <= maxKeepaliveAnswerBytes && pendingAnswerBytes + bytes <= answerKeepaliveBudgetBytes;
+  if (keepalive) pendingAnswerBytes += bytes;
+  try {
+    return await request<QuestionActionResponse>(path, {
+      method: "POST", headers: { "Idempotency-Key": key }, body, keepalive,
+    });
+  } finally {
+    if (keepalive) pendingAnswerBytes -= bytes;
+  }
+}
+
 export const api = {
   sessionConversations: (id: string, signal?: AbortSignal) =>
     request<{ current: ConversationSummary | null; conversations: ConversationSummary[] }>(`/v1/sessions/${encodeURIComponent(id)}/conversations`, { signal, cache: "no-store" }),
   conversationSnapshot: (id: string, signal?: AbortSignal) =>
     request<{ conversation: ConversationSnapshot }>(`/v1/conversations/${encodeURIComponent(id)}`, { signal, cache: "no-store" }),
+  changeMessenger: (id: string, mode: MessengerMode, expected: MessengerMode) =>
+    request<{ mode: MessengerMode; changed: boolean }>(`/v1/conversations/${encodeURIComponent(id)}/messenger`, {
+      method: "PATCH", body: JSON.stringify({ mode, expected }),
+    }),
+  sendConversationMessage: (id: string, text: string, key: string, clientRef: string, signal?: AbortSignal,
+    attachments?: readonly { file: string }[]) =>
+    request<{ message: { id: string; state: string; client_ref?: string } }>(`/v1/conversations/${encodeURIComponent(id)}/messages`, {
+      method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({ to: "primary", text, client_ref: clientRef, attachments }), signal,
+    }),
   conversationEventsPage: (id: string, cursor?: HistoryCursor, signal?: AbortSignal) => {
     const query = cursor ? cursor.before === undefined ? `?after_seq=${cursor.after}` : `?before_seq=${cursor.before}` : "";
     return request<HistoryPage>(`/v1/conversations/${encodeURIComponent(id)}/history${query}`, { signal, cache: "no-store" });
@@ -980,7 +1260,7 @@ export const api = {
       "/api/v1/auth/status",
     ),
   me: (signal?: AbortSignal) =>
-    request<{ owner: Owner; auth: AuthState }>("/api/v1/auth/me", { signal }),
+    request<CurrentSessionReply>("/api/v1/auth/me", { signal }),
   login: (username: string, password: string) =>
     request<LoginResult>("/api/v1/auth/login", {
       method: "POST",
@@ -1050,10 +1330,11 @@ export const api = {
       "/api/v1/integrations/openai",
       { method: "PUT", body: JSON.stringify({ key }) },
     ),
-  transcribe: (audio: Blob, fileName: string, signal?: AbortSignal) => {
+  transcribe: (audio: Blob, fileName: string, signal?: AbortSignal, recordingMs?: number) => {
     const body = new FormData();
     body.append("audio", audio, fileName);
-    return request<{ text: string }>("/api/v1/voice/transcriptions", {
+    const query = recordingMs ? `?recording_ms=${recordingMs}` : "";
+    return request<{ text: string }>(`/api/v1/voice/transcriptions${query}`, {
       method: "POST",
       body,
       signal,
@@ -1434,19 +1715,53 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ expected_revision, time_zone }),
     }),
+  gitIdentitySettings: (signal?: AbortSignal) =>
+    request<GitIdentitySettings>("/v1/settings/git-identity", { signal, cache: "no-store" }),
+  saveGitIdentitySettings: (expected_revision: number, name: string, email: string) =>
+    request<GitIdentitySettings>("/v1/settings/git-identity", {
+      method: "PUT",
+      body: JSON.stringify({ expected_revision, name, email }),
+    }),
   sandboxLimits: (signal?: AbortSignal) =>
     request<SandboxLimits>("/v1/settings/sandbox-limits", { signal, cache: "no-store" }),
-  saveSandboxLimits: (expected_revision: number, cpu_percent: number, memory_gb: number, signal?: AbortSignal) =>
-    request<SandboxLimits>("/v1/settings/sandbox-limits", {
-      method: "PUT",
-      body: JSON.stringify({ expected_revision, cpu_percent, memory_gb }),
-      signal,
+  questions: async (signal?: AbortSignal) => {
+    const list = await request<QuestionList>("/v1/questions", { signal, cache: "no-store" });
+    if (!Array.isArray(list?.open) || !Array.isArray(list?.closed)) throw new Error("Incomplete question list");
+    return list;
+  },
+  questionImage: (conversation: string, number: number, index: number, signal: AbortSignal, preview?: "card" | "thumb") =>
+    request<Blob>(`/v1/conversations/${encodeURIComponent(conversation)}/questions/${number}/images/${index}${preview ? `?preview=${preview}` : ""}`, { signal, cache: "no-store" }, undefined, "blob"),
+  answerQuestion: (conversation: string, number: number, answer: { choice: number; text: string }, key: string) =>
+    postQuestionAction(`/v1/conversations/${encodeURIComponent(conversation)}/questions/${number}/answer`, answer, key),
+  undoQuestion: (conversation: string, number: number, key: string) =>
+    request<QuestionActionResponse>(`/v1/conversations/${encodeURIComponent(conversation)}/questions/${number}/undo`, {
+      method: "POST", headers: { "Idempotency-Key": key }, keepalive: true,
     }),
-  reapplySandboxLimits: (expected_revision: number, signal?: AbortSignal) =>
-    request<SandboxLimits>("/v1/settings/sandbox-limits/reapply", {
-      method: "POST",
-      body: JSON.stringify({ expected_revision }),
-      signal,
+  undoQuestionAction: (conversation: string, action: string) =>
+    request<QuestionActionResponse>(`/v1/conversations/${encodeURIComponent(conversation)}/question-actions/${encodeURIComponent(action)}/undo`, {
+      method: "POST", keepalive: true,
+    }),
+  decideMergeRequest: (conversation: string, number: number, decision: { action: MergeAction; sha: string; target_branch: string; text: string }, key: string) =>
+    postQuestionAction(`/v1/conversations/${encodeURIComponent(conversation)}/merge-requests/${number}/decision`, decision, key),
+  undoMergeDecision: (conversation: string, number: number, key: string) =>
+    request<QuestionActionResponse>(`/v1/conversations/${encodeURIComponent(conversation)}/merge-requests/${number}/undo`, {
+      method: "POST", headers: { "Idempotency-Key": key }, keepalive: true,
+    }),
+  mergeRequestPipeline: (conversation: string, number: number, signal?: AbortSignal) =>
+    request<PipelineJobs>(`/v1/conversations/${encodeURIComponent(conversation)}/merge-requests/${number}/pipeline`, { signal, cache: "no-store" }),
+  sandboxCount: (signal?: AbortSignal) =>
+    request<SandboxCount>("/v1/settings/sandbox-count", { signal, cache: "no-store" }),
+  saveSandboxMaximum: (expected_revision: number, maximum: number) =>
+    request<SandboxCount>("/v1/settings/sandbox-count", {
+      method: "PUT",
+      body: JSON.stringify({ expected_revision, maximum }),
+    }),
+  sandboxNames: (signal?: AbortSignal) =>
+    request<SandboxNames>("/v1/settings/sandbox-names", { signal, cache: "no-store" }),
+  saveSandboxNames: (expected_revision: number, set: string) =>
+    request<SandboxNames>("/v1/settings/sandbox-names", {
+      method: "PUT",
+      body: JSON.stringify({ expected_revision, set }),
     }),
   recapDefaults: (signal?: AbortSignal) =>
     request<RecapDefaults>("/v1/settings/session-recap", { signal, cache: "no-store" }),
@@ -1455,18 +1770,6 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ expected_revision, recap_enabled }),
     }),
-  pairSettings: () =>
-    request<{ settings: PairSettings; limits: PairSettingsLimits }>(
-      "/v1/settings/pair",
-    ),
-  savePairSettings: (expected_revision: number, settings: PairSettings) =>
-    request<{ settings: PairSettings; limits: PairSettingsLimits }>(
-      "/v1/settings/pair",
-      {
-        method: "PUT",
-        body: JSON.stringify({ ...settings, expected_revision }),
-      },
-    ),
   mattermostSettings: (signal?: AbortSignal) =>
     request<MattermostSettings>("/api/v1/integrations/mattermost", { signal }),
   saveMattermostSettings: (input: MattermostSettingsInput) =>
@@ -1506,6 +1809,22 @@ export const api = {
   measureStorage: () => request<StorageView>("/v1/settings/storage/refresh", { method: "POST" }),
   resourceHistory: () =>
     request<{ samples: ResourceSnapshot[] }>("/v1/resources/history"),
+  recentConversationConfigurations: (signal?: AbortSignal) =>
+    request<{ configurations: RecentConversationConfiguration[]; models?: RecentAgentModel[] }>("/v1/conversations/recent-configurations", { signal }),
+  createConversation: (
+    repository: string, profile: { id: string; revision: number }, primary: AgentSelection,
+    agentFullAccess: boolean, key: string, signal?: AbortSignal, messenger: MessengerMode = "off", peer?: AgentSelection, askQuestions = false,
+  ) =>
+    request<{ conversation: ConversationSnapshot }>("/v1/conversations", {
+      method: "POST", headers: { "Idempotency-Key": key, Prefer: "respond-async" },
+      body: JSON.stringify({
+        profile_id: profile.id, profile_revision: profile.revision, repository_id: repository,
+        agent_full_access: agentFullAccess, participants: [{ role: "primary", agent: primary }, ...(peer ? [{ role: "peer", agent: peer }] : [])],
+        ...(messenger === "all" ? { messenger: true } : messenger === "project" ? { messenger_scope: "project" } : {}),
+        ...(askQuestions ? { ask_questions: true } : {}),
+      }),
+      signal,
+    }),
   createSession: (
     repository_id: string | undefined,
     capabilities: string[],
@@ -1514,6 +1833,7 @@ export const api = {
     idempotencyKey: string = newIdentity(),
     signal?: AbortSignal,
     agentFullAccess = false,
+    agentSelection?: AgentSelection,
   ) =>
     request<{ session: Session }>(
       "/v1/sessions",
@@ -1526,6 +1846,7 @@ export const api = {
           profile_id: profile.id,
           profile_revision: profile.revision,
           agent_full_access: agentFullAccess,
+          ...(agentSelection ? { agent_selection: agentSelection } : {}),
           ...(initial_terminal ? { initial_terminal } : {}),
         }),
         signal,
@@ -1540,6 +1861,11 @@ export const api = {
     request<{ session: Session }>(
       `/v1/sessions/${encodeURIComponent(id)}/services/${encodeURIComponent(serviceID)}/retry`,
       { method: "POST" },
+    ),
+  cancelCreation: (id: string, signal?: AbortSignal) =>
+    request<{ session?: Session } | undefined>(
+      `/v1/sessions/${encodeURIComponent(id)}?cancel_creation=true`,
+      { method: "DELETE", signal },
     ),
   deleteSession: (id: string, force = false, signal?: AbortSignal) =>
     request<{ session?: Session } | undefined>(

@@ -1,0 +1,109 @@
+{
+  "id": "profile-1a2b",
+  "name": "Go and Mongo",
+  "revision": 3,
+  "status": "preparing",
+  "created_at": "2026-12-02T12:00:00Z",
+  "updated_at": "2026-12-02T12:08:00Z",
+  "definition": {
+    "componentOrder": [
+      "tool:go",
+      "service:mongo"
+    ],
+    "tools": [
+      {
+        "id": "go",
+        "selector": {
+          "kind": "latest"
+        }
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "selector": {
+          "kind": "latest"
+        }
+      }
+    ]
+  },
+  "candidate": {
+    "definition": {
+      "componentOrder": [
+        "tool:go",
+        "service:mongo"
+      ],
+      "tools": [
+        {
+          "id": "go",
+          "selector": {
+            "kind": "latest"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "latest"
+          }
+        }
+      ]
+    },
+    "state": "verifying"
+  },
+  "admission": {
+    "state": "admitted",
+    "next_attempt_at": "2026-12-02T12:09:00Z"
+  },
+  "preparation": {
+    "identity": "prep-9c1d",
+    "profile_revision": 3,
+    "state": "running",
+    "stage": "service_images",
+    "attempt": 1,
+    "max_attempts": 3,
+    "can_retry": false,
+    "percentage": 60
+  },
+  "ready": {
+    "tools": [
+      {
+        "id": "go",
+        "version": "1.26.1"
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "version": "8.0.4",
+        "mongo_mode": "replica_set"
+      }
+    ],
+    "browser": {
+      "id": "chromium",
+      "version": "140.0.7339.80"
+    },
+    "valid_until": "2026-12-02T12:30:00Z"
+  },
+  "desired": {
+    "tools": [
+      {
+        "id": "go",
+        "version": "1.26.1"
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "version": "8.0.4",
+        "mongo_mode": "replica_set"
+      }
+    ],
+    "browser": {
+      "id": "chromium",
+      "version": "140.0.7339.80"
+    },
+    "valid_until": "2026-12-02T12:30:00Z"
+  }
+}

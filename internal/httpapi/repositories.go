@@ -25,7 +25,7 @@ type repositoryAPI struct {
 	sessions sessionAPI
 }
 
-func (api repositoryAPI) register(mux *http.ServeMux) {
+func (api repositoryAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/repositories", api.sessions.authorize("repositories:read", api.list))
 	mux.HandleFunc("GET /v1/repositories/recent", api.sessions.authorize("repositories:read", api.recent))
 	mux.HandleFunc("GET /v1/repositories/{id}", api.sessions.authorize("repositories:read", api.get))
@@ -101,7 +101,7 @@ func logRepositorySource(r *http.Request, outcome repositories.SourceOutcome) {
 func (api repositoryAPI) get(w http.ResponseWriter, r *http.Request, ownerID string) {
 	r = observeRepositoryRequests(r, "repository_get")
 	get := api.client.Get
-	if r.Context().Value(repositoryAuthKindKey{}) == repositoryBrowser && r.Header.Get("X-Pandbox-Repository-Purpose") == "display" {
+	if requestAuthKind(r.Context()) == authBrowser && r.Header.Get("X-Pandbox-Repository-Purpose") == "display" {
 		if metadata, ok := api.client.(interface {
 			GetMetadata(context.Context, string, string) (repositories.Repository, error)
 		}); ok {
