@@ -1,47 +1,36 @@
-import { memo, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { AGENTS, isAgentKind } from "../../agents";
+import { memo, useEffect, useState, type RefObject } from "react";
+import { IconUser } from "@tabler/icons-react";
+import { AGENTS, agentBadgeURL, isAgentKind } from "../../agents";
 import { api, APIError } from "../../api";
+import { Attachments } from "../../ui/Attachments";
+import type { AttachmentFile, UploadState } from "../../ui/attachmentTypes";
 import { Button } from "../../ui/Button";
 import { DateTime } from "../../ui/DateTime";
-import { Disclosure, DisclosureIndicator } from "../../ui/Disclosure";
-import { ExpandableContent } from "../../ui/ExpandableContent";
 import { Markdown } from "../../ui/Markdown";
 import { Tooltip } from "../../ui/Tooltip";
 import { formatNumber } from "../../ui/formatNumber";
-import { DeliveryStatus } from "./DeliveryStatus";
-import { humanize, numberField, objectField, textField, toolDetails, type HistoryRow } from "./rows";
+import { attachmentDisplayName, attachmentMessageBody } from "./attachmentNames";
+import { DeliveryStatus, PendingSendNotice } from "./DeliveryStatus";
+import { historyInputAuthor } from "./messageFilterCategories";
+import { feedAgentLabel, humanize, isPandboxInput, isRestart, numberField, objectField, questionNumber, textField, toolDetails, type HistoryRow } from "./rows";
 import type { HistoryEvent } from "./types";
+import { Card, CardContent, Details, type Expansion } from "./HistoryCard";
+import { MessengerNotice, ProcessStart, ReadyRow } from "./InstructionRows";
+import { QuestionRow } from "./QuestionRow";
 import type { FeedPost } from "./projectFeed";
 
-const roleLabels: Record<string, string> = { primary: "Primary", peer: "Peer" };
-
-function roleLabel(value: string | undefined) {
-  return value ? roleLabels[value] : undefined;
+/** Pandbox itself wrote it, also when it names the agent it is about. */
+function fromPandbox(event: HistoryEvent) {
+  return isPandboxInput(event) || event.type === "agent.messenger" || event.type === "agent.process" && !isRestart(event);
 }
 
-function author(event: HistoryEvent) {
-  if (event.type === "user.input") return "Owner or API client";
-  if (event.type.startsWith("sandbox.message")) return "Pandbox";
-  return event.agent === "codex" ? "Codex" : event.agent === "claude" ? "Claude Code" : roleLabel(event.role) ?? "Pandbox";
-}
-
-export type Expansion = {
-  expandedSections: ReadonlySet<string>; setOpen: (key: string, open: boolean) => void;
-  expandedCard?: string; setExpandedCard: (key?: string) => void;
-};
-
-function CardContent({ id, expansion, children }: { id: string; expansion: Expansion; children: ReactNode }) {
-  return <ExpandableContent expanded={expansion.expandedCard === id}
-    onChange={open => expansion.setExpandedCard(open ? id : undefined)}>{children}</ExpandableContent>;
-}
-
-function Details({ id, title, children, expansion }: { id: string; title: string; children: ReactNode; expansion: Expansion }) {
-  const open = expansion.expandedSections.has(id);
-  return <Disclosure className="history-details" open={open}
-    onToggle={event => expansion.setOpen(id, event.currentTarget.open)}
-    summary={<summary><DisclosureIndicator>{title}</DisclosureIndicator></summary>}>
-    {open && children}
-  </Disclosure>;
+function author(event: HistoryEvent, pair: boolean, agents: ReadonlyMap<string, string>) {
+  if (fromPandbox(event) || event.type.startsWith("sandbox.message")) return "Pandbox";
+  if (event.type === "user.input") return questionNumber(event.data) === undefined ? historyInputAuthor : "Your answer from Questions";
+  const name = isAgentKind(event.agent) ? AGENTS[event.agent].label : undefined;
+  return event.role === "primary" || event.role === "peer"
+    ? feedAgentLabel(event.role, pair, name, agents)
+    : name ?? "Pandbox";
 }
 
 function TextDetails({ id, title, value, expansion }: { id: string; title: string; value?: string; expansion: Expansion }) {
@@ -63,19 +52,6 @@ function formatDuration(ms: number) {
   const seconds = Math.floor(ms / 1000);
   if (seconds < 60) return `${ms / 1000}s`;
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-}
-
-function Card({ title, status, tone, preview, children }: {
-  title: ReactNode; status?: ReactNode; tone?: "warning" | "danger"; children?: ReactNode;
-  preview?: { id: string; expansion: Expansion };
-}) {
-  const body = <div className="history-card-body">
-    <div className="history-card-header"><strong>{title}</strong>{status && <span className="history-card-status">{status}</span>}</div>
-    {children}
-  </div>;
-  return <div className={preview ? "history-card history-tool-card" : "history-card"} data-tone={tone}>
-    {preview ? <CardContent {...preview}>{body}</CardContent> : body}
-  </div>;
 }
 
 function toolTarget(name: string, details: string | undefined): { caption: string; value: string; code?: boolean } | undefined {
@@ -185,74 +161,64 @@ function PlanCard({ row }: { row: FeedPost }) {
   </Card>;
 }
 
-type FileLink = { name: string; size?: number; seq?: number };
+type FileLink = { name: string; storageName?: string; size?: number; seq?: number; upload?: UploadState };
 
-function FileDownload({ file, sandbox, conversation, active }: { file: FileLink; sandbox: string; conversation: string; active: boolean }) {
-  const [status, setStatus] = useState<"waiting" | "missing" | "failed">();
-  const request = useRef<AbortController | undefined>(undefined);
-  useEffect(() => () => request.current?.abort(), []);
+const missingFile = (error: unknown) => error instanceof APIError && (error.status === 404 || error.status === 400);
 
-  async function download() {
-    const controller = new AbortController();
-    request.current = controller;
-    setStatus("waiting");
-    try {
-      const content = await (file.seq === undefined
-        ? api.sessionFile(sandbox, file.name, controller.signal)
-        : api.conversationFile(conversation, file.seq, controller.signal));
-      if (controller.signal.aborted) return;
-      const url = URL.createObjectURL(content);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = file.name;
-      link.click();
-      URL.revokeObjectURL(url);
-      setStatus(undefined);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setStatus(err instanceof APIError && (err.status === 404 || err.status === 400) ? "missing" : "failed");
-    }
-  }
-
-  return <div className="history-file">
-    {!active || status === "missing"
-      ? <><span dir="auto">{file.name}</span><span className="history-muted">File unavailable</span></>
-      : <Button appearance="editor" variant="link" className="history-file-link" onClick={() => void download()} disabled={status === "waiting"}
-          aria-label={`Download ${file.name}`}>{status === "waiting" ? "Downloading…" : file.name}</Button>}
-    {file.size !== undefined && <span className="history-muted">{formatNumber(file.size)} bytes</span>}
-    {status === "failed" && <span role="alert">Download failed. Try again.</span>}
-  </div>;
+function Files({ files, sandbox, conversation, active }: { files: readonly FileLink[]; sandbox: string; conversation: string; active: boolean }) {
+  if (!files.length) return null;
+  return <Attachments isMissing={missingFile} files={files.map((file, index): AttachmentFile => ({
+    key: `${file.seq ?? file.storageName ?? file.name}:${index}`,
+    name: file.name, size: file.size, upload: file.upload, unavailable: !active,
+    fetch: signal => file.seq === undefined
+      ? api.sessionFile(sandbox, file.storageName ?? file.name, signal)
+      : api.conversationFile(conversation, file.seq, signal),
+  }))} />;
 }
 
-function filesFrom(data: HistoryEvent["data"]): FileLink[] {
+// Only "uploading" is in progress; any other state but "uploaded" is not uploaded.
+const uploadState = (state: string | undefined): UploadState | undefined =>
+  state === undefined || state === "uploaded" ? undefined : state === "uploading" || state === "failed" ? state : "waiting";
+
+function filesFrom(data: HistoryEvent["data"], ref?: string) {
   if (!Array.isArray(data?.attachments)) return [];
   return data.attachments.flatMap(file => {
     if (!file || typeof file !== "object") return [];
-    const name = textField(file, "file");
-    return name ? [{ name, size: numberField(file, "size") }] : [];
+    const storageName = textField(file, "file");
+    if (!storageName) return [];
+    const state = textField(file, "state");
+    return [{ name: attachmentDisplayName(storageName, ref), storageName, size: numberField(file, "size"),
+      upload: uploadState(state) }];
   });
 }
 
-function MessageCard({ row, sandbox, active, expansion, agents }: {
-  row: HistoryRow; sandbox: string; active: boolean; expansion: Expansion; agents: ReadonlyMap<string, string>;
-}) {
+function routingLabel(role: string | undefined, pair: boolean, agents: ReadonlyMap<string, string>, kind?: string) {
+  const name = isAgentKind(kind) ? AGENTS[kind].label : role ? agents.get(role) : undefined;
+  return role === "primary" || role === "peer" ? feedAgentLabel(role, pair, name, agents) : name;
+}
+
+function MessageCard({ row, sandbox, active, expansion, agents, pair }: Pick<PostProps, "row" | "sandbox" | "active" | "expansion" | "agents" | "pair">) {
   const { event, updates } = row;
   const edit = updates.filter(update => update.type === "message.edited").at(-1);
   const data = edit?.data ?? event.data;
   const text = textField(data, "text");
-  const files = filesFrom(data);
+  const files = filesFrom(data, textField(event.data, "client_ref"));
+  const body = event.type === "user.input" && !row.local && Array.isArray(data?.attachments) &&
+    files.length === data.attachments.length
+    ? attachmentMessageBody(text, files.map(file => file.storageName))
+    // The byline already tells where the message came from.
+    : event.type === "user.input" && questionNumber(event.data) !== undefined
+      ? text?.replace(/^(?:Answer from the Questions page|Update from Pandbox, not from the user):\n(#\d+) /, "**$1** ") : text;
   const sender = textField(event.data, "from");
   const recipient = textField(event.data, "to");
-  const fromAgent = textField(event.data, "from_agent");
-  const toAgent = textField(event.data, "to_agent");
-  const from = isAgentKind(fromAgent) ? AGENTS[fromAgent].label : sender && (agents.get(sender) ?? roleLabel(sender));
-  const to = isAgentKind(toAgent) ? AGENTS[toAgent].label : recipient && (agents.get(recipient) ?? roleLabel(recipient));
-  const recipientLabel = event.type === "user.input" && recipient === "primary" ? undefined : roleLabel(recipient);
+  const from = routingLabel(sender, pair, agents, textField(event.data, "from_agent"));
+  const to = routingLabel(recipient, pair, agents, textField(event.data, "to_agent"));
+  const showRecipient = recipient && (event.type !== "user.input" || recipient !== "primary");
   return <>
     {from && to ? <div className="history-byline"><strong>{from} → {to}</strong></div>
-      : recipientLabel && <div className="history-muted">To {recipientLabel}</div>}
-    {text && <CardContent id={row.key} expansion={expansion}><Markdown text={text} /></CardContent>}
-    {files.map((file, index) => <FileDownload key={`${file.name}:${index}`} file={file} sandbox={sandbox} conversation={event.conversation_id} active={active} />)}
+      : showRecipient && to && <div className="history-muted">To {to}</div>}
+    {body && <CardContent id={row.key} expansion={expansion}><Markdown text={body} /></CardContent>}
+    <Files files={files} sandbox={sandbox} conversation={event.conversation_id} active={active} />
   </>;
 }
 
@@ -293,7 +259,7 @@ const eventTitles: Record<string, string> = {
   "sandbox.message.refused": "Sandbox message refused",
 };
 
-function Observation({ row, expansion, agents }: { row: HistoryRow; expansion: Expansion; agents: ReadonlyMap<string, string> }) {
+function Observation({ row, expansion, agents, pair }: Pick<PostProps, "row" | "expansion" | "agents" | "pair">) {
   const { event } = row;
   const data = event.data;
   const state = textField(data, "state") ?? textField(data, "status") ?? textField(data, "phase");
@@ -302,16 +268,15 @@ function Observation({ row, expansion, agents }: { row: HistoryRow; expansion: E
   const percentage = numberField(data, "percentage");
   const sandbox = textField(data, "sandbox");
   if (event.type === "conversation.status" && state === "active") {
-    const names = [...agents.values()];
-    return <p className="history-message-body">{names.length > 1 ? "Pair is ready" : "Ready"}{names.length > 0 ? `: ${names.join(" and ")}.` : "."}</p>;
+    return <ReadyRow row={row} expansion={expansion} pair={pair} agents={agents} />;
   }
   if (event.type === "operation.state" && state === "noop" && reason === "target_ended") {
-    return <p className="history-message-body">{author(event)}’s target turn has ended.</p>;
+    return <p className="history-message-body">{author(event, pair, agents)}’s target turn has ended.</p>;
   }
   const tone = state === "failed" || reason === "agent_error" || reason === "start_failed" ? "danger"
     : state === "unknown" || state === "unavailable" || event.type.endsWith(".refused") ? "warning" : undefined;
-  const from = roleLabel(textField(data, "from"));
-  const to = roleLabel(textField(data, "to"));
+  const from = routingLabel(textField(data, "from"), pair, agents);
+  const to = routingLabel(textField(data, "to"), pair, agents);
   return <>
     <div className={tone ? "history-event-notice" : undefined} data-tone={tone}>
       <strong>{eventTitles[event.type] ?? humanize(event.type)}{state && ` · ${humanize(state)}`}</strong>
@@ -330,7 +295,7 @@ function ThinkingText({ event }: { event: HistoryEvent }) {
   </>;
 }
 
-function RowContent({ row, sandbox, active, expansion, agents, fullText }: PostProps & { fullText?: boolean }) {
+function RowContent({ row, sandbox, active, expansion, agents, pair, fullText }: PostProps & { fullText?: boolean }) {
   const { event } = row;
   const { data } = event;
   switch (event.type) {
@@ -355,18 +320,25 @@ function RowContent({ row, sandbox, active, expansion, agents, fullText }: PostP
       return <p className="history-notice">Agent output was lost{data?.reason ? ` · ${humanize(String(data.reason))}` : ""}.</p>;
     case "agent.file.export": {
       const name = textField(data, "name");
-      return <Card title="File export">
-        <div className="history-file-row">
-          <p>Shared a file.</p>
-          {name && <FileDownload file={{ name, size: numberField(data, "size"), seq: event.seq }} sandbox={sandbox} conversation={event.conversation_id} active={active} />}
-        </div>
-      </Card>;
+      return <>
+        <p className="history-message-body">Shared a file.</p>
+        <Files files={name ? [{ name, size: numberField(data, "size"), seq: event.seq }] : []}
+          sandbox={sandbox} conversation={event.conversation_id} active={active} />
+      </>;
     }
+    case "user.question":
+      return <QuestionRow row={row} active={active} />;
     case "message":
     case "user.input":
-      return <MessageCard row={row} sandbox={sandbox} active={active} expansion={expansion} agents={agents} />;
+      return <MessageCard row={row} sandbox={sandbox} active={active} expansion={expansion} agents={agents} pair={pair} />;
+    case "agent.process":
+      return <ProcessStart row={row} expansion={expansion} pair={pair}>
+        <Observation row={row} expansion={expansion} agents={agents} pair={pair} />
+      </ProcessStart>;
+    case "agent.messenger":
+      return <MessengerNotice row={row} expansion={expansion} />;
     default:
-      return <Observation row={row} expansion={expansion} agents={agents} />;
+      return <Observation row={row} expansion={expansion} agents={agents} pair={pair} />;
   }
 }
 
@@ -391,7 +363,7 @@ function Done({ event, viewport }: { event: HistoryEvent; viewport: RefObject<HT
   const boundary = viewport.current ?? undefined;
   return <div className="history-done-anchor"><Tooltip opened={pinned ?? (focused ? true : undefined)} position="bottom-end"
     middlewares={{ shift: { boundary, padding: 4 }, flip: { boundary, fallbackPlacements: ["top-end", "left-start", "left-end"], padding: 4 } }}
-    label={<div className="history-done-details">
+    label={<div className="history-done-details" style={boundary && { maxHeight: Math.max(0, boundary.clientHeight - 28) }}>
     <strong>Done</strong>
     {details.length > 0 && <dl>{details.map(([label, value]) =>
       <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
@@ -426,22 +398,22 @@ function AnchorStatus({ row, expansion }: { row: FeedPost; expansion: Expansion 
 export const HistoryRowContent = memo(function HistoryRowContent(props: PostProps) {
   const { row, expansion } = props;
   const { event } = row;
-  const input = event.type === "user.input";
-  const name = author(event);
-  const agent = event.agent === "codex" || event.agent === "claude" ? `/agent-icons/${event.agent}.png` : undefined;
-  const icon = input ? props.ownerAvatar : agent;
-  const role = !input && props.pair && roleLabel(event.role);
+  const input = event.type === "user.input" && !isPandboxInput(event);
+  const name = author(event, props.pair, props.agents);
+  const agent = isAgentKind(event.agent) ? agentBadgeURL(event.agent) : undefined;
+  const icon = input ? props.ownerAvatar : fromPandbox(event) ? undefined : agent;
   const outcome = row.outcome ?? (event.type === "agent.turn" ? event : undefined);
   const done = outcome?.data?.status === "completed" ? outcome : undefined;
+  const showDoneLabel = done && row.hideBody && !row.thinking.length && !row.tools.length && !row.replies.length;
   const kind = row.anchored ? "anchor" : input ? "owner" : event.type.startsWith("sandbox.message") ? "messenger"
     : ["agent.text", "message", "agent.turn"].includes(event.type) ? "post" : "notice";
   return <article className="history-row-content" data-kind={kind} aria-label={row.anchored ? `${name} activity` : `${name} event`}>
     {icon ? <img className="history-avatar" src={icon} alt="" /> : <span className="history-avatar" aria-hidden="true">
-      {name[0]}
+      {input ? <IconUser size="65%" stroke={1.65} /> : name[0]}
     </span>}
     <div className="history-post-body">
       <header className="history-byline">
-        <strong>{name}</strong>{role && <span className="history-muted">{role}</span>}
+        <strong>{name}</strong>
         <span className="history-byline-time">
           {(!row.anchored || !row.continuation) && <DateTime value={event.at} style="time" showZone={false} seconds={false} />}
           {!row.hideBody && <DeliveryStatus row={row} />}
@@ -456,9 +428,11 @@ export const HistoryRowContent = memo(function HistoryRowContent(props: PostProp
           <ol className="history-thread">{row.tools.map(tool => <li key={tool.key}><ToolCard row={tool} expansion={expansion} /></li>)}</ol>
         </Details>}
         {row.replies.map(reply => <RowContent {...props} key={reply.key} row={reply} fullText />)}
+        {showDoneLabel && <p>Done</p>}
         {done && <Done event={done} viewport={props.viewport} />}
         {row.anchored && <AnchorStatus row={row} expansion={expansion} />}
       </div>
+      {row.local && <PendingSendNotice local={row.local} />}
     </div>
   </article>;
 });

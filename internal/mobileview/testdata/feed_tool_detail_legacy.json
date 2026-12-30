@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "e:80",
+  "origin_seq": 80,
+  "rev": 80,
+  "input": "{\"command\":\"go test ./...\"}",
+  "output": "café ",
+  "input_recovered": true
+}

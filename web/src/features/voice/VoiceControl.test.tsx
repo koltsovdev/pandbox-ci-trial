@@ -38,7 +38,7 @@ describe("Voice control", () => {
     h.grant();
     await h.flush();
     expect(screen.getByRole("button", { name: "Stop and transcribe" }).textContent).toMatch(/Stop \d+:\d\d/);
-    expect(screen.getByText(/Press Esc to cancel/)).toBeTruthy();
+    expect(screen.getByText(/Press Esc to cancel/)).toHaveTextContent(/Recording \d+:\d\d \/ 5:00/);
   });
 
   it("offers Insert only in the original terminal; the dock offers Copy", async () => {
@@ -56,7 +56,7 @@ describe("Voice control", () => {
     render(<VoiceDock controller={h.controller} blocked={false} />);
     expect(screen.getByRole("button", { name: "Copy" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Insert" })).toBeDisabled();
-    expect(screen.getByText("Audio is sent to OpenAI with your API key.")).toBeTruthy();
+    expect(screen.queryByText("Audio is sent to OpenAI with your API key.")).not.toBeInTheDocument();
   });
 
   it("keeps Stop and Cancel reachable in the dock while a dialog makes the terminal inert", async () => {

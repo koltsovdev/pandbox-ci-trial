@@ -487,7 +487,7 @@ func TestTelegramWizardWaitsForConfirmationOfTheSameCreate(t *testing.T) {
 		f.links.link = link
 		wizardCommand(w, testGroup, 3, "/new")
 		if r.wizardBlocked != "" || r.wizardCard != nil || len(f.source.created) != 0 ||
-			f.wizardEditCount("A conversation is running in this channel. Close it first with /close.") != 1 {
+			f.wizardEditCount("This conversation has ended. Send /disconnect before starting a new one.") != 1 {
 			t.Fatal("a confirmed exact link did not resolve the blocked wizard")
 		}
 	})

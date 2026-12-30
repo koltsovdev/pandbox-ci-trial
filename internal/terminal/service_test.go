@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/agents"
@@ -971,93 +972,95 @@ func TestRecoverSessionLeavesUnconfirmedRestartFenceStarting(t *testing.T) {
 func TestTerminalMonitorRecoversPreviousStartingOwnerAndConcurrentClose(t *testing.T) {
 	for _, scenario := range []string{"owner disappears", "close during inspect", "close wins projection CAS"} {
 		t.Run(scenario, func(t *testing.T) {
-			service, repository, runtime := newTerminalService(t)
-			defer service.Shutdown()
-			record := seedPendingTerminal(t, repository, pendingTerminalRequest("previous-starting-owner", "terminal"))
-			runtime.terminals = map[string]runtimeTerminal{
-				record.ID: {ID: record.ID, OperationID: record.OperationID, SpecFingerprint: record.RequestFingerprint,
-					Generation: record.Generation, RuntimeIncarnation: record.RuntimeIncarnation,
-					Status: StateStarting, DisplayState: DisplayRestoring, ProcessProfileID: record.ProcessProfileID,
-					ProcessProfileDigest: record.ProcessProfileDigest, ProcessSpecDigest: strings.Repeat("b", 64)},
-			}
-			var inspections atomic.Int32
-			var closeErr error
-			closeAttempted := make(chan struct{})
-			const closeOperation = "user-close"
-			runtime.beforeInspect = func() {
-				if inspections.Add(1) != 2 {
-					return
+			synctest.Test(t, func(t *testing.T) {
+				service, repository, runtime := newTerminalService(t)
+				defer service.Shutdown()
+				record := seedPendingTerminal(t, repository, pendingTerminalRequest("previous-starting-owner", "terminal"))
+				runtime.terminals = map[string]runtimeTerminal{
+					record.ID: {ID: record.ID, OperationID: record.OperationID, SpecFingerprint: record.RequestFingerprint,
+						Generation: record.Generation, RuntimeIncarnation: record.RuntimeIncarnation,
+						Status: StateStarting, DisplayState: DisplayRestoring, ProcessProfileID: record.ProcessProfileID,
+						ProcessProfileDigest: record.ProcessProfileDigest, ProcessSpecDigest: strings.Repeat("b", 64)},
 				}
-				runtime.mu.Lock()
-				delete(runtime.terminals, record.ID)
-				runtime.mu.Unlock()
-				if scenario == "close during inspect" {
-					runtime.failTerminate.Store(true)
-					_, closeErr = service.Close(t.Context(), "owner", record.ID, closeOperation, false)
-					runtime.failTerminate.Store(false)
-					close(closeAttempted)
-				}
-			}
-			if scenario == "close wins projection CAS" {
-				var closeOnce sync.Once
-				runtime.terminationReply = func(reply runtimeTerminal) runtimeTerminal {
-					closeOnce.Do(func() {
-						var updated bool
-						updated, closeErr = repository.TransitionTerminal(t.Context(), record.ID, StateStarting, StateStopping,
-							map[string]any{"close_operation_id": closeOperation, "stop_requested_at": time.Now().UTC()})
-						if closeErr == nil && !updated {
-							closeErr = ErrConflict
-						}
+				var inspections atomic.Int32
+				var closeErr error
+				closeAttempted := make(chan struct{})
+				const closeOperation = "user-close"
+				runtime.beforeInspect = func() {
+					if inspections.Add(1) != 2 {
+						return
+					}
+					runtime.mu.Lock()
+					delete(runtime.terminals, record.ID)
+					runtime.mu.Unlock()
+					if scenario == "close during inspect" {
+						runtime.failTerminate.Store(true)
+						_, closeErr = service.Close(t.Context(), "owner", record.ID, closeOperation, false)
+						runtime.failTerminate.Store(false)
 						close(closeAttempted)
-					})
-					return reply
+					}
 				}
-			}
+				if scenario == "close wins projection CAS" {
+					var closeOnce sync.Once
+					runtime.terminationReply = func(reply runtimeTerminal) runtimeTerminal {
+						closeOnce.Do(func() {
+							var updated bool
+							updated, closeErr = repository.TransitionTerminal(t.Context(), record.ID, StateStarting, StateStopping,
+								map[string]any{"close_operation_id": closeOperation, "stop_requested_at": time.Now().UTC()})
+							if closeErr == nil && !updated {
+								closeErr = ErrConflict
+							}
+							close(closeAttempted)
+						})
+						return reply
+					}
+				}
 
-			if err := service.Reconcile(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				current, err := service.Get(t.Context(), "owner", record.ID)
-				if err != nil {
+				if err := service.Reconcile(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				service.mu.Lock()
-				_, monitoring := service.monitors[record.ID]
-				service.mu.Unlock()
-				if monitoring || current.State != StateEnded {
-					time.Sleep(10 * time.Millisecond)
-					continue
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					current, err := service.Get(t.Context(), "owner", record.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					service.mu.Lock()
+					_, monitoring := service.monitors[record.ID]
+					service.mu.Unlock()
+					if monitoring || current.State != StateEnded {
+						time.Sleep(10 * time.Millisecond)
+						continue
+					}
+					if runtime.opens.Load() != 0 {
+						t.Fatalf("monitor redispatched %d opens", runtime.opens.Load())
+					}
+					if scenario == "owner disappears" {
+						assertInterruptedOpen(t, current)
+						if runtime.terminations.Load() != 1 || service.audit.Snapshot().AuditEventsTotal != 1 {
+							t.Fatalf("terminations=%d audit=%d", runtime.terminations.Load(), service.audit.Snapshot().AuditEventsTotal)
+						}
+					} else {
+						select {
+						case <-closeAttempted:
+						default:
+							t.Fatal("expected a concurrent close")
+						}
+						if (scenario == "close during inspect" && !errors.Is(closeErr, io.ErrClosedPipe)) ||
+							(scenario == "close wins projection CAS" && closeErr != nil) {
+							t.Fatalf("concurrent close error=%v", closeErr)
+						}
+						if current.ClosedAt == nil || current.CloseOperationID != closeOperation ||
+							current.EndReason != EndUserTerminated || current.StartFailureStage != "" ||
+							service.audit.Snapshot().AuditEventsTotal != 0 {
+							t.Fatalf("user close did not converge: %+v", current)
+						}
+					}
+					return
 				}
-				if runtime.opens.Load() != 0 {
-					t.Fatalf("monitor redispatched %d opens", runtime.opens.Load())
-				}
-				if scenario == "owner disappears" {
-					assertInterruptedOpen(t, current)
-					if runtime.terminations.Load() != 1 || service.audit.Snapshot().AuditEventsTotal != 1 {
-						t.Fatalf("terminations=%d audit=%d", runtime.terminations.Load(), service.audit.Snapshot().AuditEventsTotal)
-					}
-				} else {
-					select {
-					case <-closeAttempted:
-					default:
-						t.Fatal("expected a concurrent close")
-					}
-					if (scenario == "close during inspect" && !errors.Is(closeErr, io.ErrClosedPipe)) ||
-						(scenario == "close wins projection CAS" && closeErr != nil) {
-						t.Fatalf("concurrent close error=%v", closeErr)
-					}
-					if current.ClosedAt == nil || current.CloseOperationID != closeOperation ||
-						current.EndReason != EndUserTerminated || current.StartFailureStage != "" ||
-						service.audit.Snapshot().AuditEventsTotal != 0 {
-						t.Fatalf("user close did not converge: %+v", current)
-					}
-				}
-				return
-			}
-			current, _ := service.Get(t.Context(), "owner", record.ID)
-			t.Fatalf("monitor did not settle terminal: %+v", current)
+				current, _ := service.Get(t.Context(), "owner", record.ID)
+				t.Fatalf("monitor did not settle terminal: %+v", current)
+			})
 		})
 	}
 }
@@ -1366,6 +1369,9 @@ func (r *terminalRepository) UpdateTerminalAgent(_ context.Context, id string, s
 	}
 	copy := metadata
 	record.Agent = &copy
+	if record.FirstAgentBoundAt == nil && state == StateRunning && metadata.ConfirmedBinding() {
+		record.FirstAgentBoundAt = metadata.ObservedAt
+	}
 	r.records[id] = record
 	return true, nil
 }
@@ -1442,6 +1448,9 @@ func applyTerminalFields(record *Record, fields map[string]any) error {
 	}
 	if value, ok := fields["started_at"].(time.Time); ok {
 		record.StartedAt = &value
+	}
+	if value, ok := fields["initial_model_recorded"].(bool); ok {
+		record.InitialModelRecorded = value
 	}
 	if value, ok := fields["runtime_incarnation"].(string); ok {
 		record.RuntimeIncarnation = value
@@ -2023,6 +2032,102 @@ func TestTerminalProjectionClearsReleasedRuntimeOwners(t *testing.T) {
 	}
 	if projected.ControllerID != "" || projected.SupervisorPID != 0 || projected.PayloadPID != 0 {
 		t.Fatalf("released runtime owners remained projected: %+v", projected)
+	}
+}
+
+type recentTerminalModels struct {
+	*terminalRepository
+	attempts int
+	failures int
+	models   []session.RecentAgentModel
+}
+
+func (r *recentTerminalModels) RecordRecentAgentModel(_ context.Context, owner string, model session.RecentAgentModel) error {
+	r.attempts++
+	if r.attempts <= r.failures || owner != "owner" {
+		return errors.New("model history unavailable")
+	}
+	r.models = append(r.models, model)
+	return nil
+}
+
+func TestInitialTerminalModelWaitsForTheAgentAndRetriesHistory(t *testing.T) {
+	ctx := t.Context()
+	started := time.Now().UTC()
+	bound := started.Add(time.Minute)
+	later := bound.Add(time.Second)
+	selection := session.AgentSelection{Kind: agents.Codex, Model: "gpt-6.1-sol", Effort: "medium"}
+	edited := session.AgentSelection{Kind: agents.Codex, Model: "gpt-6.2-sol", Effort: "high"}
+	sandbox := session.Record{ID: "session", OwnerID: "owner", Status: session.StateReady,
+		InitialTerminal: &session.InitialTerminalIntent{OperationID: "initial"},
+		AgentSelection:  &edited, AgentSelectionRevision: 2}
+	term := Record{ID: "tab", SessionID: sandbox.ID, OwnerID: sandbox.OwnerID, OperationID: "initial",
+		State: StateStarting, Generation: 1, LaunchKind: agents.Codex, RuntimeIncarnation: "incarnation",
+		Argv: []string{"/bin/bash", "-ic", `/opt/pandbox/runtime/bin/pandbox-codex-launch "$@" || exit "$?"; exec /bin/bash -i`,
+			"/opt/pandbox/runtime/bin/pandbox-codex-launch", "--model", "gpt-6.1-sol", "-c", `model_reasoning_effort="medium"`}}
+	sandbox.InitialTerminal.Argv = term.Argv
+	repo := &recentTerminalModels{terminalRepository: &terminalRepository{records: map[string]Record{term.ID: term}}, failures: 2}
+	runtime := &terminalAgentRuntime{}
+	sessions, err := session.NewService(&terminalSessionRepository{record: sandbox}, runtime, terminalProvisioner{}, terminalImages{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(ctx, repo, sessions, runtime, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := runtimeTerminal{ID: term.ID, Generation: term.Generation, RuntimeIncarnation: term.RuntimeIncarnation,
+		Status: StateRunning, StartedAt: &started}
+	apply := func() {
+		t.Helper()
+		term, err = service.apply(ctx, term, remote)
+		if err != nil || term.State != remote.Status {
+			t.Fatalf("state=%s err=%v", term.State, err)
+		}
+	}
+	apply()
+	if repo.attempts != 0 {
+		t.Fatal("a running shell established an agent's success")
+	}
+	remote.Agent = &AgentMetadata{Kind: agents.Codex, Binding: "root", Activity: "idle", ObservedAt: &bound, Revision: 2}
+	apply()
+	if repo.attempts != 1 || len(repo.models) != 0 {
+		t.Fatal("the first observed agent did not attempt to record its model")
+	}
+	remote.Agent, remote.Status, remote.EndedAt = nil, StateEnded, &later
+	apply()
+	if repo.attempts != 2 || len(repo.models) != 0 {
+		t.Fatal("terminal closure did not retry its first confirmed launch")
+	}
+	for range 2 {
+		if err := service.RecoverSession(ctx, sandbox); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := session.RecentAgentModel{AgentSelection: selection, SucceededAt: bound, SourceID: term.ID}
+	if repo.attempts != 3 || len(repo.models) != 1 || repo.models[0] != want {
+		t.Fatalf("attempts=%d written=%+v", repo.attempts, repo.models)
+	}
+}
+
+func TestInitialAgentModelRequiresMatchingLaunchArguments(t *testing.T) {
+	selection := session.AgentSelection{Kind: agents.Claude, Model: "claude-sonnet-5-5", Effort: "medium"}
+	argv := []string{"/bin/bash", "-ic", `/opt/pandbox/runtime/bin/pandbox-claude-launch "$@" || exit "$?"; exec /bin/bash -i`,
+		"/opt/pandbox/runtime/bin/pandbox-claude-launch", "--model", "claude-sonnet-5-5", "--effort", "medium"}
+	if actual, ok := initialAgentSelection(agents.Claude, argv); !ok || actual != selection {
+		t.Fatal("selected model and effort were present in the frozen launch")
+	}
+	argv[7] = "retired-effort"
+	selection.Effort = argv[7]
+	if actual, ok := initialAgentSelection(agents.Claude, argv); !ok || actual != selection {
+		t.Fatal("a retired effort was discarded from an already accepted launch")
+	}
+	argv[7] = "bad\neffort"
+	if _, ok := initialAgentSelection(agents.Claude, argv); ok {
+		t.Fatal("a malformed effort was accepted")
+	}
+	if _, ok := initialAgentSelection(agents.Claude, argv[:4]); ok {
+		t.Fatal("a launch without model arguments was accepted")
 	}
 }
 
