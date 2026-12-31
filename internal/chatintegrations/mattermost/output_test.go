@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -181,8 +182,12 @@ func TestAnswerSplitsDefinitivePayloadRejection(t *testing.T) {
 }
 
 func TestAnswerPartRetriesWithTheSameMattermostID(t *testing.T) {
+	synctest.Test(t, checkAnswerPartRetriesWithTheSameMattermostID)
+}
+
+func checkAnswerPartRetriesWithTheSameMattermostID(t *testing.T) {
 	attempts := make(chan post, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p post
 		_ = json.NewDecoder(r.Body).Decode(&p)
 		attempts <- p
@@ -195,7 +200,7 @@ func TestAnswerPartRetriesWithTheSameMattermostID(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	w := &worker{ctx: ctx, client: newClient(server.URL, "bot"), service: New(Dependencies{})}
+	w := &worker{ctx: ctx, client: pipeClient(server, "bot"), service: New(Dependencies{})}
 	identity := answerIdentity{prefix: "**Peer**\n\n", props: map[string]any{"from_webhook": "true"}}
 	sender := testEventSender(w, "room")
 	if result := sender.postAnswerPart(ctx, identity, "answer", nil); len(result) != 1 || !result.settled() {
@@ -210,8 +215,12 @@ func TestAnswerPartRetriesWithTheSameMattermostID(t *testing.T) {
 }
 
 func TestAnswerRateLimitDoesNotExtendUncertainPostWindow(t *testing.T) {
+	synctest.Test(t, checkAnswerRateLimitDoesNotExtendUncertainPostWindow)
+}
+
+func checkAnswerRateLimitDoesNotExtendUncertainPostWindow(t *testing.T) {
 	attempts := make(chan post, 4)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p post
 		_ = json.NewDecoder(r.Body).Decode(&p)
 		attempts <- p
@@ -225,7 +234,7 @@ func TestAnswerRateLimitDoesNotExtendUncertainPostWindow(t *testing.T) {
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	w := &worker{ctx: ctx, client: newClient(server.URL, "bot"), service: New(Dependencies{})}
+	w := &worker{ctx: ctx, client: pipeClient(server, "bot"), service: New(Dependencies{})}
 	sender := testEventSender(w, "room")
 	result := sender.postAnswerPart(ctx, answerIdentity{}, "answer", nil)
 	if result.outcome() != deliveryUnconfirmed || len(attempts) != 2 || ctx.Err() != nil {

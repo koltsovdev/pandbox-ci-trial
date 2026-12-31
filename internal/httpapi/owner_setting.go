@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"strings"
+
+	"github.com/koltsovdev/pandbox/internal/auth"
 )
 
 type ownerSetting[T any] struct {
@@ -14,17 +16,32 @@ type ownerSetting[T any] struct {
 	conflictMessage string
 	load            func(context.Context, string) (T, error)
 	describe        func(T) string
+	// device builds what a mobile device reads. Without it the setting is
+	// closed to devices; changing it always is.
+	device func(T) any
 }
 
-func (s ownerSetting[T]) register(mux *http.ServeMux, auth authAPI, update sessionHandler, respond func(http.ResponseWriter, *http.Request, T, error)) {
-	mux.HandleFunc("GET "+s.path, auth.authorizeOwnerBrowser(s.title, func(w http.ResponseWriter, r *http.Request, id string) {
+func (s ownerSetting[T]) register(mux routes, auth authAPI, update sessionHandler, respond func(http.ResponseWriter, *http.Request, T, error)) {
+	authorize := auth.authorizeOwnerBrowser
+	if s.device != nil {
+		authorize = auth.authorizeOwnerBrowserOrMobile
+	}
+	mux.HandleFunc("GET "+s.path, authorize(s.title, func(w http.ResponseWriter, r *http.Request, id string) {
 		value, err := s.load(r.Context(), id)
+		if _, call := mobileCaller(r); call == mobileCallVerified && err == nil {
+			writeJSON(w, http.StatusOK, s.device(value))
+			return
+		}
 		respond(w, r, value, err)
 	}))
 	mux.HandleFunc("PUT "+s.path, auth.mutation(auth.authorizeOwnerBrowser(s.title, update)))
 }
 
 func (a authAPI) authorizeOwnerBrowser(label string, next sessionHandler) http.HandlerFunc {
+	return a.authorizeOwnerPrincipal(label, func(w http.ResponseWriter, r *http.Request, p auth.Principal) { next(w, r, p.Owner.ID) })
+}
+
+func (a authAPI) authorizeOwnerPrincipal(label string, next principalHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 			writeAPIError(w, http.StatusForbidden, "browser_owner_required", label+" require an owner browser session")
@@ -35,7 +52,7 @@ func (a authAPI) authorizeOwnerBrowser(label string, next sessionHandler) http.H
 			writePrincipalError(w, err)
 			return
 		}
-		next(w, r, principal.Owner.ID)
+		next(w, r, principal)
 	}
 }
 
