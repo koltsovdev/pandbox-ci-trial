@@ -1,0 +1,53 @@
+@media (min-width: 761px) {
+  .app-shell .sidebar:has(.session-nav[data-list-drag]) { z-index: 19; }
+}
+@media (any-hover: hover) {
+  .app-shell .session-nav[data-can-drag] button:is([data-sandbox-id], [data-group-heading]) { cursor: grab; }
+}
+.app-shell .session-nav[data-list-drag] {
+  overflow-anchor: none;
+  user-select: none;
+  cursor: grabbing;
+}
+.app-shell .session-nav[data-can-drag][data-list-drag] button { cursor: grabbing; }
+.session-nav[data-list-drag="group"] .sidebar-projects { align-content: start; }
+.session-nav[data-list-drag="group"] .sidebar-projects > :first-child { margin-top: var(--drag-offset, 0); }
+.session-nav[data-list-drag="group"] section[data-group-id] > :not(h3) { display: none; }
+.app-shell .sidebar .session-nav[data-list-drag="group"] .sidebar-project-title { margin: 0; }
+/* Paint the API row itself so its bottom margin stays outside the placeholder. */
+.session-nav [data-drag-space]:not([data-sidebar-kind="api"]),
+.session-nav [data-drag-space][data-sidebar-kind="api"] > .session-row {
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  border-radius: var(--row-radius);
+}
+.session-nav [data-drag-space]:not([data-sidebar-kind="api"]) > *,
+.session-nav [data-drag-space][data-sidebar-kind="api"] > .session-row > * { visibility: hidden; }
+.session-create:has(.new-group-target) button { visibility: hidden; }
+.new-group-target {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  padding-inline: 1rem;
+  border-radius: var(--row-radius);
+  color: var(--color-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 26%, transparent);
+}
+.app-shell .session-create[data-drop-target] .new-group-target,
+.app-shell .session-nav [data-drop-target] {
+  background: color-mix(in srgb, var(--color-accent) 7%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--color-accent) 45%, transparent);
+  border-radius: 10px;
+  transition: background-color .12s, box-shadow .12s;
+}
+.session-nav .session-drag-card {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: 100;
+  pointer-events: none;
+  background: var(--color-surface);
+  border-radius: var(--row-radius);
+  box-shadow: 0 0 0 .5px var(--color-divider), 0 8px 24px var(--color-drag-shadow);
+}
+.app-shell .sidebar .sidebar-project.session-drag-card > .session-row { width: 100%; margin: 0; }

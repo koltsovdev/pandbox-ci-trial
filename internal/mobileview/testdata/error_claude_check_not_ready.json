@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "claude_check_not_ready",
+      "message": "Save the token and wait for delivery before checking the connection"
+    }
+  },
+  "status": 409
+}

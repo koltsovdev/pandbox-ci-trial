@@ -13,6 +13,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/tools"
+	"github.com/koltsovdev/pandbox/internal/workspace"
 )
 
 type toolCatalog interface {
@@ -58,7 +59,7 @@ func logCatalogRefreshAccepted(r *http.Request, kind, id string, request tools.C
 	}
 }
 
-func (api toolAPI) register(mux *http.ServeMux) {
+func (api toolAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/components/search", api.sessions.authorize("sessions:read", api.searchComponents))
 	mux.HandleFunc("GET /v1/components/{kind}/{id}/versions", api.sessions.authorize("sessions:read", api.componentVersions))
 	mux.HandleFunc("POST /v1/components/{kind}/{id}/versions/refresh", api.sessions.authorize("sessions:write", api.refreshComponentVersions))
@@ -188,7 +189,7 @@ func (api toolAPI) componentVersions(w http.ResponseWriter, r *http.Request, _ s
 	api.observeCatalogRead(r, result)
 	writeJSON(w, 200, result)
 }
-func (api toolAPI) refreshComponentVersions(w http.ResponseWriter, r *http.Request, _ string) {
+func (api toolAPI) refreshComponentVersions(w http.ResponseWriter, r *http.Request, ownerID string) {
 	catalog, ok := api.catalog.(interface {
 		RequestComponentVersions(context.Context, string, string, tools.CatalogRequest) (tools.ComponentVersionResult, error)
 	})
@@ -227,6 +228,10 @@ func (api toolAPI) refreshComponentVersions(w http.ResponseWriter, r *http.Reque
 	}
 	logCatalogRefreshAccepted(r, r.PathValue("kind"), r.PathValue("id"), command, result)
 	api.observeCatalogFailure(r, r.PathValue("kind"), r.PathValue("id"), result)
+	if api.sessions.workspace != nil {
+		api.sessions.workspace.WatchComponentCatalog(ownerID, workspace.CatalogName{Kind: r.PathValue("kind"), ID: r.PathValue("id")},
+			tools.ComponentCatalogState{Revision: result.Revision, Phase: result.Refresh.Phase, Attempts: result.Refresh.Attempts}, result.Refresh.Deadline)
+	}
 	status := http.StatusOK
 	switch result.Refresh.Phase {
 	case tools.CatalogQueued, tools.CatalogRunning, tools.CatalogRetryWait:

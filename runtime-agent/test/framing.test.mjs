@@ -6,15 +6,15 @@ import { BoundedWorkQueue } from '../src/bounded-work-queue.mjs';
 test('decoder handles split and coalesced frames without losing UTF-8', () => {
   const messages = [];
   const decode = decodeFrames(message => messages.push(message), error => { throw error; });
-  const bytes = Buffer.concat([encodeFrame({ text: 'Привет 🌍' }), encodeFrame({ value: 2 })]);
+  const bytes = Buffer.concat([encodeFrame({ text: 'Hello ø 🌍' }), encodeFrame({ value: 2 })]);
   decode(bytes.subarray(0, 3));
   decode(bytes.subarray(3, 11));
   decode(bytes.subarray(11));
-  assert.deepEqual(messages, [{ text: 'Привет 🌍' }, { value: 2 }]);
+  assert.deepEqual(messages, [{ text: 'Hello ø 🌍' }, { value: 2 }]);
 });
 
 test('wire-size calculation matches the encoded frame', () => {
-  const message = { text: 'Привет 🌍', values: [1, 2, 3] };
+  const message = { text: 'Hello ø 🌍', values: [1, 2, 3] };
   assert.equal(frameByteLength(message), encodeFrame(message).length);
 });
 

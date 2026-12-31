@@ -1,0 +1,7 @@
+{
+  "type": "heartbeat",
+  "data": {
+    "server_time": "2026-12-02T12:10:05Z",
+    "fresh_for_ms": 115000
+  }
+}

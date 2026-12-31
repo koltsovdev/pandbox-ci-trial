@@ -1,4 +1,4 @@
-"""Prove Docker Desktop aliases for protected worker binds in live snapshots."""
+"""Verify Docker Desktop aliases for worker binds."""
 import json
 from pathlib import Path, PurePosixPath
 import sys
