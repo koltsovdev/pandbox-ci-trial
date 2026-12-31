@@ -63,7 +63,8 @@ func TestTelegramAgentMarkdownKeepsFormattingAndLiteralText(t *testing.T) {
 			t.Errorf("ordinary text missing %q: %q", literal, body.plain)
 		}
 	}
-	content := composeAgentText(body, "🚀 Primary <Codex>", "Working\nTool <name>", time.Unix(1234, 0))
+	footer := activityFooterContent("Working\nTool <name>", agentTextBody{})
+	content := composeAgentText(body, "🚀 Primary <Codex>", footer, time.Unix(1234, 0))
 	if !strings.HasPrefix(content.rich, "<p><b>🚀 Primary &lt;Codex&gt;</b></p>") ||
 		!strings.HasSuffix(content.rich, "<p>Working<br>Tool &lt;name&gt; · <tg-time unix=\"1234\" format=\"r\">started</tg-time></p>") {
 		t.Errorf("bad author/footer in %q", content.rich)
@@ -96,8 +97,28 @@ func TestTelegramRichRenderingBounds(t *testing.T) {
 	})
 	t.Run("block count", func(t *testing.T) {
 		parts := renderAgentText(strings.Repeat("x\n\n", 630), textLimit, 0)
-		if len(parts) != 2 || parts[0].blocks != richBlockLimit-richChromeBlocks || parts[1].blocks != 132 {
-			t.Errorf("did not restrict the rich block count: %d parts", len(parts))
+		if len(parts) != 2 || parts[0].blocks != richBlockLimit-richChromeBlocks || parts[0].blocks+parts[1].blocks != 630 {
+			t.Fatalf("did not restrict the rich block count: %d parts", len(parts))
+		}
+		footer := activityFooterContent("Done", agentTextBody{})
+		marked := composeAgentText(parts[0], "Primary", footer, time.Time{}).markPossibleDuplicate()
+		if blocks := strings.Count(marked.rich, "<p>"); blocks != richBlockLimit {
+			t.Errorf("marked rich message has %d blocks, want %d", blocks, richBlockLimit)
+		}
+	})
+	t.Run("possible duplicate keeps text and entities within the provider limits", func(t *testing.T) {
+		body := strings.Repeat("🚀", deliveryTextLimit/2) + strings.Repeat("x", deliveryTextLimit%2)
+		parts := renderAgentText("**"+body+"**", deliveryTextLimit, 0)
+		if len(parts) != 1 {
+			t.Fatalf("body within the reserved limit split into %d parts", len(parts))
+		}
+		raw := composeAgentText(parts[0], "", agentTextBody{}, time.Time{})
+		marked := raw.markPossibleDuplicate()
+		if marked.plain != possibleDuplicatePrefix+body || textWidth(marked.plain) != textLimit ||
+			!strings.HasPrefix(marked.rich, "<p>"+possibleDuplicateNotice+"</p>") || len(marked.rich) > richHTMLLimit ||
+			len(marked.entities) != 1 || marked.entities[0].Offset != len(possibleDuplicatePrefix) ||
+			marked.entities[0].Length != deliveryTextLimit || raw.entities[0].Offset != 0 {
+			t.Fatal("duplicate marker changed the message or exceeded a provider limit")
 		}
 	})
 	t.Run("deep blocks and wide tables remain readable", func(t *testing.T) {

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -23,15 +24,10 @@ type ServiceObservation struct {
 	DiagnosisError           string
 }
 
-// failServiceHealth fails a service that missed its readiness budget with a
-// failure text and audit event that name the service and the observed cause.
-func (c *Controller) failServiceHealth(record Record, operationID string) error {
-	observation := c.diagnoseServiceHealth(record)
-	return c.failObserved(record, operationID, observation.failureText(), &observation)
-}
-
-func (c *Controller) diagnoseServiceHealth(record Record) ServiceObservation {
-	spec, err := frozenServiceSpec(record, nextService(record.Lifecycle.Provision.Spec))
+// diagnoseService names one frozen service and, when the runtime can, adds its
+// bounded and redacted diagnosis: container state, readiness check, log tail.
+func (c *Controller) diagnoseService(record Record, index int) ServiceObservation {
+	spec, err := frozenServiceSpec(record, index)
 	if err != nil {
 		return ServiceObservation{DiagnosisError: "service_manifest_missing"}
 	}
@@ -41,7 +37,13 @@ func (c *Controller) diagnoseServiceHealth(record Record) ServiceObservation {
 		observation.DiagnosisError = "diagnosis_unsupported"
 		return observation
 	}
-	ctx, cancel := c.provisionContext(record, serviceDiagnosisTimeout)
+	// During provisioning the diagnosis stays within the sandbox's deadline;
+	// a retry in an open sandbox, later than that deadline, gets its own.
+	ctx, cancel := context.WithTimeout(c.ctx, serviceDiagnosisTimeout)
+	if record.Status == StateProvisioning {
+		cancel()
+		ctx, cancel = c.provisionContext(record, serviceDiagnosisTimeout)
+	}
 	defer cancel()
 	diagnosis, err := diagnoser.DiagnoseService(ctx, spec)
 	if err != nil {
@@ -102,6 +104,9 @@ func stoppedContainerCause(diagnosis appRuntime.ServiceDiagnosis) string {
 	}
 	if diagnosis.OOMKilled {
 		cause += " after running out of memory"
+	}
+	if tail := diagnosis.LogTail; len(tail) > 0 {
+		cause += ": " + tail[len(tail)-1]
 	}
 	return cause
 }

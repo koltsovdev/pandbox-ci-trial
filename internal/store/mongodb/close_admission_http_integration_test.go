@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func newCloseAdmissionAPI(t *testing.T) closeAdmissionAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine := conversation.NewService(store, store, sessions, executions, logger)
+	engine := conversation.NewService(store, sessions, executions, logger)
 	t.Cleanup(engine.Close)
 	engine.SetSessionFence(tabs)
 	if err := engine.Recover(t.Context()); err != nil {
@@ -164,4 +165,91 @@ func conversationID(body string) string {
 	_, rest, _ := strings.Cut(body, `"id":"`)
 	id, _, _ := strings.Cut(rest, `"`)
 	return id
+}
+
+func TestCheckedDeletionActivityAndIntent(t *testing.T) {
+	store, ctx := mongoStoreWithCollections(t, SessionsCollection, ExecutionsCollection, TerminalsCollection)
+	const owner, sandbox = "owner", "sandbox"
+	closeAdmissionAPI{store: store}.sandbox(t, sandbox, owner, session.StateReady)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for i, row := range []struct {
+		id, owner, sandbox string
+		live, done         bool
+	}{
+		{"command", owner, sandbox, false, false},
+		{"agent", owner, sandbox, true, false},
+		{"finished-agent", owner, sandbox, true, true},
+		{"completed-command", owner, sandbox, false, true},
+		{"other-sandbox", owner, "other", false, false},
+		{"other-owner", "other", sandbox, false, false},
+	} {
+		created := now.Add(time.Duration(i) * time.Second)
+		command := execution.Record{
+			ID: row.id, OwnerID: row.owner, SessionID: row.sandbox, IdempotencyKey: row.id, LiveInput: row.live,
+			Argv: []string{"sh"}, WorkingDir: "/workspace/repo", Environment: []string{}, Status: execution.StateRunning, CreatedAt: created,
+		}
+		if row.done {
+			command.Status = execution.StateSucceeded
+		}
+		if ok, err := store.InsertExecution(ctx, command); !ok || err != nil {
+			t.Fatalf("insert execution %s = %t, %v", row.id, ok, err)
+		}
+		if row.live {
+			continue
+		}
+		tab := terminal.Record{
+			ID: "tab-" + row.id, OwnerID: row.owner, SessionID: row.sandbox, Generation: 1,
+			OperationID: row.id, RequestFingerprint: strings.Repeat("a", 64), Title: "Terminal",
+			Argv: command.Argv, WorkingDir: command.WorkingDir, Environment: []string{}, State: terminal.StateRunning,
+			RuntimeIncarnation: "runtime", ProcessProfileID: "sandbox-user-v1", ProcessProfileDigest: strings.Repeat("b", 64),
+			EarliestCursor: 1, Columns: 120, Rows: 32, CreatedAt: created,
+		}
+		if row.done {
+			tab.State = terminal.StateEnded
+		}
+		if ok, err := store.InsertTerminal(ctx, tab); !ok || err != nil {
+			t.Fatalf("insert terminal %s = %t, %v", tab.ID, ok, err)
+		}
+	}
+	activity, err := store.LatestWorkspaceActivity(ctx, owner, sandbox)
+	if err != nil || activity.Execution != "completed-command" || activity.Terminal != "tab-completed-command" ||
+		!slices.Equal(activity.OpenExecutions, []string{"command"}) || !slices.Equal(activity.OpenTerminals, []string{"tab-command"}) {
+		t.Fatalf("workspace activity = %+v, %v", activity, err)
+	}
+
+	check := strings.Repeat("d", 64)
+	request := func(opts session.DeleteOptions) session.Lifecycle {
+		t.Helper()
+		if outcome, err := store.RequestSessionDeletion(ctx, sandbox, "op", opts, now); err != nil || outcome != session.LifecycleApplied {
+			t.Fatalf("request deletion = %s, %v", outcome, err)
+		}
+		record, err := store.SessionByID(ctx, sandbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record.Lifecycle
+	}
+	if pending := request(session.DeleteOptions{CheckID: check}).PendingDelete; pending == nil || pending.CheckID != check || pending.Force {
+		t.Fatalf("pending deletion = %+v", pending)
+	}
+	// The unreachable runtime holds the promoted intent at admission.
+	runtime := &closeRecoveryRuntime{}
+	service, err := session.NewService(store, runtime, terminalOpenBoundaryProvisioner{}, terminalOpenBoundaryImages{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller, err := session.NewController(ctx, 1, store, runtime, runtime, terminalOpenBoundaryProvisioner{}, terminalOpenBoundaryImages{}, session.DefaultControllerConfig(), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controller.Close()
+	controller.SetFacade(service)
+	record, err := controller.DriveAccepted(ctx, sandbox)
+	d := record.Lifecycle.Delete
+	if err != nil || record.Lifecycle.PendingDelete != nil || d == nil || d.CheckID != check || d.Force || d.Step != session.StepCloseAdmission {
+		t.Fatalf("promoted deletion = %+v, %v", record.Lifecycle, err)
+	}
+	if forced := request(session.DeleteOptions{Force: true}).Delete; forced == nil || !forced.Force || forced.CheckID != check || forced.OperationID != "op" {
+		t.Fatalf("forced deletion = %+v", forced)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
@@ -23,6 +24,8 @@ type threadRestartFixture struct {
 	deleted       string
 	failedLookups int
 	rootLookups   int
+	loseThreadAck bool
+	threadTries   []post
 }
 
 func newThreadRestartFixture() *threadRestartFixture {
@@ -49,6 +52,9 @@ func (f *threadRestartFixture) roundTrip(r *http.Request) (*http.Response, error
 	case "/api/v4/channels/channel/members/new-owner", "/api/v4/channels/channel/members/new-bot":
 		return encode(200, nil)
 	case "/api/v4/channels/channel/posts":
+		if f.loseThreadAck && len(f.threadTries) == 1 {
+			return encode(503, nil)
+		}
 		if f.replacement != nil && r.URL.Query().Get("before") == "" {
 			return encode(200, receiptPage(*f.replacement))
 		}
@@ -59,6 +65,12 @@ func (f *threadRestartFixture) roundTrip(r *http.Request) (*http.Response, error
 			return nil, err
 		}
 		if p.RootID != "" && p.RootID == f.deleted {
+			if f.loseThreadAck {
+				f.threadTries = append(f.threadTries, p)
+				if len(f.threadTries) == 1 {
+					return nil, io.ErrUnexpectedEOF
+				}
+			}
 			return encode(400, map[string]string{"id": invalidRootError})
 		}
 		p.ID = fmt.Sprintf("post-%d", len(f.posts)+1)
@@ -88,7 +100,11 @@ func (f *threadRestartFixture) deliver(t *testing.T, events ...conversation.Even
 		t.Fatal(err)
 	}
 	defer r.output.Stop()
-	inboundReceive(t, r.output.Reader.Done)
+	select {
+	case <-r.output.Reader.Done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("timed out waiting for thread delivery")
+	}
 	saved, err := f.store.MattermostCheckpoint(t.Context(), f.store.link)
 	if err != nil || !r.output.Reader.Drained() || saved.Seq != f.source.current.EventSeq {
 		t.Fatalf("reader did not drain to %d: checkpoint %+v, error %v", f.source.current.EventSeq, saved, err)
@@ -183,6 +199,29 @@ func TestMattermostRestoredDeletedRootFallsBackAfterTransientRead(t *testing.T) 
 		if f.rootLookups != 3 || len(posts) != 2 || posts[0].RootID != "" || posts[1].RootID != posts[0].ID ||
 			after.Threads.Primary.RootID != posts[0].ID {
 			t.Fatalf("deleted root fallback: reads=%d, new posts=%+v, checkpoint=%+v", f.rootLookups, posts, after)
+		}
+	})
+}
+
+func TestMattermostMarkedRepostReanchorsDeletedRoot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newThreadRestartFixture()
+		before := f.deliver(t, threadTool(conversation.Primary, "first", "started"))
+		f.deleted, f.loseThreadAck = before.Threads.Primary.RootID, true
+		if f.deleted == "" {
+			t.Fatal("test did not save a root before deletion")
+		}
+		count := len(f.posts)
+		after := f.deliver(t, threadTool(conversation.Primary, "next", "started"))
+		posts := f.posts[count:]
+		if f.rootLookups != 1 || len(f.threadTries) != 2 || len(posts) != 2 {
+			t.Fatalf("lookups=%d, rejected attempts=%+v, accepted posts=%+v", f.rootLookups, f.threadTries, posts)
+		}
+		if f.threadTries[0].Props[possibleDuplicateProp] != nil || f.threadTries[1].Props[possibleDuplicateProp] != true ||
+			posts[0].RootID != "" || posts[0].Props[possibleDuplicateProp] != nil || posts[1].RootID != posts[0].ID ||
+			posts[1].Props[possibleDuplicateProp] != true || posts[1].PendingPostID != f.threadTries[0].PendingPostID ||
+			after.Threads.Primary.RootID != posts[0].ID {
+			t.Fatalf("recovery did not re-anchor the same marked reply: attempts=%+v, accepted=%+v, checkpoint=%+v", f.threadTries, posts, after)
 		}
 	})
 }
