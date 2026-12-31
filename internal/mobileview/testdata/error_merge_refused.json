@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "merge_refused",
+      "message": "GitLab did not merge it: not approved"
+    }
+  },
+  "status": 409
+}

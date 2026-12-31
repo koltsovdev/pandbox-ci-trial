@@ -49,7 +49,7 @@ type Link struct {
 type Links interface {
 	TelegramLinks(context.Context, string, int64) ([]Link, error)
 	TelegramLink(context.Context, string, int64, int64) (Link, error)
-	InsertTelegramLink(context.Context, Link, uint64) error
+	InsertTelegramConnectedLink(context.Context, Link, uint64) (string, error)
 	MoveTelegramLink(context.Context, Link, string, int64) error
 	TelegramMigrationSource(context.Context, Link, string) (int64, error)
 	TelegramCheckpoint(context.Context, Link) (delivery.Checkpoint, error)
@@ -128,6 +128,7 @@ type Sandboxes interface {
 type CloseOperations = chatintegrations.CloseOperations
 
 type Dependencies struct {
+	Connections       *chatintegrations.RoomConnections
 	Credentials       *credentials.Service
 	Presentation      installation.ChatPresentationStore
 	Links             Links
@@ -144,6 +145,9 @@ type Dependencies struct {
 	Changed           func(string)
 	Logger            *slog.Logger
 	HTTPTransport     http.RoundTripper
+	// Voice transcribes voice messages with the owner's OpenAI connection.
+	// Nil keeps them as file attachments.
+	Voice VoiceTranscription
 
 	ConversationChanged func(ownerID, sessionID string)
 }
@@ -324,6 +328,9 @@ func (s *Service) ConfigureSettings(ctx context.Context, owner, token string, mo
 	}
 	if old != next || s.worker == nil {
 		s.reload()
+	}
+	if old.BotID != next.BotID && old.BoundUserID > 0 {
+		s.newClient(old.BotToken).configureUnlinkedGroups(ctx, nil)
 	}
 	return s.settings(owner, next), nil
 }

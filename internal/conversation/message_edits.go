@@ -47,7 +47,7 @@ func (r *runner) editMessage(request EditRequest) (Message, error) {
 		return Message{}, ErrUnconfirmed
 	}
 	payload := MessagePayload{ConversationID: r.conv.ID, MessageID: entry.ID, Ref: ref, To: entry.To, From: entry.From, Delivery: entry.Delivery, Text: text,
-		Files: files, CreatedAt: r.now(), Outside: entry.Outside}
+		Files: files, FromWeb: current.FromWeb, ClientRef: entry.ClientRef, CreatedAt: r.now(), Outside: entry.Outside}
 	if inserted, err := r.service.repository.InsertMessagePayload(ctx, payload); err != nil || !inserted {
 		return Message{}, ErrUnconfirmed
 	}

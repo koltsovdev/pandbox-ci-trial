@@ -14,7 +14,6 @@ pkg=$(cd "$here/../.." && pwd)
 repo=$(git -C "$pkg" rev-parse --show-toplevel)
 out=${2:-$(mktemp -d)}
 work=$(mktemp -d)
-old="$work/old/pandbox/internal/store/mongodb"
 copies=("$pkg/zz_downgrade_handoff_test.go" "$pkg/zz_downgrade_export_test.go" "$pkg/zz_downgrade_return_test.go")
 for f in "${copies[@]}"; do
 	if [ -e "$f" ]; then
@@ -30,6 +29,12 @@ cleanup() {
 }
 trap cleanup EXIT
 git -C "$repo" worktree add --detach "$work/old" "$deployed" >/dev/null
+old="$work/old/internal/store/mongodb"
+if [[ ! -d "$old" ]]; then old="$work/old/pandbox/internal/store/mongodb"; fi
+if [[ ! -d "$old" ]]; then
+	echo "unsupported layout at $deployed: cannot find internal/store/mongodb at the root or under pandbox/" >&2
+	exit 1
+fi
 for f in handoff export return; do cp "$here/${f}_test.go" "$pkg/zz_downgrade_${f}_test.go"; done
 cp "$here/import_test.go" "$old/zz_downgrade_import_test.go"
 export DOWNGRADE_DIR=$out
