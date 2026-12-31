@@ -412,7 +412,7 @@ func (c *roomInputConversations) SendMessage(_ context.Context, req conversation
 func roomInputTestServer(t *testing.T, sources ...post) (*httptest.Server, <-chan post) {
 	t.Helper()
 	posted := make(chan post, 8)
-	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		reply := json.NewEncoder(out)
 		switch req.URL.Path {
 		case "/api/v4/channels/room":

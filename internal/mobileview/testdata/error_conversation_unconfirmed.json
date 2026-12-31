@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "conversation_unconfirmed",
+      "message": "The outcome is not known yet; repeat the request with the same Idempotency-Key"
+    }
+  },
+  "status": 503
+}
