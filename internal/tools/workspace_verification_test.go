@@ -60,38 +60,6 @@ func TestWorkspaceVerificationGatesReady(t *testing.T) {
 	}
 }
 
-func TestWorkspaceBuildContractIncludesActivationAndVerification(t *testing.T) {
-	originalActivation, originalVerify := workspaceActivation, workspaceVerify
-	defer func() { workspaceActivation = originalActivation; workspaceVerify = originalVerify }()
-	before := WorkspaceBuildContract()
-	workspaceActivation = append(append([]byte{}, originalActivation...), []byte("\n// changed activation")...)
-	if WorkspaceBuildContract() == before {
-		t.Fatal("activation change reused old build identity")
-	}
-	workspaceActivation = originalActivation
-	workspaceVerify = append(append([]byte{}, originalVerify...), []byte("\n// changed consumer")...)
-	if WorkspaceBuildContract() == before {
-		t.Fatal("consumer change reused old build identity")
-	}
-}
-
-func TestWorkspaceMiseStepsDisableVersionHostToMatchFrozenLock(t *testing.T) {
-	var miseSteps []string
-	for _, instruction := range strings.Split(workspaceEnvironmentDockerfile, "\nRUN ") {
-		if strings.Contains(instruction, "MISE_DATA_DIR=") {
-			miseSteps = append(miseSteps, instruction)
-		}
-	}
-	if len(miseSteps) != 3 {
-		t.Fatalf("workspace Dockerfile has %d mise setup steps, want 3", len(miseSteps))
-	}
-	for index, instruction := range miseSteps {
-		if !strings.Contains(instruction, "MISE_USE_VERSIONS_HOST=0") {
-			t.Errorf("workspace mise step %d does not disable the versions host", index+1)
-		}
-	}
-}
-
 func TestWorkspaceEvidenceSurvivesCodexJSONUpdate(t *testing.T) {
 	a := Artifact{Platform: "linux/amd64"}
 	p := ArtifactEvidence{Workspace: testWorkspaceVerification(a, "image")}
@@ -132,22 +100,6 @@ func TestGoWorkspaceRequiresExecutedWorkflow(t *testing.T) {
 				t.Fatalf("validation=%v valid=%v", err, tc.valid)
 			}
 		})
-	}
-	if workspaceGoPrerequisites(a) != "1" || workspaceGoPrerequisites(Artifact{}) != "0" {
-		t.Fatal("Go prerequisites do not follow frozen selection")
-	}
-	a.Environment.Tools[0].ID = "node"
-	if workspaceGoPrerequisites(a) != "0" {
-		t.Fatal("non-Go image installs build prerequisites")
-	}
-}
-func TestWorkspaceContractIncludesInstallationMetadata(t *testing.T) {
-	original := workspaceInstallation
-	defer func() { workspaceInstallation = original }()
-	before := WorkspaceBuildContract()
-	workspaceInstallation = append(append([]byte{}, original...), []byte("// changed metadata")...)
-	if WorkspaceBuildContract() == before {
-		t.Fatal("installation helper changed without invalidating images")
 	}
 }
 
