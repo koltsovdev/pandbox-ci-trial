@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { HistorySource } from "./messageFilterCategories";
 import { filterFeed, projectFeed } from "./projectFeed";
 import { applyAgentContext, contextMeasurement } from "./useConversationSnapshot";
 import { mergePage } from "./useConversationHistory";
@@ -37,6 +38,7 @@ describe("conversation feed anchors", () => {
     const [partial] = projectFeed(first.events, first.anchors);
     expect(partial).toMatchObject({ seq: 1, continuation: true, outcome: done, tools: [{ continuation: true }] });
     const second = mergePage(first, page([anchor, start]), true);
+    expect([first.pages, second.pages]).toEqual([1, 2]);
     expect(second.anchors).toEqual([]);
     const [full] = projectFeed(second.events, second.anchors);
     expect(full).toMatchObject({ seq: 1, key: partial.key, continuation: false, event: anchor, outcome: done });
@@ -51,6 +53,8 @@ describe("conversation feed anchors", () => {
     const second = mergePage(first, page([uncertain]), false);
     expect(second.events[1]).toEqual(complete);
     const pruned = mergePage(second, page([], { floor: 2 }), false);
+    // Live and empty catch-up pages are not history pages.
+    expect([first.pages, second.pages, pruned.pages]).toEqual([1, 1, 1]);
     expect(pruned.anchors).toEqual([]);
     expect(pruned.events.map(event => event.seq)).toEqual([3, 4]);
     expect(projectFeed(pruned.events).map(post => [post.seq, post.continuation])).toEqual([[3, true], [4, true]]);
@@ -131,6 +135,7 @@ describe("conversation feed anchors", () => {
     expect(filterFeed(posts, new Set(["tools"])).map(post => [post.seq, post.tools.length, post.outcome?.seq])).toEqual([
       [1, 0, undefined], [4, 0, 7],
     ]);
+    expect(filterFeed(posts, new Set(["primary"]))).toEqual([]);
   });
 
   it("keeps interruption on the anchor selected by the history API", () => {
@@ -187,7 +192,9 @@ describe("conversation feed anchors", () => {
     const input = event(3, "user.input", { text: "Try again", to: "primary" }, { role: undefined });
     const outcomes = ["failed", "lost", "unknown"].map((status, index) =>
       event(index + 4, "agent.turn", { status, phase: "completed" }, place(index + 4, "standalone", "root")));
-    expect(projectFeed([anchor, input, ...outcomes]).map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    const posts = projectFeed([anchor, input, ...outcomes]);
+    expect(posts.map(post => post.event)).toEqual([anchor, input, ...outcomes]);
+    expect(filterFeed(posts, new Set(["input"])).map(post => post.event)).toEqual([anchor, ...outcomes]);
   });
 
   it("preserves visible replies in their original card when the root source is hidden", () => {
@@ -197,6 +204,20 @@ describe("conversation feed anchors", () => {
     expect(visible).toHaveLength(1);
     expect(visible[0]).toMatchObject({ key: root.key, seq: 1, hideBody: true, replies: [{ event: peerReply }] });
     expect(visible[0].outcome).toBeUndefined();
+  });
+
+  it("shows and hides a shared file with the agent that sent it", () => {
+    const file = (seq: number, extra: Partial<HistoryEvent>) => event(seq, "agent.file.export", { name: "report.pdf", size: 12 }, extra);
+    const attached = file(2, place(1, "text", "text"));
+    const peerAttached = file(3, { role: "peer", ...place(1, "text", "text") });
+    const own = file(5, {});
+    const peerOwn = file(6, { role: "peer" });
+    const posts = projectFeed([anchor, attached, peerAttached, own, peerOwn]);
+    const shown = (...hidden: HistorySource[]) =>
+      filterFeed(posts, new Set(hidden)).map(post => [post.seq, Boolean(post.hideBody), post.replies.map(reply => reply.event.seq)]);
+    expect(shown("system")).toEqual([[1, false, [2, 3]], [5, false, []], [6, false, []]]);
+    expect(shown("system", "peer")).toEqual([[1, false, [2]], [5, false, []]]);
+    expect(shown("primary")).toEqual([[1, true, [3]], [6, false, []]]);
   });
 
   it("keeps delivery updates on the message and ignores updates without a loaded match", () => {
@@ -212,7 +233,7 @@ describe("conversation feed anchors", () => {
     expect(posts[0].updates).toEqual([delivered]);
   });
 
-  it("filters peer messages and refusals separately from agent text and sandbox messages", () => {
+  it("filters peer and sandbox messages together while preserving agent text", () => {
     const message = event(3, "message", { message_id: "m", from: "primary", to: "peer", text: "Please review." });
     const dropped = event(4, "message.dropped", { message_id: "m", reason: "unavailable" });
     const reply = event(5, "message", { from: "peer", to: "primary", text: "Reviewed." }, { role: "peer" });
@@ -223,7 +244,7 @@ describe("conversation feed anchors", () => {
     const visible = filterFeed(posts, new Set(["primary", "peer"]));
     expect(visible.map(post => post.event.seq)).toEqual([3, 5, 6, 7]);
     expect(visible[0].updates).toEqual([dropped]);
-    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1, 7]);
+    expect(filterFeed(posts, new Set(["peers"])).map(post => post.event.seq)).toEqual([1]);
   });
 });
 
@@ -245,4 +266,80 @@ it("updates context only after the saved watermark and for the matching process"
   expect(contextMeasurement({ used: 50 })?.percentage).toBeUndefined();
   expect(applyAgentContext(snapshot, [event(10, "agent.process", {}, { generation: 2, execution_id: "c" })]).participants[0].context)
     .toBeUndefined();
+});
+
+describe("instructions of the agents", () => {
+  const started = (seq: number, generation: number, instructions?: string, role: "primary" | "peer" = "primary") =>
+    event(seq, "agent.process", { reason: "started_for_input", ...(instructions === undefined ? {} : { instructions }) }, { generation, role });
+  const shown = (events: HistoryEvent[]) => projectFeed(events).map(post => [post.seq, post.instructions]);
+
+  it("shows the first start of each role only when it has a text", () => {
+    expect(shown([started(1, 1, "Rules A"), started(2, 1, "Rules B", "peer")])).toEqual([[1, "Rules A"], [2, "Rules B"]]);
+    expect(shown([started(1, 1), started(2, 1, "", "peer")])).toEqual([]);
+  });
+
+  it("repeats them on a restart only when they changed for that role", () => {
+    expect(shown([started(1, 1, "Rules A"), started(2, 1, "Rules B", "peer"), started(3, 2, "Rules A"), started(4, 2, "Rules C", "peer")]))
+      .toEqual([[1, "Rules A"], [2, "Rules B"], [3, undefined], [4, "Rules C"]]);
+    // A resumed Codex thread has no text: the one before it still counts.
+    expect(shown([started(1, 1, "Rules A"), started(2, 2), started(3, 3, "Rules A")]))
+      .toEqual([[1, "Rules A"], [2, undefined], [3, undefined]]);
+  });
+
+  it("shows them on a restart while the text before it is not loaded", () => {
+    const restart = started(9, 2, "Rules A");
+    expect(shown([restart])).toEqual([[9, "Rules A"]]);
+    expect(shown([started(1, 1, "Rules A"), restart])).toEqual([[1, "Rules A"], [9, undefined]]);
+  });
+
+  it("belongs to the system notices", () => {
+    expect(filterFeed(projectFeed([started(1, 1, "Rules A")]), new Set(["primary", "input"]))).toHaveLength(1);
+    expect(filterFeed(projectFeed([started(1, 1, "Rules A")]), new Set(["system"]))).toEqual([]);
+  });
+});
+
+describe("questions in the feed", () => {
+  const asked = event(3, "user.question", { question_id: 17, phase: "asked", question: "Which one?" });
+  const call = (seq: number, name: string, output: string, placed = true) => [
+    event(seq, "agent.tool", { phase: "started", name, tool_id: `t${seq}` }, placed ? place(1, "text", "tool_start", seq) : {}),
+    event(seq + 1, "agent.tool", { phase: "completed", name, tool_id: `t${seq}`, output }, { placement: {
+      ...(placed ? place(1, "text", "tool_result").placement : { part: "tool_result" }), tool_start_seq: seq } as HistoryPlacement }),
+  ];
+
+  it("closes the card in place", () => {
+    const answered = event(9, "user.question", { question_id: 17, phase: "answered", choice: 1 });
+    expect(projectFeed([asked, answered])).toMatchObject([{ key: "room:question:17", seq: 3, updates: [answered] }]);
+    // The question itself may be on a page that is not loaded.
+    expect(projectFeed([answered])).toMatchObject([{ key: "room:question:17", seq: 9 }]);
+  });
+
+  it.each([true, false])("hides the call the card stands for, anchored: %s", placed => {
+    const posts = projectFeed([
+      ...placed ? [anchor] : [], asked,
+      ...call(4, "mcp__pandbox-peer__ask_user", "Question #17 is open.", placed),
+      ...call(6, "pandbox-peer.close_question", "Question #17 is closed.", placed),
+    ]);
+    expect(posts.map(post => post.event.type)).toEqual(placed ? ["agent.text", "user.question"] : ["user.question"]);
+    expect(posts.flatMap(post => post.tools)).toEqual([]);
+  });
+
+  it("hides the call that asked to accept a merge request", () => {
+    const posts = projectFeed([
+      event(3, "user.question", { question_id: 18, phase: "checks", question: "!12 in team/api", merge_url: "https://gitlab.example/mr/12" }),
+      ...call(4, "mcp__pandbox-peer__request_merge", "Merge request !12 is #18. Pandbox watches it.", false),
+      ...call(6, "mcp__pandbox-peer__request_merge", "The merge request is not watched. It is already #18: its messages arrive on their own.", false),
+      ...call(8, "mcp__pandbox-peer__close_question", "Merge request #18 is not watched any more. Nothing changed in GitLab.", false),
+    ]);
+    expect(posts.map(post => post.seq)).toEqual([3, 6]);
+  });
+
+  it("keeps refused calls, calls without a card and other tools", () => {
+    const posts = projectFeed([
+      asked,
+      ...call(4, "mcp__pandbox-peer__ask_user", "Too many open questions.", false),
+      ...call(6, "mcp__pandbox-peer__ask_user", "Question #16 is open.", false),
+      ...call(8, "Bash", "Question #17 is open.", false),
+    ]);
+    expect(posts.map(post => post.seq)).toEqual([3, 4, 6, 8]);
+  });
 });

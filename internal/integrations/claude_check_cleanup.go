@@ -37,10 +37,16 @@ func (s *Service) cleanupClaudeCheck(ctx context.Context, owner string, check cl
 	}
 	// Lookup by the durable admission key even if Create's response was lost.
 	sandbox, err := s.claudeCheckRepository.SessionByIdempotencyKey(ctx, check.ID)
-	if err != nil && !errors.Is(err, session.ErrNotFound) {
+	var reserved *session.CreationReservation
+	switch {
+	case errors.As(err, &reserved):
+		if reserved.OwnerID != owner {
+			return errors.New("claude check owner mismatch")
+		}
+	case errors.Is(err, session.ErrNotFound):
+	case err != nil:
 		return err
-	}
-	if err == nil {
+	default:
 		if sandbox.OwnerID != owner {
 			return errors.New("claude check owner mismatch")
 		}

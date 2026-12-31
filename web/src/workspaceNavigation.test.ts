@@ -12,6 +12,8 @@ import {
 describe("workspace routes", () => {
   it.each<[WorkspaceRoute, string]>([
     [{ kind: "workspace" }, "/workspace"],
+    [{ kind: "questions" }, "/questions"],
+    [{ kind: "questions", question: 17 }, "/questions/17"],
     [{ kind: "sandbox", sandboxId: "sandbox-2" }, "/workspace/sandboxes/sandbox-2"],
     [{ kind: "terminal", sandboxId: "sandbox-2", terminalId: "tab-3" }, "/workspace/sandboxes/sandbox-2/tabs/tab-3"],
     [{ kind: "terminal", sandboxId: "100% ready", terminalId: "ask?#" }, "/workspace/sandboxes/100%25%20ready/tabs/ask%3F%23"],

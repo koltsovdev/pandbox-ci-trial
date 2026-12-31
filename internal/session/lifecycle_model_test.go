@@ -51,7 +51,7 @@ func TestLifecycleModelCorpus(t *testing.T) {
 					if forceAccepted {
 						requestedForce = false
 					}
-					_, _ = repository.RequestSessionDeletion(context.Background(), current.ID, "delete-model", requestedForce, now)
+					_, _ = repository.RequestSessionDeletion(context.Background(), current.ID, "delete-model", DeleteOptions{Force: requestedForce}, now)
 					forceAccepted = forceAccepted || requestedForce
 				}
 

@@ -9,7 +9,7 @@ type Resolution = {
   archiveAvailable: boolean;
 };
 
-export function useSessionConversation(sandbox: string, historyId: string | undefined, onHistoryAvailable?: (sandbox: string) => void,
+export function useSessionConversation(sandbox: string, historyId: string | undefined,
   listVersion?: number, workspaceGeneration?: number) {
   const [view, setView] = useState<{ sandbox: string; historyId?: string; resolution?: Resolution; problem: boolean }>();
   const version = `${workspaceGeneration ?? 0}/${listVersion ?? 0}`;
@@ -42,7 +42,6 @@ export function useSessionConversation(sandbox: string, historyId: string | unde
             archiveAvailable: reply.conversations.some(item => item.id === historyId),
           };
           setView({ sandbox, historyId, resolution, problem: false });
-          if (historyId === undefined ? resolution.hasHistory : resolution.archiveAvailable) onHistoryAvailable?.(sandbox);
           failures = 0;
           break;
         } while (!controller.signal.aborted);
@@ -66,7 +65,7 @@ export function useSessionConversation(sandbox: string, historyId: string | unde
       window.clearTimeout(timer);
       invalidate.current = undefined;
     };
-  }, [sandbox, historyId, onHistoryAvailable]);
+  }, [sandbox, historyId]);
 
   useEffect(() => { invalidate.current?.(version); }, [version]);
 

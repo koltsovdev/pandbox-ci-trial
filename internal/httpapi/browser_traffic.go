@@ -25,11 +25,15 @@ type browserTrafficStats struct {
 	FramesHealth             int64 `json:"frames_source_health,omitempty"`
 	FramesHeartbeat          int64 `json:"frames_heartbeat,omitempty"`
 	FramesSnapshot           int64 `json:"frames_snapshot,omitempty"`
+	FramesStatisticsSnapshot int64 `json:"frames_statistics_snapshot,omitempty"`
+	FramesStatisticsError    int64 `json:"frames_statistics_error,omitempty"`
 	BytesUpsert              int64 `json:"bytes_resource_upsert,omitempty"`
 	BytesRemove              int64 `json:"bytes_resource_remove,omitempty"`
 	BytesHealth              int64 `json:"bytes_source_health,omitempty"`
 	BytesHeartbeat           int64 `json:"bytes_heartbeat,omitempty"`
 	BytesSnapshot            int64 `json:"bytes_snapshot,omitempty"`
+	BytesStatisticsSnapshot  int64 `json:"bytes_statistics_snapshot,omitempty"`
+	BytesStatisticsError     int64 `json:"bytes_statistics_error,omitempty"`
 	FramesSession            int64 `json:"frames_kind_session,omitempty"`
 	FramesTerminal           int64 `json:"frames_kind_terminal,omitempty"`
 	FramesEnvironmentProfile int64 `json:"frames_kind_environment_profile,omitempty"`
@@ -70,5 +74,5 @@ func validBrowserObservation(input browserConnectionObservation) bool {
 	if safeDiagnosticID(input.BrowserID) == "" {
 		return false
 	}
-	return enum(input.Event, "auth_transition", "workspace_received", "workspace_applied", "workspace_state", "workspace_disconnect", "workspace_resync", "integration_applied", "integration_ignored", "connection_effective", "connection_expired", "connection_check", "action_request", "action_result", "creation_accepted", "action_blocked", "diagnostics_dropped", "browser_traffic_stats") != "unrecognized"
+	return enum(input.Event, browserObservationEvents...) != "unrecognized"
 }
