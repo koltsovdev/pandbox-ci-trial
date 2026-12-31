@@ -126,7 +126,7 @@ export function startExecutionDiagnostics({ executions, recordAudit: appendAudit
     observation.last_progress_at = at;
     if (execution.status !== 'canceling') observation.observation_state = 'progressing';
   }
-  return { tick, incident: incidents.incident, observeLiveActivity, requestIncident(execution, reason) {
+  return { tick, incident: incidents.incident, observeLiveActivity, sandboxOOMKills: sampling.oomKills, requestIncident(execution, reason) {
     if (closing) return;
     incidents.queueIncident(execution, reason);
     setImmediate(() => void tick());

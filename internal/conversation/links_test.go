@@ -301,11 +301,17 @@ func TestClaudeAgentTaskRowsFollowTheirLink(t *testing.T) {
 	if got := kinds(); got[0] != "task_started:a1" || got[1] != "task_ended:a1" {
 		t.Fatalf("subagent events = %q", got)
 	}
-	h.repo.mu.Lock()
-	link, ok := h.repo.links[linkKey(h.pair.ID, Primary, "claude", session, "a1")]
-	h.repo.mu.Unlock()
-	if !ok || link.ToolUseID != "toolu_1" || link.Via != linkTaskStarted {
-		t.Fatalf("task link = %+v %v", link, ok)
+	// The link is stored after the events of its row.
+	var link SubagentLink
+	h.eventually("link stored", func() bool {
+		h.repo.mu.Lock()
+		defer h.repo.mu.Unlock()
+		var ok bool
+		link, ok = h.repo.links[linkKey(h.pair.ID, Primary, "claude", session, "a1")]
+		return ok
+	})
+	if link.ToolUseID != "toolu_1" || link.Via != linkTaskStarted {
+		t.Fatalf("task link = %+v", link)
 	}
 }
 

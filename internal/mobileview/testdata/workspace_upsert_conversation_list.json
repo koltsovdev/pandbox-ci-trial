@@ -1,0 +1,6 @@
+{
+  "type": "resource.upsert",
+  "sequence": 10,
+  "kind": "conversation_list",
+  "id": "session-7f3c"
+}

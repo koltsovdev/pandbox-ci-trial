@@ -323,3 +323,46 @@ func TestFanoutPreservesPermanentSourceFailureForNewAttachments(t *testing.T) {
 		t.Fatal("fanout changed permanent source failure into retry", err)
 	}
 }
+
+// keepaliveBridge delivers raw runtime messages, then waits.
+type keepaliveBridge struct{ messages []string }
+
+func (b *keepaliveBridge) Identity() appRuntime.AgentIdentity { return appRuntime.AgentIdentity{} }
+func (b *keepaliveBridge) Send(context.Context, any) error    { return nil }
+func (b *keepaliveBridge) Close() error                       { return nil }
+func (b *keepaliveBridge) Receive(ctx context.Context, value any) error {
+	if len(b.messages) == 0 {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	raw := b.messages[0]
+	b.messages = b.messages[1:]
+	return json.Unmarshal([]byte(raw), value)
+}
+
+// A newer runtime adds the sandbox oom_kill count to its keepalive; an older
+// one sends none. Neither changes the public keepalive.
+func TestKeepaliveCarriesTheSandboxOOMKillCountInternally(t *testing.T) {
+	record := streamRecord()
+	bridge := &keepaliveBridge{messages: []string{
+		`{"type":"execution.keepalive","execution_id":"` + record.ID + `","runtime_incarnation":"` + record.RuntimeIncarnation + `","sandbox_oom_kills":3}`,
+		`{"type":"execution.keepalive","execution_id":"` + record.ID + `","runtime_incarnation":"` + record.RuntimeIncarnation + `"}`,
+	}}
+	var counts []*uint64
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	after := uint64(0)
+	_, _ = waitAgentStream(ctx, bridge, record, &after, func(f StreamFrame) error {
+		if f.Keepalive != nil {
+			counts = append(counts, f.Keepalive.SandboxOOMKills)
+		}
+		return nil
+	})
+	if len(counts) != 2 || counts[0] == nil || *counts[0] != 3 || counts[1] != nil {
+		t.Fatalf("counts = %v", counts)
+	}
+	public, _ := json.Marshal(StreamKeepalive{ID: record.ID, RuntimeIncarnation: record.RuntimeIncarnation, SandboxOOMKills: counts[0]})
+	if string(public) != `{"id":"`+record.ID+`","runtime_incarnation":"`+record.RuntimeIncarnation+`"}` {
+		t.Fatalf("public keepalive = %s", public)
+	}
+}

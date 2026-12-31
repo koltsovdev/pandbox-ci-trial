@@ -1,0 +1,18 @@
+{
+  "type": "resource.upsert",
+  "sequence": 15,
+  "kind": "subscription_limits",
+  "id": "owner",
+  "data": {
+    "codex": {
+      "connected": true,
+      "usage": {
+        "measured_at": "2026-12-02T12:07:00Z",
+        "windows": []
+      }
+    },
+    "claude": {
+      "connected": true
+    }
+  }
+}

@@ -54,7 +54,7 @@ func shortViewRows(t *testing.T) map[Role][]string {
 		claudeRow("assistant", []any{map[string]any{"type": "text", "text": "a" + long("ü", 30_001)}}),
 		claudeRow("assistant", []any{map[string]any{"type": "tool_use", "id": "toolu_long", "name": "Bash",
 			"input": map[string]any{"command": "x" + long("é", 600), "description": "long"}}}),
-		claudeRow("user", []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_long", "content": "y" + long("ж", 2_500)}}),
+		claudeRow("user", []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_long", "content": "y" + long("ø", 2_500)}}),
 		claudeRow("assistant", []any{map[string]any{"type": "tool_use", "id": "toolu_obj", "name": "Probe" + long("n", 300),
 			"input": map[string]any{"other": long("€", 500)}}}),
 		claudeRow("user", []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_obj", "is_error": true,
@@ -64,7 +64,7 @@ func shortViewRows(t *testing.T) map[Role][]string {
 		return marshal(map[string]any{"method": method, "params": map[string]any{"threadId": "THREAD", "turnId": "turn-long", "item": item}})
 	}
 	rows[Peer] = append(rows[Peer],
-		codexItem("item/completed", map[string]any{"type": "agentMessage", "id": "m-long", "text": long("я", 31_000)}),
+		codexItem("item/completed", map[string]any{"type": "agentMessage", "id": "m-long", "text": long("ø", 31_000)}),
 		codexItem("item/started", map[string]any{"type": "commandExecution", "id": "c-long", "command": "z" + long("ö", 700), "status": "inProgress"}),
 		codexItem("item/completed", map[string]any{"type": "commandExecution", "id": "c-long", "command": "z" + long("ö", 700), "status": "completed",
 			"aggregatedOutput": long("o", 3_999) + long("ü", 50), "exitCode": 0}),

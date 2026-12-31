@@ -409,7 +409,7 @@ func runPreparedMongoSandbox(t *testing.T, ctx context.Context, runtime *dockerR
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if out, err := store.RequestSessionDeletion(cleanupCtx, id, "delete-"+id, true, time.Now().UTC()); err != nil || out != session.LifecycleApplied {
+		if out, err := store.RequestSessionDeletion(cleanupCtx, id, "delete-"+id, session.DeleteOptions{Force: true}, time.Now().UTC()); err != nil || out != session.LifecycleApplied {
 			t.Errorf("delete accepted: %s %v", out, err)
 			return
 		}
