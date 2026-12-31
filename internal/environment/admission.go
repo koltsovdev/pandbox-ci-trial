@@ -14,6 +14,12 @@ const (
 	AdmissionRejected = "rejected"
 )
 
+// LegacyWorkspaceBuildContract is the predecessor contract at 7fcd4a2a; it
+// also matches d3de42a1, the rollback fixture. When rebasing for release,
+// check TestWorkspaceRuntimeCopiesPreserveBuildContract in the new predecessor
+// checkout and take the value verified by its WorkspaceBuildContract test.
+const LegacyWorkspaceBuildContract = "2928ffd67d192eb2eb787cd9dd3155953091def11d17e6e120617a7e8460570c"
+
 type Admission struct {
 	State         string     `json:"state"`
 	ReleaseID     string     `json:"release_id,omitempty"`
@@ -39,6 +45,16 @@ func (d Definition) PublicationDefinition() string {
 // ReleaseID excludes discovery timestamps: refreshing the same observation does
 // not replace an immutable release. Image and capability evidence are included.
 func (r Resolution) ReleaseID() string {
+	if r.Composition != nil {
+		id, _ := hash(struct {
+			Fingerprint string
+			Units       []artifact.ToolUnit
+			Capability  string
+			Adapter     string
+			Provider    string
+		}{r.EnvironmentFingerprint, r.Composition.Units, r.CodexCapabilityEvidence, r.CodexAdapterContract, r.CodexMetadataProvider})
+		return id
+	}
 	id, _ := hash(struct {
 		Fingerprint                   string
 		Image                         artifact.LocalImage
@@ -47,12 +63,15 @@ func (r Resolution) ReleaseID() string {
 	return id
 }
 
-// DecideAdmission has one policy: a Sandbox starts from the last verified
-// release (Ready) of the live profile definition, whatever its candidate is
-// doing. A pending definition edit, a preparing or a failed candidate never
-// revokes that release; only its absence (first build, changed build
-// contract) makes a creation wait.
 func (p Profile) DecideAdmission(now time.Time) Admission {
+	decision, _ := p.Admit(now)
+	return decision
+}
+
+// Admit returns the decision and the exact release it authorizes. A pending
+// candidate leaves the published release available while it remains usable.
+func (p Profile) Admit(now time.Time) (Admission, *Resolution) {
+	p = p.WithCompatibleLegacyReady()
 	result := Admission{State: AdmissionWaiting, ReasonCode: "environment_preparing"}
 	if p.Preparation != nil {
 		result.PreparationID = p.Preparation.Identity
@@ -60,48 +79,79 @@ func (p Profile) DecideAdmission(now time.Time) Admission {
 	}
 	if p.Status == "archived" || p.ArchivedAt != nil {
 		result.State, result.ReasonCode = AdmissionRejected, "profile_archived"
-		return result
+		return result, nil
 	}
-	result.MetadataFresh = p.Ready != nil && (!p.Definition.HasLatest() || now.UTC().Before(p.Ready.ValidUntil))
-	if p.ReleaseEligible(now) {
-		result.State, result.ReasonCode, result.ReleaseID = AdmissionAdmitted, "", p.Ready.ReleaseID()
-		return result
+	if ready := p.eligibleRelease(); ready != nil {
+		result.MetadataFresh = !p.Definition.HasLatest() || now.UTC().Before(ready.ValidUntil)
+		result.State, result.ReasonCode, result.ReleaseID = AdmissionAdmitted, "", ready.ReleaseID()
+		return result, ready
 	}
-	if p.Status == "failed" || p.Preparation != nil && p.Preparation.State == "failed" {
+	if p.UnitReady == nil {
+		result.MetadataFresh = p.Ready != nil && (!p.Definition.HasLatest() || now.UTC().Before(p.Ready.ValidUntil))
+	}
+	if p.UnitDesired == nil && p.Status == "failed" || p.Preparation != nil && p.Preparation.State == "failed" {
 		result.State, result.ReasonCode = AdmissionRejected, "environment_failed"
 		if p.Preparation != nil && p.Preparation.ReasonCode != "" {
 			result.ReasonCode = p.Preparation.ReasonCode
 		}
 	}
-	return result
+	return result, nil
 }
 
-// ReleaseEligible reports whether Ready is a complete verified release of the
-// current definition. Records published before publication binding existed
-// remain usable only while they are also the current verified candidate.
-func (p Profile) ReleaseEligible(now time.Time) bool {
-	return p.publishedReleaseEligible() || p.PublishedDefinition == "" && p.CandidateReady(now)
+// ReleaseEligible reports whether Ready is a verified release of the current definition.
+func (p Profile) ReleaseEligible() bool {
+	return p.eligibleRelease() != nil
+}
+
+func (p Profile) eligibleRelease() *Resolution {
+	if p.UnitReady != nil {
+		// The legacy image is kept for rollback once the profile has published units.
+		return p.PublishedComposition()
+	}
+	if p.publishedReleaseEligible() {
+		return p.Ready
+	}
+	return nil
 }
 
 func (p Profile) publishedReleaseEligible() bool {
 	ready := p.Ready
-	if ready == nil || ready.LocalImage.Validate() != nil || ready.WorkspaceImage != ready.LocalImage.ImageID || ready.Platform != ready.LocalImage.Platform || p.PublishedDefinition != p.Definition.PublicationDefinition() {
-		return false
-	}
-	// A candidate resolved under another workspace build contract means the
-	// running Manager no longer builds the contract of Ready: wait for the
-	// rebuild instead of admitting it.
-	if p.Desired != nil && p.Desired.BuildContract != ready.BuildContract {
+	if ready == nil || p.incompatibleLegacyReady() || ready.LocalImage.Validate() != nil || ready.WorkspaceImage != ready.LocalImage.ImageID || ready.Platform != ready.LocalImage.Platform || p.PublishedDefinition != p.Definition.PublicationDefinition() {
 		return false
 	}
 	key, fingerprint, err := ready.Identity()
 	return err == nil && key == ready.WorkspaceBuildKey && fingerprint == ready.EnvironmentFingerprint
 }
 
+func (p Profile) incompatibleLegacyReady() bool {
+	return p.Ready != nil && p.Ready.Composition == nil && p.Ready.BuildContract != LegacyWorkspaceBuildContract
+}
+
+// WithCompatibleLegacyReady removes obsolete legacy evidence from a read view.
+// The stored release and the frozen identities of its sessions are kept.
+func (p Profile) WithCompatibleLegacyReady() Profile {
+	if p.incompatibleLegacyReady() {
+		p.Ready = nil
+		if p.UnitReady == nil && p.Status != "archived" {
+			p.Status, p.Failure = "preparing", ""
+		}
+	}
+	return p
+}
+
 // CandidateReady describes completed preparation of the target definition with
 // fresh metadata. A pending definition is complete only once it is promoted.
 // Admission does not require it; projection reports it.
 func (p Profile) CandidateReady(now time.Time) bool {
-	r := p.Ready
-	return p.PendingDefinition == nil && p.Status == "ready" && p.Desired != nil && r != nil && r.LocalImage.Validate() == nil && r.WorkspaceImage == r.LocalImage.ImageID && r.Platform == r.LocalImage.Platform && p.Desired.EnvironmentFingerprint == r.EnvironmentFingerprint && (!p.Definition.HasLatest() || now.UTC().Before(r.ValidUntil) && now.UTC().Before(p.Desired.ValidUntil))
+	return p.Status == "ready" && p.publishedReleaseEligible() && p.PendingDefinition == nil && p.Desired != nil &&
+		p.Desired.EnvironmentFingerprint == p.Ready.EnvironmentFingerprint &&
+		(!p.Definition.HasLatest() || now.UTC().Before(p.Ready.ValidUntil) && now.UTC().Before(p.Desired.ValidUntil))
+}
+
+// ReadyMatches identifies the serving image for the candidate. Older Ready
+// records can be missing the generation, but still name the exact local image.
+func (p Profile) ReadyMatches(fingerprint string, image artifact.LocalImage, generation int64) bool {
+	ready := p.Ready
+	return ready != nil && ready.LocalImage == image && ready.EnvironmentFingerprint == fingerprint &&
+		(ready.ArtifactGeneration == 0 || ready.ArtifactGeneration == generation)
 }

@@ -12,7 +12,7 @@ type preparationAPI struct {
 	sessions      sessionAPI
 }
 
-func (api preparationAPI) register(mux *http.ServeMux) {
+func (api preparationAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/preparation", api.sessions.authorize("sessions:read", api.get))
 }
 
