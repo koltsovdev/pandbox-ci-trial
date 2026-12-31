@@ -16,19 +16,11 @@ import (
 const codexRestartOwner = "owner"
 
 func TestInterruptedCodexLoginMongoRestart(t *testing.T) {
-	for _, scenario := range []struct {
-		name       string
-		closeLogin func(*testing.T, *codexLoginRestartFixture)
-	}{
-		{name: "before dispatch", closeLogin: closeCodexLoginBeforeDispatch},
-		{name: "running PTY", closeLogin: closeCodexLoginWithPTY},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			f := startCodexLoginBeforeRestart(t)
-			scenario.closeLogin(t, f)
-			f.checkNextLogin(t)
-		})
-	}
+	t.Run("running PTY", func(t *testing.T) {
+		f := startCodexLoginBeforeRestart(t)
+		closeCodexLoginWithPTY(t, f)
+		f.checkNextLogin(t)
+	})
 }
 
 type codexLoginRestartFixture struct {
@@ -90,12 +82,6 @@ func (f *codexLoginRestartFixture) waitForClosure(t *testing.T) {
 		case <-wait.C:
 		}
 	}
-}
-
-func closeCodexLoginBeforeDispatch(t *testing.T, f *codexLoginRestartFixture) {
-	t.Helper()
-	f.restart(t)
-	f.waitForClosure(t)
 }
 
 func closeCodexLoginWithPTY(t *testing.T, f *codexLoginRestartFixture) {

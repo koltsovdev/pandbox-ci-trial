@@ -83,6 +83,7 @@ func (s *Service) saveClaudeContextSettings(ctx context.Context, owner string, s
 			_, outcome, err = s.credentials.ReplaceIfCurrent(ctx, owner, record, value)
 		}
 		if err != nil {
+			s.deliverUnconfirmedClaude(ctx, owner, "save_context", err)
 			return err
 		}
 		if outcome == credentials.WriteApplied {

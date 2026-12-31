@@ -49,7 +49,7 @@ func TestReleaseUpdateSettingsOwnerAccessAndRevision(t *testing.T) {
 		Supported: true, Enabled: true, InstalledVersion: "v1.9.0", Available: &publicrelease.Release{Version: "v1.10.0", Command: hostPath},
 	}}
 	mux := http.NewServeMux()
-	registerReleaseUpdates(mux, authAPI{service: service, publicOrigin: origin}, updates)
+	registerReleaseUpdates(mux, authAPI{service: service, publicOrigin: origin}, updates, nil)
 	call := func(method, body, credential, requestOrigin string, status int, contains string) {
 		t.Helper()
 		req := httptest.NewRequest(method, "/v1/settings/updates", strings.NewReader(body))

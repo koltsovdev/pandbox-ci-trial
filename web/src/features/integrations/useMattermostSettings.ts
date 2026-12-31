@@ -28,9 +28,9 @@ export function useMattermostSettings() {
   const [code, setCode] = useState<MattermostBindingCode | null>(null);
   const [codeInvalid, setCodeInvalid] = useState(false);
   const [error, setError] = useState("");
-  const [operation, setOperation] = useState<"save" | "code" | "disconnect" | "presentation" | null>(null);
+  const [operation, setOperation] = useState<"save" | "code" | "disconnect" | "presentation" | "message-filter" | null>(null);
   const [disconnectError, setDisconnectError] = useState("");
-  const [presentationError, setPresentationError] = useState("");
+  const [presentationError, setPresentationError] = useState<{ source: "presentation" | "message-filter"; text: string } | null>(null);
   const [notice, setNotice] = useState("");
   const [reload, setReload] = useState(0);
   const dirty = useRef(false);
@@ -131,13 +131,14 @@ export function useMattermostSettings() {
   async function savePresentation(patch: MattermostPresentationPatch) {
     if (operation) return;
     settingsGeneration.current++;
-    setOperation("presentation");
-    setPresentationError("");
+    const source = patch.disabled_message_sources === undefined ? "presentation" : "message-filter";
+    setOperation(source);
+    setPresentationError(null);
     try {
       const presentation = await api.saveMattermostPresentation(patch);
       setSettings(current => current ? { ...current, presentation } : current);
     } catch (reason) {
-      reportResourceError(setPresentationError, reason);
+      reportResourceError(text => setPresentationError({ source, text }), reason);
     } finally {
       setOperation(null);
       setReload(current => current + 1);
@@ -164,7 +165,7 @@ export function useMattermostSettings() {
     settingsGeneration.current++;
     setOperation("disconnect");
     setDisconnectError("");
-    setPresentationError("");
+    setPresentationError(null);
     try {
       try {
         await api.disconnectMattermost();

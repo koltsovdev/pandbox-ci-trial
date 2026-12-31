@@ -51,6 +51,63 @@ class PublicInstallStateTest(unittest.TestCase):
         release.protected_bytes(scratch / 'selection.json', encoded(selection))
         return selected
 
+    def desktop_retry(self, reason='state_operation_failed'):
+        old, new, inputs = (self.state.parent / name for name in ('old', 'new', 'inputs'))
+        for path in (old, new, inputs):
+            path.mkdir(mode=0o700)
+        original = self.stage(old)
+        prepare_public_state(self.state, old, original, self.lock.fileno())
+        selected = self.stage(new, SignedFixture(inputs, version='v1.2.4', source_sha='b' * 40))
+        for name in ('diagnostics', 'secrets', 'worker', 'worker/buildx', 'worker/cache', 'worker/tmp', 'worker/docker-config'):
+            (self.state / name).mkdir(mode=0o700)
+        failure = dict(status='failed', stage='state', reason_code=reason, engine_id=self.engine['engine_id'])
+        release.protected_bytes(self.state / 'install-status.json', encoded(failure))
+        self.original = old, original
+        self.target = self.state / 'public/releases' / selected.manifest_sha256
+        return new, selected
+
+    def test_desktop_retry_keeps_both_signed_bundles(self):
+        scratch, selected = self.desktop_retry()
+        fd = self.lock.fileno()
+        with patch('public_install_state.sys.platform', 'darwin'):
+            validate_public_state(self.state, scratch, selected)
+            self.assertFalse(self.target.exists())
+            prepare_public_state(self.state, scratch, selected, fd)
+            prepare_public_state(self.state, scratch, selected, fd)
+            validate_public_state(self.state, *self.original)
+            (self.target / selected.archive_name).write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'bytes differ'):
+                prepare_public_state(self.state, scratch, selected, fd)
+
+    def test_desktop_retry_requires_recognized_failure(self):
+        scratch, selected = self.desktop_retry('diagnostics_access_denied')
+        status = self.state / 'install-status.json'
+        failure = json.loads(status.read_bytes())
+        with patch('public_install_state.sys.platform', 'linux'), self.assertRaisesRegex(ValueError, 'original public release'):
+            validate_public_state(self.state, scratch, selected)
+        with patch('public_install_state.sys.platform', 'darwin'):
+            validate_public_state(self.state, scratch, selected)
+            for change in (dict(status='running'), dict(stage='apply'), dict(reason_code='state_failed'), dict(engine_id='other')):
+                status.write_bytes(encoded(dict(failure, **change)))
+                with self.assertRaisesRegex(ValueError, 'original public release'):
+                    validate_public_state(self.state, scratch, selected)
+
+    def test_desktop_retry_rechecks_preflight_under_lock(self):
+        scratch, selected = self.desktop_retry()
+        fd = self.lock.fileno()
+        with patch('public_install_state.sys.platform', 'darwin'):
+            validate_public_state(self.state, scratch, selected)
+            for name in ('installation.json', 'installation.env', 'secrets/key', 'worker/cache/data', 'public/manager/identity.json'):
+                path = self.state / name
+                path.touch()
+                with self.assertRaisesRegex(ValueError, 'original public release'):
+                    prepare_public_state(self.state, scratch, selected, fd)
+                path.unlink()
+            (self.state / 'public/install.py').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'differs from the verified release'):
+                prepare_public_state(self.state, scratch, selected, fd)
+            self.assertFalse(self.target.exists())
+
     def test_same_release_refuses_an_unfinished_public_operation_under_the_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
