@@ -19,17 +19,27 @@ import tempfile
 from urllib.parse import urlsplit
 import time
 
-from release import ReleaseExpectation, BUILDKIT_IMAGE, COMPONENTS, atomic_json, assets, digest, manifest, verify
+from release import ReleaseExpectation, COMPONENTS, atomic_json, assets, digest, manifest, verify
 from coordination import deployment_lease, exclusive_lease_held, state_root
 from desktop_binds import (DESKTOP_SOCKET_ALIAS, DOCKER_SOCKET, SocketAliasProof, canonical_source, desktop_source,
                            local_desktop, normalize_worker_binds)
+from desktop_cpu import mac_physical_cpus, service_overrides
 from update_engine import Engine
+import systemd_pool
 from update_diagnostics import (Refusal, CandidateFailure, CandidateBindingDrift, CommandFailure, HealthcheckFailure, ObservationFailure, pull_error_details, healthcheck_error, operation_id, release_identity, safe_failure, safe_failure_details, operation_summary, Diagnostics, diagnose)
 from update_diagnostics import CandidateDeadlineFailure, DockerDeadlineExceeded, DockerCallTimeout
 from update_diagnostics import readiness_events, readiness_versions, service_snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORT = None
+OUTDATED_PIPELINE_EXIT = 11
+
+
+class OutdatedPipeline(Refusal):
+    def __init__(self):
+        super().__init__('outdated pipeline cannot overwrite a newer confirmed release', code='outdated_pipeline')
+
+
 SERVICES = ('pandbox', 'tool-worker')
 PROBE_VOLUME = 'pandbox-probe-ipc'
 PROBE_MOUNT = '/var/lib/pandbox/ipc'
@@ -121,7 +131,7 @@ def stored_engine(state):
     context=read_json(state/'installation.json').get('docker_context')
     if not isinstance(context,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',context):
         raise Refusal('existing installation Docker context is missing or invalid')
-    if os.environ.get('CI_JOB_NAME') == 'deploy:v1':
+    if os.environ.get('CI_JOB_NAME') in ('deploy:v1', 'deploy:v1:manual'):
         try:
             started = datetime.datetime.fromisoformat(os.environ['CI_JOB_STARTED_AT'].replace('Z', '+00:00'))
             script_seconds = json.loads((ROOT/'ci/job-policy.json').read_text())['script_seconds']
@@ -489,6 +499,9 @@ def compose_environment(settings, release):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(('PANDBOX_', 'COMPOSE_', 'GRAYLOG_')) and key != 'DOCKER_HOST'}
     env.update(settings['compose'])
+    # Retained private releases may still interpolate this observation in
+    # compose.yaml. A failed measurement must surface during preflight.
+    env['PANDBOX_MAC_PHYSICAL_CPUS'] = mac_physical_cpus()
     env.update(PANDBOX_APP_IMAGE=release['images']['manager'], PANDBOX_WORKER_IMAGE=release['images']['tool_worker'],
                PANDBOX_SANDBOX_BASE_IMAGE=release['images']['sandbox_base'])
     return env
@@ -501,11 +514,18 @@ def compose(engine, settings, release, args):
         command += ['--profile', 'managed-mongo', '--profile', 'managed-proxy']
     env = compose_environment(settings, release)
     generation = release.get('cutover_generation')
-    if generation and args[0] == 'up':
+    # Installed public updaters compare every key in the base Compose
+    # graph with the previous containers. Only add host data at launch.
+    services = service_overrides(env['PANDBOX_MAC_PHYSICAL_CPUS'])
+    for service, config in release.get('slice_overlay', {}).items():
+        services.setdefault(service, {}).update(config)
+    if (generation or services) and args[0] == 'up':
         with tempfile.TemporaryDirectory(prefix='pandbox-cutover-') as directory:
             overlay = Path(directory) / 'generation.json'
-            overlay.write_text(json.dumps({'services': {service: {'labels': {CUTOVER_LABEL: generation}}
-                                                       for service in SERVICES}}))
+            if generation:
+                for service in SERVICES:
+                    services.setdefault(service, {})['labels'] = {CUTOVER_LABEL: generation}
+            overlay.write_text(json.dumps({'services': services}))
             return engine.call([*command, '--file', str(overlay), *args], timeout=90, env=env)
     return engine.call(command + args, timeout=90, env=env)
 
@@ -604,6 +624,11 @@ def verify_compose(engine, installation, settings, release, recovery=False, prev
             actual = fixed_defaults_environment(engine, installation, service, old['environment'],
                                                  old.get('labels', {}), previous.get('images', {}).get(SERVICES_TO_COMPONENTS[service]), saved, rendered=True)
         for key, value in desired_env.items():
+            if key == 'PANDBOX_MAC_PHYSICAL_CPUS':
+                # A host observation may change or be absent from an older release.
+                if value != mac_physical_cpus():
+                    raise Refusal('unexpected Mac CPU count in release Compose graph', code='unsupported_configuration_drift')
+                continue
             if key == 'PANDBOX_SANDBOX_BASE_IMAGE':
                 continue
             if key == 'PANDBOX_RESOURCE_LABELS':
@@ -672,6 +697,7 @@ def probe_preflight(engine, installation, settings, release, volume):
                               *[arg for key, value in installation_labels(installation).items()
                                 for arg in ('--label', key + '=' + value)],
                               '--mount', 'type=volume,source=' + volume + ',target=' + PROBE_MOUNT,
+                              '--env', POOL_CHECK_ENV, '--env', 'PANDBOX_UPDATE_SLICE_CHECK=1',
                               '--entrypoint', '/app/pandbox', release['images']['manager'],
                               'environment-probe', 'smoke'], timeout=10).strip()
         if not re.fullmatch('[a-f0-9]{64}', helper):
@@ -685,6 +711,78 @@ def probe_preflight(engine, installation, settings, release, volume):
                  reason='probe_socket_smoke_failed', details=safe_failure_details(error))
         raise Refusal('confirmation IPC smoke failed before cutover', code='probe_socket_smoke_failed') from error
     diagnose(engine, installation, release, 'preparation', 'confirmation_ipc_smoke', outcome='passed')
+
+
+# A Manager image with this label runs sandboxes inside one shared resource
+# pool. Sandboxes of an older release run outside it and cannot be moved, so
+# the first update to such a release requires every room to be closed.
+POOL_IMAGE_LABEL = 'io.pandbox.sandbox-pool'
+POOL_CHECK_ENV = 'PANDBOX_UPDATE_ROOM_CHECK=1'
+# Sessions of this owner are the Manager's own environment confirmation
+# (session.EnvironmentProbeOwner), not rooms: a later Manager removes the
+# abandoned ones.
+PROBE_OWNER = 'internal-environment-probe'
+OPEN_ROOMS = ('''const d=db.getSiblingDB("pandbox");
+print(JSON.stringify(d.getCollection("sessions").find({status:{$ne:"deleted"},owner_id:{$ne:"''' + PROBE_OWNER + '''"}},
+  {_id:1}).limit(1).maxTimeMS(2000).hasNext()));''')
+# One-off tool installer sessions that clear the Codex auth projection.
+AUTH_CLEANUP_PREFIX = 'auth-cleanup-'
+ROOMS_OPEN_CODE, ROOMS_UNCONFIRMED_CODE = 'open_rooms', 'rooms_unconfirmed'
+ROOMS_OPEN = ('Please close all rooms, wait for tool preparation to finish and retry the update: '
+              'this release runs every sandbox in one shared resource pool.')
+ROOMS_UNCONFIRMED = ('Open rooms could not be checked before the update to the shared sandbox pool; '
+                     'make sure the installation is running and retry the update.')
+ROOM_FORMAT = ('{"id":{{json .ID}},"state":{{json .State}},"role":{{json (.Label "io.pandbox.role")}},'
+               '"confirmation":{{json (.Label "io.pandbox.environment-confirmation")}},'
+               '"session":{{json (.Label "io.pandbox.session-id")}},"unit":{{json (.Label "io.pandbox.tool-unit-attempt")}}}')
+
+
+def pool_transition(engine, previous_images, desired_images, installation):
+    def labels(images):
+        return engine.inspect('image', images['manager'])['Config'].get('Labels') or {}
+    desired = labels(desired_images)
+    if desired.get(POOL_IMAGE_LABEL) != 'true':
+        return False
+    previous = labels(previous_images)
+    if previous.get(POOL_IMAGE_LABEL) != 'true':
+        return True
+    # The previous release may support a slice without having mounted one,
+    # for example on a smaller Engine. Check what was actually in use.
+    if (desired.get(systemd_pool.LABEL) != 'true' or not systemd_pool.local_systemd()
+            or engine.call(['info', '--format', '{{.CgroupDriver}}']).strip() != 'systemd'):
+        return False
+    manager = observe(engine, installation, recovery=True).get('pandbox', {})
+    return not systemd_pool.mounted(manager)
+
+
+def open_rooms(engine, installation, mongo_id):
+    """Whether a room is open, and the installation's sandbox containers; login, Codex and system helpers are not rooms."""
+    sessions = json.loads(engine.call(['exec', mongo_id, 'mongosh', '--quiet', '--norc', '--eval', OPEN_ROOMS],
+                                      timeout=10).strip().splitlines()[-1])
+    if not isinstance(sessions, bool):
+        raise ValueError('unrecognized room check')
+    containers = []
+    for line in engine.call(['ps', '-a', '--no-trunc', '--filter', 'label=io.pandbox.managed=true',
+                             '--filter', 'label=io.pandbox.installation-id=' + installation['installation_id'],
+                             '--format', ROOM_FORMAT], timeout=10).splitlines():
+        item = json.loads(line)
+        # Only releases from 26 November to 5 December 2026 set this label,
+        # on environment confirmation workspaces: leftovers, not rooms.
+        if item['confirmation'] == 'true':
+            continue
+        if item['role'] in ('workspace', 'service') or (item['state'] == 'running' and (
+                item['unit'] or (item['role'] == 'tool-installer' and not item['session'].startswith(AUTH_CLEANUP_PREFIX)))):
+            containers.append(item['id'])
+    return sessions, containers
+
+
+def require_closed_rooms(engine, installation, mongo_id, *, failure=Refusal):
+    try:
+        sessions, containers = open_rooms(engine, installation, mongo_id)
+    except (Refusal, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+        raise failure(ROOMS_UNCONFIRMED, code=ROOMS_UNCONFIRMED_CODE) from error
+    if sessions or containers:
+        raise failure(ROOMS_OPEN, code=ROOMS_OPEN_CODE)
 
 
 def verify_live_probe(inventory, volume, services=SERVICES):
@@ -780,16 +878,6 @@ def release_images(engine, value, installation=None, producer=None, *, prefer_lo
     if runtime['Config']['Labels'].get('io.pandbox.dependencies.base') != value['sandbox_prerequisites']:
         raise Refusal('candidate runtime prerequisite mismatch')
     return images
-
-
-def prepare_buildkit_image(engine, platform):
-    try:
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    except CommandFailure:
-        engine.call(['pull', '--platform', platform, BUILDKIT_IMAGE], timeout=60)
-        item = engine.inspect('image', BUILDKIT_IMAGE)
-    if item['Os'] + '/' + item['Architecture'] != platform or BUILDKIT_IMAGE not in item.get('RepoDigests', []):
-        raise Refusal('pinned BuildKit platform or digest mismatch')
 
 
 def baseline_release(engine, installation, settings, root):
@@ -1271,8 +1359,88 @@ def check_worker_probe(engine, worker):
         raise CandidateFailure('running worker cannot reach confirmation RPC', code='probe_rpc_unavailable') from error
 
 
+SLICE_UNAVAILABLE = 'could not verify the systemd sandbox slice'
+SLICE_UNAVAILABLE_CODE = 'sandbox_slice_unavailable'
+SLICE_ERRORS = (KeyError, TypeError, OSError, ValueError, subprocess.SubprocessError)
+
+
+def candidate_slice(engine, installation, release, *, apply):
+    """The candidate's slice overlay, or None when its Manager uses no slice.
+
+    Every systemctl call shares the Engine deadline, so the preparation stays
+    inside the candidate budget and leaves the rollback reserve alone.
+    """
+    if not systemd_pool.local_systemd():
+        return None
+    if manager_labels(engine.inspect('image', release['images']['manager'])).get(systemd_pool.LABEL) != 'true':
+        return None
+    if not apply:
+        # The lock and the Engine identity hold before the slice is read. The
+        # cutover asserts them itself after its stop, before it applies.
+        assert_cutover_authority(engine, installation)
+    info = json.loads(engine.call(['info', '--format', '{{json .}}']))
+    if not isinstance(info, dict):
+        raise ValueError('the Engine information is not an object')
+    return systemd_pool.prepare(installation['installation_id'], info, apply=apply, deadline=engine.deadline)
+
+
+def manager_labels(image):
+    """The Manager image labels. Only absent or null labels mean none.
+
+    Another shape is no answer to whether the slice is used, so it is a
+    refusal and never taken for a Manager without the slice.
+    """
+    config = image.get('Config') if isinstance(image, dict) else None
+    if not isinstance(config, dict):
+        raise ValueError('the Manager image configuration is not an object')
+    labels = config.get('Labels')
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        raise ValueError('the Manager image labels are not an object')
+    return labels
+
+
+def check_candidate_slice(engine, installation, release):
+    """Before the cutover is submitted: the same decision, without changes.
+
+    Nothing is stopped yet, so a refusal leaves the running release alone.
+    """
+    try:
+        candidate_slice(engine, installation, release, apply=False)
+    except systemd_pool.BusySlice as error:
+        raise Refusal(ROOMS_OPEN, code=ROOMS_OPEN_CODE) from error
+    except SLICE_ERRORS as error:
+        raise Refusal(SLICE_UNAVAILABLE, code=SLICE_UNAVAILABLE_CODE) from error
+
+
+def apply_candidate_slice(engine, installation, release):
+    """After the confirmed stop: prepare the slice, or return the previous release.
+
+    A room may have started since the check. Every failure here is a
+    candidate failure, and running out of the candidate budget is its
+    deadline failure, so the rollback restarts the previous services.
+    """
+    try:
+        return candidate_slice(engine, installation, release, apply=True)
+    except systemd_pool.BusySlice as error:
+        raise CandidateFailure(ROOMS_OPEN, code=ROOMS_OPEN_CODE) from error
+    except systemd_pool.SystemctlError as error:
+        if error.reason == 'deadline':
+            raise CandidateDeadlineFailure(cause=error) from error
+        raise CandidateFailure(SLICE_UNAVAILABLE, code=SLICE_UNAVAILABLE_CODE) from error
+    except Refusal as failure:
+        if observation_timed_out(failure):
+            raise CandidateDeadlineFailure(cause=failure) from failure
+        raise CandidateFailure(SLICE_UNAVAILABLE, code=SLICE_UNAVAILABLE_CODE) from failure
+    except SLICE_ERRORS as error:
+        raise CandidateFailure(SLICE_UNAVAILABLE, code=SLICE_UNAVAILABLE_CODE) from error
+
+
 def replace_services(engine, installation, settings, release, *, before_start=None):
     assert_cutover_authority(engine, installation)
+    if release.get('restore_slice'):
+        release = dict(release, slice_overlay=systemd_pool.bindings(installation['installation_id']))
     compose(engine, settings, release, ['stop', '--timeout', '20', *SERVICES])
     candidate = release.get('cutover_generation')
     try:
@@ -1284,6 +1452,18 @@ def replace_services(engine, installation, settings, release, *, before_start=No
         if candidate and observation_timed_out(failure):
             raise CandidateDeadlineFailure() from failure
         raise
+    # The stop and the authority are confirmed. Write the slice only now,
+    # before the start is dispatched, so no room can start in between.
+    if candidate and not release.get('restore_slice'):
+        overlay = apply_candidate_slice(engine, installation, release)
+        if overlay is not None:
+            release = dict(release, slice_overlay=overlay)
+        # The stop, the authority and a slow but successful preparation can
+        # leave too little time to start and check the candidate, also without
+        # a slice. verify_running needs more than this margin for its first
+        # attempt, so return the previous release instead.
+        if engine.deadline - time.monotonic() <= MIN_READINESS_ATTEMPT_SECONDS:
+            raise CandidateDeadlineFailure()
     up = ['up', '-d', '--no-build', '--no-deps']
     if before_start is not None:
         before_start()
@@ -1450,7 +1630,7 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
         if any(observed[service]['Image'] != current['images'][component] for service,component in SERVICES_TO_COMPONENTS.items()):
             raise Refusal('running release changed outside the prepared update receipt')
     if current.get('pipeline_id', 0) > envelope['pipeline_id']:
-        raise Refusal('outdated pipeline cannot overwrite a newer confirmed release')
+        raise OutdatedPipeline()
     if submitted:
         if recover_submitted(state, engine, installation, settings, receipt):
             return 'updated'
@@ -1483,15 +1663,27 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
         return 'already_current'
     candidate_deadline = engine.deadline - ROLLBACK_SECONDS
     require_cutover_time(candidate_deadline)
-    # Prefetch before the smoke while the old release is still running.
-    # The rollback reserve stays out of reach even on a cold pull.
-    with bounded_deadline(engine, candidate_deadline):
-        prepare_buildkit_image(engine, installation['platform'])
-    require_cutover_time(candidate_deadline)
     # The old release is still running. Give preflight a separate, bounded
     # window, then ensure that the whole rollback reserve still fits.
     with bounded_deadline(engine, time.monotonic() + PROBE_PREFLIGHT_SECONDS):
         probe_preflight(engine, installation, settings, desired, probe_volume)
+    rooms_closed = None
+    if not abandoned and pool_transition(engine, current['images'], desired['images'], installation):
+        # The first check refuses plainly while the previous writers still
+        # run. A retry of a submitted cutover may find them stopped: it only
+        # rechecks after the stop, where any failure, also of finding Mongo,
+        # returns the previous release.
+        mongo_id = None
+        if not (recovering and pending['phase'] == 'submitted'):
+            mongo_id = observe(engine, installation, recovery=True)['mongo']['Id']
+            require_closed_rooms(engine, installation, mongo_id)
+
+        def rooms_closed():
+            try:
+                identity = mongo_id or observe(engine, installation, recovery=True)['mongo']['Id']
+            except (Refusal, KeyError) as error:
+                raise CandidateFailure(ROOMS_UNCONFIRMED, code=ROOMS_UNCONFIRMED_CODE) from error
+            require_closed_rooms(engine, installation, identity, failure=CandidateFailure)
     # Compose stop itself allows 20 seconds before up and the first inventory.
     require_cutover_time(candidate_deadline, MIN_CANDIDATE_SECONDS)
     intent = pending if recovering else dict(schema=1, installation_id=installation['installation_id'], phase='prepared',
@@ -1505,6 +1697,7 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
             inventory = runtime_bind_snapshot(engine, installation, settings, inventory, current)
             validate_runtime(engine, installation, settings, inventory=inventory)
             intent['previous_containers'] = {service: inventory[service]['Id'] for service in SERVICES}
+            intent['previous_slice'] = systemd_pool.mounted(inventory['pandbox'])
             worker = inventory['tool-worker']
             intent['previous_worker'] = dict(container_id=worker['Id'],
                                              running=bool(worker['State'].get('Running') or worker['State'].get('Restarting')))
@@ -1521,6 +1714,12 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
             # Carry the hold continuously into the corrected prepared intent.
             # If interrupted here, its first repeat can replace the old ID.
             intent['superseded_hold'] = marker
+    if not (recovering and pending['phase'] == 'submitted'):
+        # A new cutover decides on the slice before anything is recorded or
+        # stopped. A resumed one may already have stopped the services: it
+        # prepares the slice only after the stop, inside the cutover.
+        with bounded_deadline(engine, candidate_deadline):
+            check_candidate_slice(engine, installation, desired)
     require_cutover_time(candidate_deadline, MIN_CANDIDATE_SECONDS)
     if not recovering and pending:
         receipt['history'] = (receipt.get('history', []) + [operation_summary(pending, protected_journal=True)])[-8:]
@@ -1544,7 +1743,8 @@ def update(state, engine, root, expected_project=None, expected_pipeline=None, e
     cutover_completed = False
     try:
         with bounded_deadline(engine, candidate_deadline):
-            replace_services(engine, installation, settings, dict(desired, cutover_generation=intent['candidate_generation']))
+            replace_services(engine, installation, settings, dict(desired, cutover_generation=intent['candidate_generation']),
+                             **(dict(before_start=rooms_closed) if rooms_closed else {}))
             cutover_completed = True
             inventory = cutover_inventory(engine, installation)
             confirmed_ids = candidate_container_ids(inventory, desired, intent)
@@ -1664,7 +1864,9 @@ def rollback_candidate(state, engine, installation, settings, receipt, failure):
         if intent['phase'] == 'rolling_back' and previous_incompatibility(engine, installation, settings, intent) is not None:
             raise Refusal(str(rollback_failure) + '; ' + INCOMPATIBLE_HINT) from rollback_failure
         raise
-    raise Refusal('rolled_back: ' + failure_text) from failure
+    # A room opened during the cutover keeps its own reason after the return.
+    code = failure.code if getattr(failure, 'code', None) in (ROOMS_OPEN_CODE, ROOMS_UNCONFIRMED_CODE) else 'prepared_update_refused'
+    raise Refusal('rolled_back: ' + failure_text, code=code) from failure
 
 
 def commit_cutover(state, engine, installation, receipt, phase='candidate'):
@@ -1771,7 +1973,7 @@ def restore_previous_release(state, engine, installation, settings, receipt, fai
                 already_running = False
         if not already_running:
             observe_operation(engine, installation, settings, intent, candidate_evidence)
-            replacement = dict(current, keep_worker_stopped=True) if worker_stopped else current
+            replacement = dict(current, keep_worker_stopped=worker_stopped, restore_slice=intent.get('previous_slice', False))
             replace_services(engine, installation, settings, replacement)
             final_inventory = verify_running(engine, installation, settings, current, phase=phase, intent=intent,
                                              probe_volume=probe_volume, hold_id=hold_id)
@@ -1848,6 +2050,16 @@ def refused_storage(engine, manager):
             continue
         if not isinstance(entry, dict) or entry.get('reason_code') != 'manager_run_failed':
             continue
+        packed = entry.get('cause_chain')
+        if isinstance(packed, str) and len(packed) <= 4096:
+            try:
+                chain = json.loads(packed)
+            except ValueError:
+                chain = None
+            causes = chain.get('causes') if isinstance(chain, dict) else None
+            if isinstance(causes, list) and any(isinstance(cause, dict) and cause.get('error_type') == STORAGE_REFUSAL
+                                                for cause in causes):
+                return True
         if any(re.fullmatch(r'cause_\d+_error_type', key) and value == STORAGE_REFUSAL for key, value in entry.items()):
             return True
     return False
@@ -1988,7 +2200,10 @@ def main():
     parser.add_argument('--lock-fd', type=int)
     parser.add_argument('--output', choices=('json', 'human'), default='human')
     parser.add_argument('--diagnostics', type=Path, help='bounded sanitized deployment evidence')
+    parser.add_argument('--skip-outdated', action='store_true', help='skip a pipeline older than the confirmed release')
     args = parser.parse_args()
+    if args.skip_outdated and not (args.update and args.expected_pipeline):
+        parser.error('--skip-outdated requires an update with an expected pipeline')
     REPORT = Diagnostics(args.diagnostics)
     REPORT.record(phase='entry', check='prepared_update', outcome='started')
     if args.discover_state:
@@ -2017,8 +2232,15 @@ def main():
         if args.update:
             if args.component_manifest is None or args.component_manifest.name != 'installer.env':
                 raise Refusal('update requires the packaged installer.env')
-            result = update(state, engine, args.component_manifest.resolve().parent,
-                            args.expected_project, args.expected_pipeline, args.expected_sha)
+            try:
+                result = update(state, engine, args.component_manifest.resolve().parent,
+                                args.expected_project, args.expected_pipeline, args.expected_sha)
+            except OutdatedPipeline as error:
+                if not args.skip_outdated:
+                    raise
+                REPORT.record(phase='complete', check='prepared_update', outcome='skipped', reason=error.code)
+                print(json.dumps(dict(status='skipped', reason=error.code)))
+                raise SystemExit(OUTDATED_PIPELINE_EXIT)
         elif args.abandon_rollback:
             result = abandon_rollback(state, engine)
         else:
@@ -2028,7 +2250,7 @@ def main():
     print(json.dumps(dict(status=result, state_dir=str(state))))
 
 
-if __name__ == '__main__':
+def cli():
     try:
         main()
     except (Refusal, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
@@ -2036,5 +2258,14 @@ if __name__ == '__main__':
         details = safe_failure_details(error)
         if REPORT is not None:
             REPORT.record(phase='complete', check='prepared_update', outcome='failed', reason=message, details=details)
-        print(json.dumps(dict(status='failed', reason=message, details=details),separators=(',',':')), file=sys.stderr)
+        report = dict(status='failed', reason=message, details=details)
+        # Fixed guidance the owner acts on; other messages may carry local names.
+        guidance = {ROOMS_OPEN_CODE: ROOMS_OPEN, ROOMS_UNCONFIRMED_CODE: ROOMS_UNCONFIRMED}.get(message)
+        if guidance:
+            report['message'] = guidance
+        print(json.dumps(report,separators=(',',':')), file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == '__main__':
+    cli()

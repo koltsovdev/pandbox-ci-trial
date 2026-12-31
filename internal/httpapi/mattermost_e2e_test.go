@@ -46,7 +46,7 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 	if !ok {
 		t.Fatal("Mattermost sandbox fixture needs the production conversation service")
 	}
-	defer conversations.SetChatFileExports(nil, nil, nil)
+	defer conversations.SetChatFileExports(nil, nil)
 	closer, ok := deps.Closer.(*terminal.Service)
 	if !ok {
 		t.Fatal("Mattermost sandbox fixture needs the production close service")
@@ -68,7 +68,7 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 	const ownerPostID = "mattermost-owner-file-post"
 	const exportFileID = "mattermost-exported-file"
 	const exportPostID = "mattermost-export-post"
-	var exportedPost atomic.Bool
+	var exportedPost, questionPost atomic.Bool
 	const fileContents = "Mattermost attachment round trip\n"
 	name := fmt.Sprintf("%x-notes.txt", sha256.Sum256([]byte(fileID)))
 	attachmentPath := session.AttachmentPath(name)
@@ -195,6 +195,8 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 							}
 						}
 					}
+				case strings.Contains(sent.Message, "**Question #") && strings.Contains(sent.Message, e2eQuestion):
+					questionPost.Store(true)
 				case strings.HasPrefix(sent.Message, "Only top-level messages reach the agent"):
 					select {
 					case threadRefused <- struct{}{}:
@@ -287,7 +289,7 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 		adapter := deps
 		adapter.Conversations = mattermostReplayEvents{Conversations: deps.Conversations, liveState: liveState, attachmentPath: attachmentPath}
 		s := mattermost.New(adapter)
-		conversations.SetChatFileExports(sessions, s.ResolveChatFileTarget, s.CanOfferChatFileTool)
+		conversations.SetChatFileExports(sessions, s.ResolveChatFileTarget)
 		cfg.Mattermost = s
 		handler, err := NewHandler(cfg)
 		if err != nil {
@@ -564,6 +566,13 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 		t.Fatal("file export checkpoint advanced without an attachment post")
 	}
 	t.Log("PANDBOX_MATTERMOST_FILE_EXPORT_PASS sandbox_mcp=true stock_rest_fixture=true")
+	question := requestUserQuestion(t, ctx, deps.Conversations, sessions, runtime, roomID, export.Seq)
+	awaitCheckpoint(question.Seq)
+	if !questionPost.Load() {
+		t.Fatal("question checkpoint advanced without a post")
+	}
+	checkLongQuestionAnswer(t, ctx, conversations, roomID, question)
+	t.Log("PANDBOX_USER_QUESTION_PASS sandbox_mcp=true stock_rest_fixture=true")
 	// The full lifecycle fixture still needs its capacity for subsequent
 	// cases. The typed close command opens the sandbox's real close question.
 	sendPost(map[string]any{"id": "owner-close", "channel_id": channelID, "user_id": mmOwner, "message": " /ClOsE "})
@@ -587,6 +596,49 @@ func runMattermostSandboxE2E(t *testing.T, parent context.Context, cfg HandlerCo
 func requestMattermostFileExport(t *testing.T, ctx context.Context, conversations mattermost.Conversations, sessions *session.Service,
 	runtime appRuntime.SandboxRuntime, roomID string, after uint64, relative string) conversation.Event {
 	t.Helper()
+	primary, answer := callPrimaryTool(t, ctx, conversations, sessions, runtime, roomID, "send_file_to_chat", map[string]any{"path": relative}, "PANDBOX_PEER_TOOLS=chat_files")
+	if primary.StartTools == nil || !primary.StartTools.ChatFiles || !strings.Contains(answer, "Accepted by V1 for delivery as export ") {
+		t.Fatalf("file MCP call answered %q", answer)
+	}
+	export := awaitPrimaryEvent(t, ctx, conversations, roomID, after, conversation.EventAgentFileExport)
+	if export.ExecutionID != primary.ExecutionID || export.FileExport == nil || export.FileExport.RelativePath != relative {
+		t.Fatal("export was not recorded from the authenticated current Primary")
+	}
+	return export
+}
+
+const e2eQuestion = "What should clients see when they hit the limit?"
+
+func requestUserQuestion(t *testing.T, ctx context.Context, conversations mattermost.Conversations, sessions *session.Service,
+	runtime appRuntime.SandboxRuntime, roomID string, after uint64) conversation.Event {
+	t.Helper()
+	option := func(label string) map[string]any {
+		return map[string]any{"label": label, "pros": "Clear", "cons": "Work", "effort_hours": 6}
+	}
+	// The MCP server shows the definitions it gets and passes the arguments
+	// on; V1 checks them.
+	const definitions = `PANDBOX_QUESTION_TOOLS=[{"name":"ask_user","description":"Ask the user.","inputSchema":{"type":"object"}}]`
+	primary, answer := callPrimaryTool(t, ctx, conversations, sessions, runtime, roomID, "ask_user", map[string]any{
+		"question": e2eQuestion, "context": "Others load our list.", "problem": "They get an empty page.",
+		"options": []any{option("An error"), option("A slower answer"), option("No change")}, "recommended": 1, "reason": "It is clear.", "blocks_task": true,
+	}, "PANDBOX_PEER_TOOLS=", definitions)
+	if primary.StartTools == nil || !primary.StartTools.Questions || !strings.HasPrefix(answer, "Question #") {
+		t.Fatalf("question MCP call answered %q", answer)
+	}
+	event := awaitPrimaryEvent(t, ctx, conversations, roomID, after, conversation.EventUserQuestion)
+	if event.Data["phase"] != "asked" || event.Data["question"] != e2eQuestion {
+		t.Fatalf("question event = %+v", event.Data)
+	}
+	return event
+}
+
+// callPrimaryTool stands in for the native CLI's MCP exchange: the
+// production MCP server uses the socket of the actual Primary, and
+// runtime-agent writes its journal. It returns that Primary and the text
+// of the accepted call.
+func callPrimaryTool(t *testing.T, ctx context.Context, conversations mattermost.Conversations, sessions *session.Service,
+	runtime appRuntime.SandboxRuntime, roomID, tool string, arguments map[string]any, environment ...string) (conversation.Participant, string) {
+	t.Helper()
 	var room conversation.Conversation
 	var primary conversation.Participant
 	for {
@@ -600,42 +652,46 @@ func requestMattermostFileExport(t *testing.T, ctx context.Context, conversation
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("primary never became ready for the file tool: %s", primary.State)
+			t.Fatalf("primary never became ready for %s: %s", tool, primary.State)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if primary.ProcessKey == "" || primary.StartTools == nil || !primary.StartTools.ChatFiles {
-		t.Fatal("file export requires the authenticated MCP channel and chat_files group")
+	if primary.ProcessKey == "" {
+		t.Fatalf("%s requires the authenticated MCP channel", tool)
 	}
 	sandbox, err := sessions.Get(ctx, auth.OwnerID, room.SessionID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Stand in for the native CLI's MCP exchange. The production MCP server
-	// uses the socket of the actual Primary; runtime-agent writes its journal.
+	encoded, err := json.Marshal(map[string]any{"name": tool, "arguments": arguments})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const call = `const {spawnSync} = require('node:child_process');
-const request = {jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name: 'send_file_to_chat', arguments: {path: process.argv[1]}}};
+const request = {jsonrpc: '2.0', id: 1, method: 'tools/call', params: JSON.parse(process.argv[1])};
 const tool = spawnSync('/usr/local/bin/node', ['/opt/pandbox/runtime/pandbox-peer.mjs'], {input: JSON.stringify(request)+'\n', encoding: 'utf8', timeout: 25000});
 if (tool.status !== 0 || !tool.stdout) process.exit(1);
 const answer = JSON.parse(tool.stdout);
 if (!answer.result || answer.result.isError) { console.error(tool.stdout); process.exit(2); }
 console.log(answer.result.content[0].text);`
 	result, err := runtime.Run(ctx, appRuntime.RunRequest{ContainerID: sandbox.ContainerID, WorkingDir: "/workspace",
-		Argv: []string{"/usr/local/bin/node", "-e", call, relative}, Timeout: 30 * time.Second,
-		Environment: []string{"PANDBOX_PEER_KEY=" + primary.ProcessKey, "PANDBOX_PEER_TOOLS=chat_files"}})
-	if err != nil || result.ExitCode != 0 || !strings.Contains(string(result.Stdout), "Accepted by V1 for delivery as export ") {
-		t.Fatalf("file MCP call failed: exit=%d response=%q stderr=%q err=%v", result.ExitCode, result.Stdout, result.Stderr, err)
+		Argv: []string{"/usr/local/bin/node", "-e", call, string(encoded)}, Timeout: 30 * time.Second,
+		Environment: append([]string{"PANDBOX_PEER_KEY=" + primary.ProcessKey}, environment...)})
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("%s MCP call failed: exit=%d response=%q stderr=%q err=%v", tool, result.ExitCode, result.Stdout, result.Stderr, err)
 	}
+	return primary, string(result.Stdout)
+}
+
+func awaitPrimaryEvent(t *testing.T, ctx context.Context, conversations mattermost.Conversations, roomID string, after uint64, kind string) conversation.Event {
+	t.Helper()
 	for ctx.Err() == nil {
 		events, wake, _, err := conversations.Events(ctx, auth.OwnerID, roomID, after, 64)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, event := range events {
-			if event.Type == conversation.EventAgentFileExport {
-				if event.ExecutionID != primary.ExecutionID || event.FileExport == nil || event.FileExport.RelativePath != relative {
-					t.Fatal("export was not recorded from the authenticated current Primary")
-				}
+			if event.Type == kind {
 				return event
 			}
 			after = event.Seq
@@ -648,7 +704,7 @@ console.log(answer.result.content[0].text);`
 			conversations.ReleaseWaiter(roomID, wake)
 		}
 	}
-	t.Fatal("file MCP call did not publish an export")
+	t.Fatalf("the MCP call did not publish %s", kind)
 	return conversation.Event{}
 }
 
@@ -663,6 +719,12 @@ type mattermostReplayEvents struct {
 	mattermost.Conversations
 	liveState      delivery.LiveStateSource
 	attachmentPath string
+}
+
+// Create gives the room questions, which the Mattermost wizard does not offer.
+func (s mattermostReplayEvents) Create(ctx context.Context, request conversation.CreateRequest) (conversation.Conversation, error) {
+	request.AskQuestions = true
+	return s.Conversations.Create(ctx, request)
 }
 
 func (s mattermostReplayEvents) WatchEvents(ctx context.Context, owner, id string) (<-chan struct{}, error) {
@@ -722,4 +784,33 @@ func awaitMattermostInput(t *testing.T, ctx context.Context, service mattermost.
 	}
 	t.Fatal("Mattermost post did not reach conversation admission")
 	return conversation.Event{}
+}
+
+// Exercise the HTTP answer on the question the sandbox's Primary just opened.
+func checkLongQuestionAnswer(t *testing.T, ctx context.Context, service *conversation.Service, room string, question conversation.Event) {
+	t.Helper()
+	f := newMobileHTTPFixture(t, true, func(cfg *HandlerConfig) { cfg.Conversations = service })
+	path := fmt.Sprintf("/v1/conversations/%s/questions/%v/answer", room, question.Data["question_id"])
+	post := func(text string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(`{"text":" `+text+` "}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "long-answer")
+		return f.serve(withBrowser(req, f.browser, true))
+	}
+	text := strings.Repeat("🌍", 20_000)
+	wantError(t, post(text+"🌍"), http.StatusRequestEntityTooLarge, "answer_too_long")
+	var id string
+	for range 2 {
+		response := post(text)
+		var result struct{ Message conversation.Message }
+		if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &result) != nil ||
+			result.Message.ID == "" || id != "" && result.Message.ID != id || !strings.HasSuffix(result.Message.Text, text) {
+			t.Fatalf("long answer or replay failed, status %d", response.Code)
+		}
+		id = result.Message.ID
+	}
+	input := awaitPrimaryEvent(t, ctx, service, room, question.Seq, conversation.EventUserInput)
+	if input.Data["message_id"] != id || !strings.HasSuffix(input.WebInputText(), text) {
+		t.Fatal("the primary's message did not contain the full answer")
+	}
 }

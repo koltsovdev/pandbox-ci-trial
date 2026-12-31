@@ -275,12 +275,16 @@ func (r *diagnosticRepo) SessionByID(context.Context, string) (session.Record, e
 	v.Lifecycle = v.Lifecycle.Clone()
 	return v, nil
 }
-func (r *diagnosticRepo) RequestSessionDeletion(_ context.Context, id, operation string, force bool, now time.Time) (session.LifecycleWriteOutcome, error) {
+func (r *diagnosticRepo) RequestSessionDeletion(_ context.Context, id, operation string, opts session.DeleteOptions, now time.Time) (session.LifecycleWriteOutcome, error) {
+	force := opts.Forced()
 	if r.record.Lifecycle.Delete == nil {
 		r.record.Lifecycle.PendingDelete = &session.DeleteIntent{OperationID: operation, Force: force}
 	}
 	r.record.Lifecycle.Revision++
 	return session.LifecycleApplied, nil
+}
+func (*diagnosticRepo) RequestServiceRetry(context.Context, string, string, string, int64, time.Time) (session.Record, error) {
+	return session.Record{}, session.ErrNotFound
 }
 func (r *diagnosticRepo) ClaimSessionLifecycle(_ context.Context, id string, revision, generation int64, now time.Time) (session.Record, session.LifecycleWriteOutcome, error) {
 	if revision != r.record.Lifecycle.Revision {
