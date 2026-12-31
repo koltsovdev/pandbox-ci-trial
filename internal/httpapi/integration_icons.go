@@ -21,6 +21,8 @@ const (
 type integrationIconAPI struct {
 	icons   *integrationicons.Library
 	uploads chan struct{}
+	// changed hears of every saved icon.
+	changed func(owner string)
 }
 
 type integrationIconMetadata struct {
@@ -30,13 +32,16 @@ type integrationIconMetadata struct {
 	Version string `json:"version"`
 }
 
-func (api integrationIconAPI) register(mux *http.ServeMux, auth authAPI) {
+func (api integrationIconAPI) register(mux routes, auth authAPI) {
 	browser := func(next sessionHandler) http.HandlerFunc {
 		return auth.authorizeOwnerBrowser("Integration icons", next)
 	}
-	mux.HandleFunc("GET "+integrationIconsPath, browser(api.list))
-	mux.HandleFunc("GET "+ownerAvatarPath, browser(api.ownerAvatar))
-	mux.HandleFunc("GET "+integrationIconsPath+"/{service}/image", browser(api.privateImage))
+	read := func(next sessionHandler) http.HandlerFunc {
+		return auth.authorizeOwnerBrowserOrMobile("Integration icons", next)
+	}
+	mux.HandleFunc("GET "+integrationIconsPath, read(api.list))
+	mux.HandleFunc("GET "+ownerAvatarPath, read(api.ownerAvatar))
+	mux.HandleFunc("GET "+integrationIconsPath+"/{service}/image", read(api.privateImage))
 	mux.HandleFunc("PUT "+integrationIconsPath+"/{service}", auth.mutation(browser(api.upload)))
 	mux.HandleFunc("DELETE "+integrationIconsPath+"/{service}", auth.mutation(browser(api.reset)))
 }
@@ -119,7 +124,14 @@ func (api integrationIconAPI) upload(w http.ResponseWriter, r *http.Request, own
 		iconUnavailable(w, r, err)
 		return
 	}
+	api.notify(owner)
 	writeJSON(w, http.StatusOK, api.metadata(service, icon.Version))
+}
+
+func (api integrationIconAPI) notify(owner string) {
+	if api.changed != nil {
+		api.changed(owner)
+	}
 }
 
 func writeIconInputError(w http.ResponseWriter, err error) {
@@ -145,6 +157,7 @@ func (api integrationIconAPI) reset(w http.ResponseWriter, r *http.Request, owne
 		iconUnavailable(w, r, err)
 		return
 	}
+	api.notify(owner)
 	writeJSON(w, http.StatusOK, api.metadata(service, ""))
 }
 

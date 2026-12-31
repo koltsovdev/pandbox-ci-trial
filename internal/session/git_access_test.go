@@ -61,3 +61,20 @@ func TestEnvironmentContextStatesTheMaterializedGitAccess(t *testing.T) {
 		t.Fatal("Clone shares the Git access slice")
 	}
 }
+
+func TestEnvironmentContextStatesTheWrittenGitIdentity(t *testing.T) {
+	record := Record{ID: "sandbox"}
+	if dto := projectContext(record, projectsetup.Preparation{ContextRevision: 1}, "installation"); dto.GitIdentity != nil {
+		t.Fatalf("a record from before Git identities states one: %+v", dto.GitIdentity)
+	}
+	record.Lifecycle.Provision.Spec.Preparation.GitIdentity = &GitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}
+	dto := projectContext(record, projectsetup.Preparation{ContextRevision: 1}, "installation")
+	if dto.GitIdentity == nil || *dto.GitIdentity != (appRuntime.ContextGitIdentity{Name: "Pandbox Agent", Email: "agent@pandbox.invalid"}) {
+		t.Fatalf("git identity = %+v", dto.GitIdentity)
+	}
+	copy := record.Lifecycle.Clone()
+	copy.Provision.Spec.Preparation.GitIdentity.Name = "changed"
+	if record.Lifecycle.Provision.Spec.Preparation.GitIdentity.Name != "Pandbox Agent" {
+		t.Fatal("Clone shares the Git identity")
+	}
+}

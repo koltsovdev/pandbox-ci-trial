@@ -10,9 +10,13 @@ import (
 type resourceAPI struct {
 	service  *resources.Service
 	sessions sessionAPI
+	feed     *statisticsFeed
 }
 
-func (api resourceAPI) register(mux *http.ServeMux) {
+func (api resourceAPI) register(mux routes) {
+	if api.feed != nil {
+		mux.HandleFunc("GET /v1/sessions/{id}/resources/events", api.sessions.auth.authorizeOwnerBrowserOrMobile("Sandbox resources", api.events))
+	}
 	mux.HandleFunc("GET /v1/resources/current", api.sessions.authorize("resources:read", api.current))
 	mux.HandleFunc("GET /v1/resources/history", api.sessions.authorize("resources:read", api.history))
 	mux.HandleFunc("GET /v1/settings/statistics", api.sessions.auth.authorizeOwnerBrowser("Statistics", api.statistics))

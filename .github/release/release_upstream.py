@@ -6,8 +6,7 @@ import re
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
-from release_oci_layout import Descriptor, IMAGE_TYPES, MAX_JSON_BYTES, Registry, document, read_image
-from release_payload import sha256
+from release_oci_layout import Descriptor, IMAGE_TYPES, MAX_JSON_BYTES, Registry, document, read_image, sha256
 from release_build import HTTPSRedirect
 
 

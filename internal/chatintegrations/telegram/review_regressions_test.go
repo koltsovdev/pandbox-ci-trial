@@ -104,7 +104,11 @@ func TestTelegramRichMultipartRefusalSettlesAndLaterOutputContinues(t *testing.T
 		})
 		notices := 0
 		f.reply = func(post sendMessage) (*http.Response, error) {
-			if post.Text != "Pandbox could not deliver conversation event 1 in full." {
+			want := "Pandbox could not deliver conversation event 1 in full."
+			if notices > 0 {
+				want = possibleDuplicatePrefix + want
+			}
+			if post.Text != want {
 				t.Errorf("unexpected ordinary write: %q", post.Text)
 			}
 			writes = append(writes, "refusal notice")
@@ -188,11 +192,15 @@ func TestTelegramMultipartRetriesOnlyTheUnconfirmedPart(t *testing.T) {
 			switch {
 			case strings.Contains(post.Text, "known first part"):
 				counts[0]++
+				if strings.HasPrefix(post.Text, possibleDuplicatePrefix) {
+					t.Error("confirmed prefix was marked as a possible duplicate")
+				}
 			case strings.Contains(post.Text, "unconfirmed part"):
 				counts[1]++
-				if counts[1] <= 4 {
-					return nil, io.ErrUnexpectedEOF
+				if marked := strings.HasPrefix(post.Text, possibleDuplicatePrefix); marked != (counts[1] > 1) {
+					t.Error("uncertain part was retried without the duplicate marker")
 				}
+				return nil, io.ErrUnexpectedEOF
 			case strings.Contains(post.Text, "later output"):
 				counts[2]++
 			default:
@@ -204,9 +212,8 @@ func TestTelegramMultipartRetriesOnlyTheUnconfirmedPart(t *testing.T) {
 		if err := w.followOutput(w.ctx, w.room(testGroup), f.links.link); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if counts != [3]int{1, 5, 1} || f.links.seq.Load() != 2 {
+		<-w.room(testGroup).output.Reader.Done
+		if counts != [3]int{1, 2, 1} || f.links.seq.Load() != 2 {
 			t.Fatalf("writes=%v checkpoint=%d", counts, f.links.seq.Load())
 		}
 	})
@@ -355,7 +362,7 @@ func TestTelegramOutputAccessProbesBackOff(t *testing.T) {
 	})
 }
 
-func TestTelegramUncertainPartStaysPendingThroughConfirmedRefusals(t *testing.T) {
+func TestTelegramMarkedRichPayloadRefusalSettlesWithoutOrdinaryFallback(t *testing.T) {
 	for _, kind := range []struct {
 		name  string
 		event func(uint64, string) conversation.Event
@@ -367,7 +374,6 @@ func TestTelegramUncertainPartStaysPendingThroughConfirmedRefusals(t *testing.T)
 				w := f.worker
 				var mu sync.Mutex
 				first, richReplay, ordinary, next := 0, 0, 0, 0
-				acceptOrdinary := false
 				w.client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					method := path.Base(req.URL.Path)
 					if method != "sendRichMessage" && method != "sendMessage" {
@@ -383,17 +389,14 @@ func TestTelegramUncertainPartStaysPendingThroughConfirmedRefusals(t *testing.T)
 					switch {
 					case input.Rich == nil:
 						ordinary++
-						if !strings.Contains(input.Text, "uncertain part") || strings.Contains(input.Text, "**") ||
-							!slices.ContainsFunc(input.Entities, func(e agentTextEntity) bool { return e.Type == "bold" }) {
-							t.Errorf("unsafe ordinary rendition or a refusal notice for uncertain content: %q", input.Text)
-						}
-						if !acceptOrdinary {
-							return botRefusal(400, 400, "Bad Request: message is too long")
-						}
+						t.Errorf("marked payload refusal sent another POST with ordinary text: %q", input.Text)
 					case strings.Contains(input.Rich.HTML, "confirmed prefix"):
 						first++
 					case strings.Contains(input.Rich.HTML, "uncertain part"):
 						richReplay++
+						if marked := strings.HasPrefix(input.Rich.HTML, "<p>"+possibleDuplicateNotice+"</p>"); marked != (richReplay == 2) {
+							t.Error("expected one marked rich POST after the first unknown outcome")
+						}
 						if richReplay == 1 {
 							return nil, io.ErrUnexpectedEOF
 						}
@@ -409,24 +412,11 @@ func TestTelegramUncertainPartStaysPendingThroughConfirmedRefusals(t *testing.T)
 				if err := w.followOutput(w.ctx, r, f.links.link); err != nil {
 					t.Fatal(err)
 				}
-				time.Sleep(24 * time.Second)
-				synctest.Wait()
-				mu.Lock()
-				delay := r.deliveryDelay.Load()
-				if first != 1 || richReplay != 2 || ordinary == 0 || next != 0 || f.links.seq.Load() != 0 ||
-					delay == nil || delay.class != "unconfirmed delivery" {
-					defer mu.Unlock()
-					t.Fatalf("a later refusal settled an uncertain part: first=%d rich=%d ordinary=%d next=%d checkpoint=%d delay=%+v",
-						first, richReplay, ordinary, next, f.links.seq.Load(), delay)
-				}
-				acceptOrdinary = true
-				mu.Unlock()
-				time.Sleep(80 * time.Second)
-				synctest.Wait()
+				<-r.output.Reader.Done
 				mu.Lock()
 				defer mu.Unlock()
-				if first != 1 || richReplay != 2 || next != 1 || f.links.seq.Load() != 2 || r.deliveryDelay.Load() != nil {
-					t.Fatalf("acknowledged fallback did not drain in order: first=%d rich=%d ordinary=%d next=%d checkpoint=%d",
+				if first != 1 || richReplay != 2 || ordinary != 0 || next != 1 || f.links.seq.Load() != 2 || r.deliveryDelay.Load() != nil {
+					t.Fatalf("marked refusal did not drain in order: first=%d rich=%d ordinary=%d next=%d checkpoint=%d",
 						first, richReplay, ordinary, next, f.links.seq.Load())
 				}
 			})
@@ -441,7 +431,6 @@ func TestTelegramGroupedThinkingTracksTheStandaloneWriteAfterAnEditRefusal(t *te
 		w := f.worker
 		var mu sync.Mutex
 		initial, edits, standalone, later := 0, 0, 0, 0
-		acknowledge := false
 		w.client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			method := path.Base(req.URL.Path)
 			if method != "sendRichMessage" && method != "editMessageText" && method != "sendMessage" {
@@ -470,9 +459,10 @@ func TestTelegramGroupedThinkingTracksTheStandaloneWriteAfterAnEditRefusal(t *te
 				initial++
 			case strings.Contains(input.Rich.HTML, "standalone fragment"):
 				standalone++
-				if !acknowledge {
-					return nil, io.ErrUnexpectedEOF
+				if marked := strings.HasPrefix(input.Rich.HTML, "<p>"+possibleDuplicateNotice+"</p>"); marked != (standalone == 2) {
+					t.Error("standalone card was not marked on its only repost")
 				}
+				return nil, io.ErrUnexpectedEOF
 			case strings.Contains(input.Rich.HTML, "later output"):
 				later++
 			}
@@ -482,22 +472,12 @@ func TestTelegramGroupedThinkingTracksTheStandaloneWriteAfterAnEditRefusal(t *te
 		if err := w.followOutput(w.ctx, r, f.links.link); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(25 * time.Second)
-		synctest.Wait()
-		mu.Lock()
-		if initial != 1 || edits != 1 || standalone < 2 || later != 0 || f.links.seq.Load() != 1 {
-			mu.Unlock()
-			t.Fatalf("reader skipped an uncertain standalone card after the edit refusal: checkpoint=%d", f.links.seq.Load())
-		}
-		acknowledge = true
-		mu.Unlock()
-		time.Sleep(80 * time.Second)
-		synctest.Wait()
+		<-r.output.Reader.Done
 		mu.Lock()
 		defer mu.Unlock()
-		if initial != 1 || edits != 1 || later != 1 || f.links.seq.Load() != 3 {
-			t.Fatalf("output did not resume from the standalone card: initial=%d edits=%d later=%d checkpoint=%d",
-				initial, edits, later, f.links.seq.Load())
+		if initial != 1 || edits != 1 || standalone != 2 || later != 1 || f.links.seq.Load() != 3 {
+			t.Fatalf("output did not resume after the marked standalone card: initial=%d edits=%d standalone=%d later=%d checkpoint=%d",
+				initial, edits, standalone, later, f.links.seq.Load())
 		}
 	})
 }

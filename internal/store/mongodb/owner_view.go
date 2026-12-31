@@ -19,6 +19,10 @@ func (s *Store) LoadOwnerView(ctx context.Context, owner string) (installation.O
 	if err != nil {
 		return installation.OwnerViewSettings{}, err
 	}
+	if settings.View != nil {
+		view := settings.View.WithDefaults()
+		settings.View = &view
+	}
 	if exists && (settings.Revision < 1 || settings.View == nil || !settings.View.Valid()) {
 		return installation.OwnerViewSettings{}, errors.New("stored view settings are invalid")
 	}
