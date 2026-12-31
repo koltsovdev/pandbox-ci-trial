@@ -96,7 +96,6 @@ export function TokenConnection(props: Props) {
               required
               disabled={busy}
               autoComplete="off"
-              spellCheck={false}
               value={token}
               onChange={(event) => setToken(event.target.value)}
             />

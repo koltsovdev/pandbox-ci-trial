@@ -304,6 +304,7 @@ func TestMetadataBehindAnUnfinishedRowIsAppliedOnceAcrossARestart(t *testing.T) 
 // the conversation stays saveable and stoppable. The rows around it are
 // applied.
 func TestRowTooLargeForTheDocumentIsAGapNotAStuckConversation(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, "claude", "codex")
 		primaryID := h.executionOf(Primary)
@@ -408,6 +409,7 @@ func TestReadersNeverSeeStateAFailedSaveLeftInMemory(t *testing.T) {
 // as a gap, while event inserts fail too; the conversation stays saveable
 // and the next ordinary row opens its turn.
 func TestRowsBeyondTheProtocolBoundsAreGapsNotRewrites(t *testing.T) {
+	t.Parallel()
 	// Each refused row is about 4 MB of stdout to parse and measure: the
 	// bubble clock bounds the waits, so a loaded runner cannot expire them
 	// while the runner is still reading.
@@ -415,18 +417,18 @@ func TestRowsBeyondTheProtocolBoundsAreGapsNotRewrites(t *testing.T) {
 		h := newHarness(t, "claude", "codex")
 		primaryID := h.executionOf(Primary)
 		session := h.snapshot().View(Primary).ConversationID
+		ids := make([]string, 100_000)
+		for index := range ids {
+			ids[index] = fmt.Sprintf("%08x-0000-4000-8000-%012x", index, index)
+		}
 		init := func(turn string, messages int) string {
-			ids := make([]string, messages)
-			for index := range ids {
-				ids[index] = fmt.Sprintf("%08x-0000-4000-8000-%012x", index, index)
-			}
-			encoded, _ := json.Marshal(map[string]any{"type": "system", "subtype": "init", "uuid": turn, "user_message_uuids": ids, "session_id": session})
+			encoded, _ := json.Marshal(map[string]any{"type": "system", "subtype": "init", "uuid": turn, "user_message_uuids": ids[:messages], "session_id": session})
 			return string(encoded) + "\n"
 		}
-		h.executions.push(primaryID, "stdout", init("turn-1", 100_000))
+		h.executions.push(primaryID, "stdout", init("turn-1", len(ids)))
 		h.eventually("first row refused", func() bool { return len(h.eventsOf(EventAgentOutputGap)) == 1 })
 		h.fault(func(m *memoryRepository, _ *fakeExecutions) { m.failEvent = func(Event) bool { return true } })
-		h.executions.push(primaryID, "stdout", init("turn-2", 100_000)+init(strings.Repeat("t", idLimit+1), 1))
+		h.executions.push(primaryID, "stdout", init("turn-2", len(ids))+init(strings.Repeat("t", idLimit+1), 1))
 		// Two refused rows of one chunk: one gap names both.
 		h.eventually("both rows refused while events wait", func() bool {
 			gaps := 0

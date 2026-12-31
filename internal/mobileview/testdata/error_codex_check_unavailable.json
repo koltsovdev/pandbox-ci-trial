@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "dependency_unavailable",
+      "message": "Codex connection check is unavailable"
+    }
+  },
+  "status": 503
+}

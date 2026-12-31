@@ -130,8 +130,8 @@ func (s *outputSink) createAgentText(ctx context.Context, content agentTextRende
 	}
 	var posted message
 	var result delivery.Result
-	format, _ = tryAgentTextFormat(format, contentFallback, func(format agentTextFormat) error {
-		result = s.writeRPC(ctx, visiblePrefix, func(ctx context.Context) error {
+	format, _ = tryAgentTextFormat(format, contentFallback && !content.possibleDuplicate, func(format agentTextFormat) error {
+		result = s.writeRPC(ctx, visiblePrefix, content.possibleDuplicate, func(ctx context.Context) error {
 			var err error
 			posted, err = s.worker.client.sendAgentText(ctx, s.room.id, 0, content, format)
 			return err
@@ -148,7 +148,7 @@ func (s *outputSink) createAgentText(ctx context.Context, content agentTextRende
 func (s *outputSink) editAgentText(ctx context.Context, id int64, content agentTextRender, format agentTextFormat, contentFallback bool) (agentTextFormat, delivery.Result) {
 	var result delivery.Result
 	format, _ = tryAgentTextFormat(format, contentFallback, func(format agentTextFormat) error {
-		result = s.writeRPC(ctx, false, func(ctx context.Context) error {
+		result = s.writeRPC(ctx, false, false, func(ctx context.Context) error {
 			return s.worker.client.editAgentText(ctx, s.room.id, id, content, format)
 		})
 		return result.Err
@@ -164,11 +164,16 @@ const (
 	textPartUncertain
 	textPartDelivered
 	textPartRefused
+	textPartSettled
 )
 
 type textPart struct {
 	state  textPartState
 	result delivery.Result // terminal result, if any
+}
+
+func (p *textPart) terminal() bool {
+	return p.state == textPartDelivered || p.state == textPartRefused || p.state == textPartSettled
 }
 
 func lostAgentTextTarget(result delivery.Result) bool {
@@ -186,13 +191,14 @@ func (p *textPart) observeEdit(result delivery.Result, lost bool) delivery.Resul
 }
 
 func (p *textPart) observe(result delivery.Result, settleRefusal bool) delivery.Result {
-	switch p.state {
-	case textPartDelivered, textPartRefused:
+	if p.terminal() {
 		return p.result
 	}
 	switch {
 	case result.Outcome == delivery.Delivered:
 		p.state, p.result = textPartDelivered, result
+	case result.Outcome == delivery.Skipped:
+		p.state, p.result = textPartSettled, result
 	case result.Outcome == delivery.Unconfirmed:
 		p.state = textPartUncertain
 	case result.Outcome == delivery.Refused && result.Permanent:
