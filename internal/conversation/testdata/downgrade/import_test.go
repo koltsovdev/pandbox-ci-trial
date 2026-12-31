@@ -39,6 +39,38 @@ var _, knowsWait = reflect.TypeOf(Participant{}).FieldByName("Wait")
 // release before it writes a document without the fields.
 var _, knowsTurnData = reflect.TypeOf(Participant{}).FieldByName("Totals")
 
+// Releases with the sandbox messenger answer both sandbox.send and sandbox.list.
+var _, knowsMessenger = reflect.TypeOf(Conversation{}).FieldByName("Messenger")
+
+// Only europa was handed over. The list must work, but io is no longer
+// available. A release without the messenger ignores both requests.
+func checkMessengerReplies(t *testing.T, p fakeProcess, before int) {
+	t.Helper()
+	replies := p.replies[before:]
+	if !knowsMessenger {
+		if len(replies) != 0 {
+			t.Fatalf("unexpected messenger replies: %+v", replies)
+		}
+		return
+	}
+	// The fake started recording request IDs with the messenger. Restored
+	// replies have no IDs, so match the two new replies in either order.
+	ids := reflect.ValueOf(p).FieldByName("replied")
+	if len(replies) != 2 || !ids.IsValid() || ids.Len() != 2 {
+		t.Fatalf("want two messenger replies with request IDs, got %+v, IDs %v", replies, ids)
+	}
+	byID := make(map[string]execution.PeerDecision)
+	for i, reply := range replies {
+		byID[ids.Index(i).String()] = reply
+	}
+	if send := byID["after-rollback-1"]; send.OK || send.Code != "unknown_sandbox" {
+		t.Fatalf("sandbox.send to absent io: %+v", byID)
+	}
+	if list := byID["after-rollback-2"]; !list.OK {
+		t.Fatalf("sandbox.list: %+v", byID)
+	}
+}
+
 // refuseCreates makes the runtime refuse every new Create with err, the
 // way the deployed release's execution service would; nil lets them run.
 func (h *harness) refuseCreates(err error) {
@@ -203,12 +235,12 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 	handoffDir(t)
 	run := func(name string, test func(t *testing.T)) { t.Run(name, func(t *testing.T) { synctest.Test(t, test) }) }
 
-	// A pending retry reads as a plain restart: its process ends (the
-	// cancellation is asked again), counts one more restart and restarts.
-	// The deployed release, which does not know the recent
-	// configurations, runs what the newer one saved with them: an owed
-	// success (it stops the conversation) and a create still provisioning
-	// (it becomes active). Each save writes the whole document.
+	// Only releases that know recent configurations preserve their fields
+	// when saving the whole conversation document.
+	_, knowsConfigurations := reflect.TypeOf(Conversation{}).FieldByName("Configuration")
+	if err := os.WriteFile(handoffDir(t)+"/old-knows-configurations", []byte(fmt.Sprint(knowsConfigurations)), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"recent-owed", "recent-provisioning"} {
 		run(name, func(t *testing.T) {
 			h := loadHandoff(t, handoffDir(t), name)
@@ -225,6 +257,8 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 			h.saveHandoff(handoffDir(t), "old-saved-"+name)
 		})
 	}
+	// A pending retry reads as a plain restart: its process ends (the
+	// cancellation is asked again), counts one more restart and restarts.
 	run("retry-running", func(t *testing.T) {
 		h, id, before, w := handedPeer(t, "retry-running", nil)
 		h.oneRunningPeer("after recovery")
@@ -657,7 +691,7 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 		if len(inbox) != 1 {
 			t.Fatalf("inbox %+v", inbox)
 		}
-		id, execution := inbox[0].ID, h.executionOf(Primary)
+		id, execution := inbox[0].ID, h.pair.View(Primary).ExecutionID
 		h.startHandoff()
 		synctest.Wait()
 		h.attached(Primary)
@@ -689,7 +723,7 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 	// primitives both releases have are used here.
 	run("claude-cancel-completed", func(t *testing.T) {
 		h := loadHandoff(t, handoffDir(t), "claude-cancel-completed")
-		execution := h.executionOf(Primary)
+		execution := h.pair.View(Primary).ExecutionID
 		var command OperationCommand
 		h.repo.mu.Lock()
 		for _, c := range h.repo.commands {
@@ -736,25 +770,22 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 			t.Fatalf("after the turn: %d writes (were %d), process ended %v, participant %+v", inputs, written, over, a)
 		}
 	})
-	// This release reads
-	// the room (a pair) that holds an accepted message from another sandbox
-	// for its primary (the option's result, the source's rate and the
-	// entry's origin are fields it does not know) and writes the stored
-	// text, V1's label included, once; the conversation stays active. Only
-	// primitives both releases have are used here.
+	// Even a release without the messenger must deliver the accepted
+	// message to the primary once, with its stored label, and keep the
+	// conversation active.
 	run("sandbox-message-accepted", func(t *testing.T) {
 		h := loadHandoff(t, handoffDir(t), "sandbox-message-accepted")
 		inbox := h.pair.Inbox
 		if len(inbox) != 1 {
 			t.Fatalf("inbox %+v", inbox)
 		}
-		id, execution := inbox[0].ID, h.executionOf(Primary)
+		id, execution := inbox[0].ID, h.pair.View(Primary).ExecutionID
 		h.startHandoff()
 		synctest.Wait()
 		h.attached(Primary)
 		h.tick(blockedProbeMax)
 		h.eventually("delivered", func() bool { return h.message(id).State == MessageDelivered })
-		text := "Сообщение от Claude из песочницы io:\nping"
+		text := "Message from Claude in sandbox io:\nping"
 		encoded, _ := json.Marshal(text)
 		h.executions.mu.Lock()
 		p := h.executions.processes[execution]
@@ -772,37 +803,25 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 		if m := h.message(id); written != 1 || m.Text != text || over || h.executionOf(Primary) != execution || h.stored().Status != StatusActive || h.stored().Revision <= h.pair.Revision {
 			t.Fatalf("%d writes with the text; message %+v; process ended %v; status %s", written, m, over, h.stored().Status)
 		}
-		// The primary's process the newer release started still has the
-		// messenger's tools. Their requests are journal events of their own
-		// types: this release takes neither for a send_to_peer — nothing
-		// for the partner and no answer (the runtime answers the tool with
-		// its timeout) — and reads on: the owner's next message runs its
-		// turn. (The same event with the type peer.request is admitted for
-		// the partner here: that is what this check would catch.)
+		// The primary still has the messenger tools. Older releases ignore
+		// both requests. No release may route either request to the partner
+		// or prevent the owner's next message from running.
 		h.executions.mu.Lock()
 		answers := len(p.replies)
 		h.executions.mu.Unlock()
 		deadline, _ := json.Marshal(h.clock.Now().Add(30 * time.Second))
 		h.executions.push(execution, "peer", `{"type":"sandbox.send","peer_request_id":"after-rollback-1","deadline_at":`+string(deadline)+`,"sandbox":"io","text":"must not be taken"}`)
 		h.executions.push(execution, "peer", `{"type":"sandbox.list","peer_request_id":"after-rollback-2","deadline_at":`+string(deadline)+`}`)
-		ended := func() int {
-			n := 0
-			for _, e := range h.eventsOf(EventAgentTurn) {
-				if e.Data["phase"] == "completed" {
-					n++
-				}
-			}
-			return n
-		}
-		before := ended()
 		next, err := h.service.SendMessage(context.Background(), SendRequest{OwnerID: "owner", ConversationID: h.pair.ID, IdempotencyKey: "downgrade-import-turn", To: Primary, Text: "on the deployed release"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.eventually("turn completed", func() bool { return ended() == before+1 && h.message(next.ID).State == MessageDelivered })
+		h.eventually("owner's turn completed", func() bool {
+			m := h.message(next.ID)
+			return m.State == MessageDelivered && m.TurnID != nil && h.eventSeq(turnCompleted(*m.TurnID)) != 0
+		})
 		synctest.Wait()
 		h.executions.mu.Lock()
-		answered := len(p.replies) - answers
 		taken := 0
 		for _, other := range h.executions.processes {
 			for _, input := range other.inputs {
@@ -812,8 +831,9 @@ func TestDeployedReleaseFinishesTheNewerState(t *testing.T) {
 			}
 		}
 		h.executions.mu.Unlock()
-		if stored := h.stored(); answered != 0 || taken != 0 || len(stored.Inbox) != 0 || stored.Status != StatusActive {
-			t.Fatalf("the messenger's requests on this release: %d answers, %d writes, inbox %+v, status %s", answered, taken, stored.Inbox, stored.Status)
+		checkMessengerReplies(t, h.executions.process(execution), answers)
+		if stored := h.stored(); taken != 0 || len(stored.Inbox) != 0 || stored.Status != StatusActive {
+			t.Fatalf("the messenger's requests on this release: %d writes, inbox %+v, status %s", taken, stored.Inbox, stored.Status)
 		}
 	})
 }

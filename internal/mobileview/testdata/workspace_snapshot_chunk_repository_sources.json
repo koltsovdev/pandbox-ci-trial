@@ -1,0 +1,18 @@
+{
+  "type": "snapshot.chunk",
+  "snapshot_id": "m9Qx2kVt",
+  "kind": "repository_sources",
+  "id": "owner",
+  "data": {
+    "sources": [
+      {
+        "kind": "gitlab",
+        "connected": true
+      },
+      {
+        "kind": "github",
+        "connected": false
+      }
+    ]
+  }
+}

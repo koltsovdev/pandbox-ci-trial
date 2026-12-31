@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"strings"
+	"time"
 
 	"github.com/koltsovdev/pandbox/internal/execution"
 )
@@ -19,7 +20,27 @@ const (
 	noticePartnerUnavailable = "partner_unavailable"
 	noticeMessageDropped     = "message_dropped"
 	noticeMessagingResumed   = "messaging_resumed"
+	noticeOutOfMemory        = "process_out_of_memory"
 )
+
+// memoryNoticeText is fixed: the kernel's count names no process, command
+// or limit, so the notice blames none.
+const memoryNoticeText = "The kernel stopped a process in this room for lack of memory. Check the result and reduce parallelism before retrying."
+
+// memoryNoticePause bounds the memory notices to one agent.
+const memoryNoticePause = 5 * time.Minute
+
+// memoryKilled tells a working agent that the kernel stopped a process in
+// its sandbox for lack of memory, at most once per memoryNoticePause. An
+// agent that is not working is not told: the notice must not wake it.
+func (r *runner) memoryKilled(role Role) {
+	live := r.liveOf(role)
+	if r.conv.Participant(role).State != AgentWorking || (!live.memoryNoticeAt.IsZero() && r.now().Sub(live.memoryNoticeAt) < memoryNoticePause) {
+		return
+	}
+	live.memoryNoticeAt = r.now()
+	r.notice(role, noticeOutOfMemory, memoryNoticeText)
+}
 
 // maxOpenNotices bounds the notices one agent has not confirmed yet; the
 // oldest is given up beyond it.

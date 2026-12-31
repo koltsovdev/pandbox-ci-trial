@@ -104,6 +104,20 @@ func (a Participant) backgroundUnknown() bool {
 	return a.BackgroundOverflow || (a.Spec.Kind == agents.Claude && a.Gapped)
 }
 
+// backgroundKnown reports work V1 saw start and outlive its turn: a Claude
+// task, or a Codex command. Its end may be in lost output (Gapped), so
+// after a gap neither is known to run.
+func (a Participant) backgroundKnown() bool {
+	if a.State != AgentReady || a.Gapped {
+		return false
+	}
+	if a.Spec.Kind == agents.Codex {
+		return !a.ProcessEnded && !a.answeredTurn() &&
+			slices.ContainsFunc(a.ActiveTools, func(tool ActiveTool) bool { return tool.Name == "shell" })
+	}
+	return len(a.Background) != 0
+}
+
 // turnUnknown reports a Codex process that may run a turn V1 cannot name:
 // its lost output may have hidden a turn's start (TurnHidden), or a start
 // of it may still start one (StartUnknown). Nothing V1 can ask the CLI shows

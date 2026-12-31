@@ -1,0 +1,53 @@
+{
+  "body": {
+    "jobs": [
+      {
+        "name": "unit",
+        "optional": false,
+        "runs": 2,
+        "seconds": 62,
+        "stage": "test",
+        "status": "success",
+        "url": "https://gitlab.example/jobs/3"
+      },
+      {
+        "code_quality": {
+          "findings": [
+            {
+              "description": "Slow",
+              "line": 7,
+              "path": "a.go",
+              "severity": "major",
+              "url": "https://gitlab.example/a.go#L7"
+            }
+          ],
+          "more": 3,
+          "unreadable": false
+        },
+        "name": "lint",
+        "optional": true,
+        "runs": 1,
+        "seconds": 0,
+        "stage": "test",
+        "status": "failed",
+        "url": "https://gitlab.example/jobs/4"
+      },
+      {
+        "code_quality": {
+          "findings": [],
+          "more": 0,
+          "unreadable": true
+        },
+        "name": "scan",
+        "optional": false,
+        "runs": 1,
+        "seconds": 0,
+        "stage": "test",
+        "status": "failed",
+        "url": "https://gitlab.example/jobs/5"
+      }
+    ],
+    "more": true
+  },
+  "status": 200
+}

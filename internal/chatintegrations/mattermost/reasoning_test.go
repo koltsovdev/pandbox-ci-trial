@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -28,7 +27,7 @@ func TestThinkingCardDeliveryAndCheckpoint(t *testing.T) {
 		{name: "success without post ID", first: http.StatusCreated, writes: 2},
 		{name: "relink during rate limit", first: http.StatusTooManyRequests, replace: true, writes: 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withVirtualTime(func(t *testing.T) {
 			room := conversation.Conversation{ID: "room", Status: conversation.StatusStopped, Participants: []conversation.Participant{
 				{Role: conversation.Primary, Spec: conversation.AgentSpec{Kind: "claude"}},
 				{Role: conversation.Peer, Spec: conversation.AgentSpec{Kind: "codex", Model: "gpt-6.2-sol", Effort: "high"}},
@@ -42,7 +41,7 @@ func TestThinkingCardDeliveryAndCheckpoint(t *testing.T) {
 			first := delivery.Checkpoint{Generation: "link-1", Seq: event.Seq - 1, Seeded: true}
 			store := &replayLinkStore{link: Link{ChannelID: "channel", ConversationID: room.ID}, cursor: first}
 			writes := make(chan post, 4)
-			server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+			server := pipeServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 				var p post
 				if req.Method != http.MethodPost || req.URL.Path != "/api/v4/posts" || json.NewDecoder(req.Body).Decode(&p) != nil {
 					t.Error("unexpected Mattermost request")
@@ -66,7 +65,7 @@ func TestThinkingCardDeliveryAndCheckpoint(t *testing.T) {
 				_ = json.NewEncoder(out).Encode(p)
 			}))
 			t.Cleanup(server.Close)
-			w := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"), service: New(Dependencies{}),
+			w := &worker{ctx: t.Context(), client: pipeClient(server, "bot"), service: New(Dependencies{}),
 				config: credentials.MattermostConfig{PublicURL: "https://pandbox.example"}}
 			sender := testEventSender(w, "channel")
 			sender.postLimit = 52
@@ -114,7 +113,7 @@ func TestThinkingCardDeliveryAndCheckpoint(t *testing.T) {
 					t.Fatalf("invalid Thinking card: %+v", card)
 				}
 			}
-		})
+		}))
 	}
 }
 

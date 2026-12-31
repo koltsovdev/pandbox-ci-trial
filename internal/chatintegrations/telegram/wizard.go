@@ -68,7 +68,7 @@ func (w *worker) wizardStartView(r *room, draft roomDraft, recent wizardRecents,
 	if len(lines) > 0 {
 		lines = append(lines, "")
 	}
-	lines = append(lines, "Agents", "New conversation (experimental): one agent in a Sandbox, or with Partner on, a primary agent that changes files and a read-only peer that reviews and argues.")
+	lines = append(lines, "Agents", "New conversation: one agent in a Sandbox, or with Partner on, a primary agent that changes files and a read-only peer that reviews and argues.")
 	if draft.pair {
 		lines = append(lines, "Partner is on: a read-only peer reviews and argues with the agent that changes files.")
 	}
@@ -197,9 +197,9 @@ func (w *worker) showWizardStep(ctx context.Context, r *room, draft roomDraft, t
 }
 
 func (w *worker) wizardStep(r *room, draft roomDraft, text string, options []choice) wizardView {
-	title := "New conversation (experimental): one agent in a Sandbox."
+	title := "New conversation: one agent in a Sandbox."
 	if draft.pair {
-		title = "New pair (experimental): a primary agent that changes files and a read-only peer that reviews and argues."
+		title = "New pair: a primary agent that changes files and a read-only peer that reviews and argues."
 	}
 	text = title + "\n" + text
 	if draft.messenger.Enabled() {

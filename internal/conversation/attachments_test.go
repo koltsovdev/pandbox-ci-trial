@@ -517,3 +517,33 @@ func TestWhiteSpaceOnlyTextNeedsAFile(t *testing.T) {
 		t.Fatalf("U+FEFF: %v", err)
 	}
 }
+
+// SplitComposedText gives back the user's text of every composed text,
+// a block the user wrote included, and refuses a text without exactly
+// the block of its files.
+func TestSplitComposedTextInvertsComposedText(t *testing.T) {
+	one, two := attachmentFiles([]string{"a.png"}), attachmentFiles([]string{"a.png", "notes 2.txt"})
+	texts := []string{"", "hello", "line\n\n", "Hello ø 👋", composedText("quoted", one), "ends with\n- " + one[0].Path + "\n"}
+	for _, files := range [][]FileAttachment{nil, one, two} {
+		for _, text := range texts {
+			if got, ok := SplitComposedText(composedText(text, files), files); !ok || got != text {
+				t.Fatalf("Split(compose(%q, %d files)) = %q, %v", text, len(files), got, ok)
+			}
+		}
+	}
+	reversed := []FileAttachment{two[1], two[0]}
+	for _, tc := range []struct {
+		text  string
+		files []FileAttachment
+	}{
+		{"hello", one},                              // no block
+		{composedText("hello", one), two},           // fewer files than named
+		{composedText("hello", two), reversed},      // another order
+		{composedText("hello", two) + " ", two},     // something after the block
+		{composedText("hello", one)[1:] + "x", one}, // a block that is not last
+	} {
+		if got, ok := SplitComposedText(tc.text, tc.files); ok || got != tc.text {
+			t.Fatalf("Split(%q) = %q, %v; want the text unchanged and false", tc.text, got, ok)
+		}
+	}
+}
