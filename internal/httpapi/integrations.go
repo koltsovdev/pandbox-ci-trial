@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,10 +17,50 @@ type integrationAPI struct {
 	auth    authAPI
 }
 
-func (api integrationAPI) register(mux *http.ServeMux) {
+type connectionChecker interface {
+	RetryCodexConnection(ctx context.Context, ownerID string) error
+	CheckClaudeConnection(ctx context.Context, ownerID string) error
+}
+
+// connectionCheckAPI starts a check of an agent's connection, from the
+// browser or from a device.
+type connectionCheckAPI struct {
+	service connectionChecker
+	auth    authAPI
+}
+
+func (api connectionCheckAPI) register(mux routes) {
+	for path, check := range map[string]ownerHandler{"codex": api.codex, "claude": api.claude} {
+		mux.HandleFunc("POST /api/v1/integrations/"+path+"/check", principalOrMobile(api.auth.requireOwner(check),
+			func(w http.ResponseWriter, r *http.Request, principal auth.Principal) { check(w, r, principal.Owner) }))
+	}
+}
+
+func (api connectionCheckAPI) codex(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.RetryCodexConnection(r.Context(), owner.ID); err != nil {
+		logRequestError(r, "retry Codex connection", err)
+		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Codex connection check is unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (api connectionCheckAPI) claude(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
+	if err := api.service.CheckClaudeConnection(r.Context(), owner.ID); err != nil {
+		logRequestError(r, "check Claude connection", err)
+		writeAPIError(w, http.StatusConflict, "claude_check_not_ready", "Save the token and wait for delivery before checking the connection")
+		return
+	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
+}
+
+func (api integrationAPI) register(mux routes) {
 	mux.HandleFunc("GET /api/v1/integrations", api.auth.requireOwner(api.status))
-	mux.HandleFunc("POST /api/v1/integrations/codex/check", api.auth.requireOwner(api.retryCodexConnection))
-	mux.HandleFunc("POST /api/v1/integrations/claude/check", api.auth.requireOwner(api.checkClaudeConnection))
+	connectionCheckAPI{service: api.service, auth: api.auth}.register(mux)
 	mux.HandleFunc("PUT /api/v1/integrations/claude/context", api.auth.requireOwner(api.setClaudeContext))
 	mux.HandleFunc("PUT /api/v1/integrations/claude", api.auth.requireOwner(api.connectClaude))
 	mux.HandleFunc("PUT /api/v1/integrations/gitlab", api.auth.requireOwner(api.connectGitLab))
@@ -134,15 +175,6 @@ func (api integrationAPI) cancelCodexLogin(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func (api integrationAPI) retryCodexConnection(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
-	if err := api.service.RetryCodexConnection(r.Context(), owner.ID); err != nil {
-		logRequestError(r, "retry Codex connection", err)
-		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Codex connection check is unavailable")
-		return
-	}
-	w.WriteHeader(http.StatusAccepted)
-}
-
 func (api integrationAPI) connectClaude(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
 	var input struct {
 		Token string `json:"token"`
@@ -155,15 +187,6 @@ func (api integrationAPI) connectClaude(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"saved": true})
-}
-
-func (api integrationAPI) checkClaudeConnection(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
-	if err := api.service.CheckClaudeConnection(r.Context(), owner.ID); err != nil {
-		logRequestError(r, "check Claude connection", err)
-		writeAPIError(w, http.StatusConflict, "claude_check_not_ready", "Save the token and wait for delivery before checking the connection")
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
 }
 
 func (api integrationAPI) setClaudeContext(w http.ResponseWriter, r *http.Request, owner auth.Owner) {

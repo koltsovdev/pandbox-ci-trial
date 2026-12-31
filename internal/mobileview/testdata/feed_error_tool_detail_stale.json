@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "tool_detail_stale",
+    "message": "The tool is still open or has changed. Reload its details after the feed updates."
+  }
+}

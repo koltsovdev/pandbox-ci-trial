@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "e:4591",
+  "origin_seq": 4591,
+  "rev": 4591,
+  "input": "{\"command\":\"go test ./...\"}",
+  "output": "café ",
+  "input_recovered": true,
+  "output_shortened_in_storage": true
+}

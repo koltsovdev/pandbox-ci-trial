@@ -2,7 +2,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api, type TerminalResource } from "./api";
-import { useTabClose } from "./useTabClose";
+import { useCloseQuestion, useTabClose } from "./useTabClose";
 
 const terminal = { id: "tab", session_id: "sandbox", state: "stopping" } as TerminalResource;
 const closing = { terminal, close: { operation_id: "operation", session_id: "sandbox", state: "closing" as const, inspection_unavailable: false } };
@@ -34,6 +34,19 @@ it("cancels polling when the workspace unmounts", async () => {
   expect(request).toHaveBeenCalledTimes(1);
   expect(request.mock.calls[0][3]?.aborted).toBe(true);
   expect(pending).not.toHaveBeenCalled();
+});
+
+it.each(["deleting", "deleted", "closed", "kept"] as const)("reports the deletion of the sandbox with its last tab: %s", async state => {
+  const close = { ...closing.close, state };
+  vi.spyOn(api, "closeTerminal").mockResolvedValue({ terminal, close });
+  vi.spyOn(api, "answerTabClose").mockResolvedValue({ close });
+  const deletion = vi.fn();
+  const tab = renderHook(() => useTabClose(vi.fn(), vi.fn(), vi.fn(), deletion));
+  await act(() => tab.result.current(terminal, "key", false));
+  const question = renderHook(() => useCloseQuestion(vi.fn(), vi.fn(), deletion));
+  act(() => question.result.current.showQuestion({ ...close, state: "question" }));
+  await act(() => question.result.current.answer("delete"));
+  expect(deletion.mock.calls).toEqual(state.startsWith("delet") ? [["sandbox"], ["sandbox"]] : []);
 });
 
 it("bounds an unresponsive DELETE request", async () => {

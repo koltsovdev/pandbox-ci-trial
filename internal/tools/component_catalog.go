@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/koltsovdev/pandbox/internal/environment"
 	"math/rand/v2"
 	"strings"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/environment"
 )
 
 var (
@@ -31,6 +32,7 @@ const (
 	CatalogChunkPages       = 5
 	CatalogHTTPTimeout      = 10 * time.Second
 	CatalogChunkTimeout     = 30 * time.Second
+	CatalogRequestBudget    = 10 * time.Minute
 	CatalogLease            = 45 * time.Second
 	CatalogObservationTTL   = time.Hour
 )
@@ -75,7 +77,7 @@ func (c ServiceConfig) ComponentKey(kind, id string) ComponentCatalogKey {
 	if platform == "" {
 		platform = DefaultPlatform
 	}
-	source := map[string]string{"tools": "mise-v1", "services": "docker-hub-v1", "browser": "npm-playwright-v1"}[kind]
+	source := map[string]string{"tools": "mise-v1", "services": dockerHubCatalogSource, "browser": "npm-playwright-v1"}[kind]
 	if configured := c.CatalogSources[kind]; configured != "" {
 		source = configured
 	}
@@ -137,6 +139,9 @@ type CatalogContinuation struct {
 	LatestAlias     *ComponentRelease  `bson:"latest_alias,omitempty" json:"-"`
 	AliasObservedAt time.Time          `bson:"alias_observed_at,omitempty" json:"-"`
 	Exact           string             `bson:"exact,omitempty" json:"-"`
+	// HistoryLimited records that the provider's anonymous pagination ceiling
+	// ended the scan: releases cover only the newest window of tags.
+	HistoryLimited bool `bson:"history_limited,omitempty" json:"-"`
 }
 
 type CatalogRefresh struct {
@@ -179,9 +184,12 @@ type ComponentCatalog struct {
 	Releases      []ComponentRelease     `bson:"releases" json:"-"`
 	Latest        *ComponentLatest       `bson:"latest,omitempty" json:"latest,omitempty"`
 	Complete      bool                   `bson:"complete" json:"complete"`
-	PublishedAt   *time.Time             `bson:"published_at,omitempty" json:"published_at,omitempty"`
-	FullScanAt    *time.Time             `bson:"full_scan_at,omitempty" json:"full_scan_at,omitempty"`
-	Refresh       CatalogRefresh         `bson:"refresh" json:"refresh"`
+	// HistoryLimited: the last complete scan ended at the provider's history
+	// ceiling, so Releases cover only the newest window plus saved releases.
+	HistoryLimited bool           `bson:"history_limited,omitempty" json:"-"`
+	PublishedAt    *time.Time     `bson:"published_at,omitempty" json:"published_at,omitempty"`
+	FullScanAt     *time.Time     `bson:"full_scan_at,omitempty" json:"full_scan_at,omitempty"`
+	Refresh        CatalogRefresh `bson:"refresh" json:"refresh"`
 }
 
 func (c ComponentCatalog) Fresh(now time.Time) bool {
@@ -215,9 +223,10 @@ func (c ComponentCatalog) ForSelector(selector environment.Selector) ComponentCa
 }
 
 type CatalogRequest struct {
-	Action             string `json:"action"`
-	ExpectedGeneration int64  `json:"expected_generation,omitempty"`
-	Exact              string `json:"-"`
+	Action             string    `json:"action"`
+	ExpectedGeneration int64     `json:"expected_generation,omitempty"`
+	Exact              string    `json:"-"`
+	RefreshBefore      time.Time `json:"-"` // Startup refreshes fresh observations older than this.
 }
 
 type CatalogHistoryProgress struct {
@@ -269,36 +278,16 @@ type CatalogDiscoverer interface {
 	DiscoverComponentChunk(context.Context, ComponentCatalog, time.Time) (CatalogChunk, error)
 }
 
-// A single policy is used by storage transitions. Readers, command retries and
-// worker restarts cannot move its persisted deadline or reset its counters.
-type CatalogRetryPolicy struct {
-	MaxFailures int64
-	Elapsed     time.Duration
-	Cooldown    time.Duration
-	Random      func() float64
+// UpstreamRetryDelay applies to consecutive failures of an external source.
+// The caller persists the due time so polling and restarts cannot move it.
+func UpstreamRetryDelay(failures int64, hint time.Duration) time.Duration {
+	return upstreamRetryDelay(failures, hint, rand.Float64())
 }
 
-func DefaultCatalogRetryPolicy() CatalogRetryPolicy {
-	return CatalogRetryPolicy{MaxFailures: 3, Elapsed: 10 * time.Minute, Cooldown: 5 * time.Second, Random: rand.Float64}
-}
-func (p CatalogRetryPolicy) Delay(failures int64, hint time.Duration) time.Duration {
-	if failures < 1 {
-		failures = 1
-	}
-	if failures > 6 {
-		failures = 6
-	}
-	delay := p.Cooldown * time.Duration(1<<uint(failures-1))
-	if p.Random != nil {
-		delay += time.Duration(float64(delay) / 4 * p.Random())
-	}
-	if delay > 5*time.Minute {
-		delay = 5 * time.Minute
-	}
-	if hint > delay {
-		delay = hint
-	}
-	return delay
+func upstreamRetryDelay(failures int64, hint time.Duration, jitter float64) time.Duration {
+	steps := [...]time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
+	delay := steps[max(1, min(failures, int64(len(steps))))-1]
+	return max(hint, min(time.Hour, delay+time.Duration(float64(delay)*0.1*jitter)))
 }
 
 func MergeComponentReleases(previous, incoming []ComponentRelease) ([]ComponentRelease, error) {
@@ -331,8 +320,12 @@ var ErrCatalogPending = errors.New("component catalog refresh is pending")
 
 // Admission authority belongs to the original observation, never reconcile time.
 func ResolveComponentSelector(c ComponentCatalog, selector environment.Selector, now time.Time) (ComponentRelease, time.Time, error) {
+	component := ""
+	if c.Key.Kind != "" {
+		component = c.Key.Kind + ":" + c.Key.ID
+	}
 	if err := selector.Validate(); err != nil {
-		return ComponentRelease{}, time.Time{}, err
+		return ComponentRelease{}, time.Time{}, preparationError("invalid_version_selector", preparationStageResolving, component, err)
 	}
 	if selector.Kind == environment.SelectLatest {
 		if c.Fresh(now) {
@@ -345,22 +338,41 @@ func ResolveComponentSelector(c ComponentCatalog, selector environment.Selector,
 			}
 		}
 	}
-	if c.ForSelector(selector).Refresh.Phase == CatalogFailed {
-		return ComponentRelease{}, time.Time{}, errors.New("selected component version could not be resolved")
+	refresh := c.ForSelector(selector).Refresh
+	if refresh.Phase == CatalogFailed && (refresh.Failure == nil || !refresh.Failure.Retryable) {
+		return ComponentRelease{}, time.Time{}, catalogPreparationError(component, refresh.Failure)
 	}
 	return ComponentRelease{}, time.Time{}, ErrCatalogPending
 }
 
-// ScheduledRefreshDue starts a new observation, never resumes a terminal request.
-// Only the worker may ask for refresh; shared durable CAS coalesces consumers.
-// Legacy records derive the schedule from the persisted failure time.
+// ScheduledRefreshDue recovers retryable failures parked by older workers and
+// the permanent failures a migration below reopens. Current transient failures
+// stay in retry_wait and keep their generation.
 func (r CatalogRefresh) ScheduledRefreshDue(now time.Time) bool {
-	if r.Phase != CatalogFailed || r.Failure == nil || !r.Failure.Retryable || r.Continuation.Exact != "" {
+	if r.Phase != CatalogFailed || r.Failure == nil || !r.Failure.Retryable && !migratedCatalogFailure(*r.Failure) {
 		return false
 	}
-	at := r.Failure.OccurredAt.Add(max(CatalogObservationTTL, r.Failure.RetryAfter))
+	at := r.Failure.OccurredAt.Add(upstreamRetryDelay(r.Failures, r.Failure.RetryAfter, 0))
+	if r.NextAttemptAt != nil {
+		at = *r.NextAttemptAt
+	}
 	if r.ScheduledRefreshAt != nil {
 		at = *r.ScheduledRefreshAt
 	}
 	return !r.Failure.OccurredAt.IsZero() && !now.Before(at)
+}
+
+// catalogFailureMigrations reopen permanent failures that older workers
+// recorded and current adapters no longer treat as permanent. Each predicate
+// lives with its adapter and documents when it can be removed. Failure backoff
+// bounds any repeat.
+var catalogFailureMigrations = []func(CatalogFailure) bool{dockerHubCeilingDenialMigration}
+
+func migratedCatalogFailure(f CatalogFailure) bool {
+	for _, migrated := range catalogFailureMigrations {
+		if migrated(f) {
+			return true
+		}
+	}
+	return false
 }
