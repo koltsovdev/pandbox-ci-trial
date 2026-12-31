@@ -14,6 +14,10 @@ var (
 	ErrWorkspaceLimitConflict   = errors.New("sandbox limits revision conflict")
 	ErrWorkspaceCapacityUnknown = errors.New("engine capacity is unknown")
 	ErrWorkspaceLimitsUnset     = errors.New("sandbox limits have not been saved")
+	// The shared pool sets the limits of new workspaces. Saved limits stay
+	// unchanged for a release without the pool and for Engines that cannot
+	// hold one; they are neither saved nor reapplied while the pool exists.
+	ErrWorkspaceLimitsAutomatic = errors.New("sandbox limits are set by the shared pool")
 )
 
 type EngineCapacity struct {
@@ -66,6 +70,7 @@ type WorkspaceLimitsState struct {
 	Settings WorkspaceLimitSettings     `json:"settings"`
 	Capacity *EngineCapacity            `json:"capacity"`
 	Apply    *WorkspaceLimitApplication `json:"apply,omitempty"`
+	Pool     *ResourcePoolView          `json:"pool,omitempty"`
 }
 
 type WorkspaceLimitApplication struct {

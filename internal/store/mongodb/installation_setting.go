@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -23,7 +24,8 @@ func loadOwnerInstallationSetting[T any](ctx context.Context, s *Store, field, o
 	return value, exists, nil
 }
 
-// Each installation setting owns its path and revision.
+// Each installation setting owns its path and revision. An error means that
+// the write was attempted and its result is not known.
 func (s *Store) replaceInstallationSetting(ctx context.Context, path string, expected int64, value any) (bool, error) {
 	filter := bson.M{"_id": "installation", path + ".revision": expected}
 	if expected == 0 {
@@ -31,7 +33,7 @@ func (s *Store) replaceInstallationSetting(ctx context.Context, path string, exp
 	}
 	result, err := s.database.Collection(InstallationsCollection).UpdateOne(ctx, filter, bson.M{"$set": bson.M{path: value}})
 	if err != nil {
-		return false, err
+		return false, &writeoutcome.UnconfirmedError{Err: err}
 	}
 	return result.MatchedCount == 1, nil
 }

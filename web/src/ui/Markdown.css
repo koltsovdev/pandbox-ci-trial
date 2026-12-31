@@ -38,3 +38,8 @@
 .ui-markdown .hljs-string, .ui-markdown .hljs-addition { color: var(--color-success); }
 .ui-markdown .hljs-number, .ui-markdown .hljs-attr { color: var(--color-warning); }
 .ui-markdown .hljs-deletion { color: var(--color-danger); }
+.ui-markdown-block { position: relative; margin-block: 1em; }
+.ui-markdown-block pre { margin: 0; padding-right: 2.8rem; }
+.ui-markdown-copy { position: sticky; top: 0; z-index: 1; height: 0; }
+.ui-markdown-copy > button.ui-button { position: absolute; top: .55rem; right: .4rem; background: var(--color-page); }
+.ui-markdown-copy > span { position: absolute; top: .55rem; right: 3rem; line-height: 2rem; padding-inline: .35rem; border-radius: .35rem; background: var(--color-page); color: var(--color-text); font-size: .875rem; user-select: none; }

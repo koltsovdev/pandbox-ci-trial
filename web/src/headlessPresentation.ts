@@ -51,7 +51,12 @@ function lastHeadlessPresentation(session: Session, source: RuntimeSource | unde
     return { state: "unknown", label: "Termination unconfirmed", hint: "Termination unconfirmed" };
   if (observation?.observation_state === "stopping")
     return { state: "working", label: "Stopping", hint: "Stopping" };
-  return (session.conversation_activity?.working ?? ((session.active_executions ?? 0) > 0))
+  const activity = session.conversation_activity;
+  if (activity?.background)
+    return { state: "background", label: "Background work", hint: "Background work" };
+  if (activity?.uncertain)
+    return { state: "working", label: "Working", hint: "Activity uncertain" };
+  return (activity?.working ?? ((session.active_executions ?? 0) > 0))
     ? { state: "working", label: "Working", hint: observation ? activityLabel(observation, now, timeZone) : undefined }
     : { state: "idle", label: "Idle" };
 }
