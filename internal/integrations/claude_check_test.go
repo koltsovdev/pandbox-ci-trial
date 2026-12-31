@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -25,14 +26,19 @@ type claudeWorkspaceFixture struct {
 	profile          environment.Profile
 	created, deleted int
 	createErr        error
+	lookupErr        error
+	lastCreate       session.CreateRequest
 }
 
-func (f *claudeWorkspaceFixture) EnvironmentProfile(context.Context, string, string) (environment.Profile, error) {
+func (f *claudeWorkspaceFixture) EnvironmentProfileForAdmission(context.Context, string, string) (environment.Profile, error) {
 	return f.profile, nil
 }
 func (f *claudeWorkspaceFixture) SessionByIdempotencyKey(_ context.Context, key string) (session.Record, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.lookupErr != nil {
+		return session.Record{}, f.lookupErr
+	}
 	r, ok := f.records[key]
 	if !ok {
 		return r, session.ErrNotFound
@@ -49,9 +55,54 @@ func (f *claudeWorkspaceFixture) Create(_ context.Context, r session.CreateReque
 		panic("check must use empty ordinary sandbox")
 	}
 	f.created++
+	f.lastCreate = r
 	record := session.Record{ID: r.IdempotencyKey, OwnerID: r.OwnerID, TaskDescription: r.TaskDescription, Status: session.StateReady, RuntimeReachable: true, RuntimeIncarnation: "owner-incarnation", Tools: []session.Tool{{Name: "claude"}}}
 	f.records[r.IdempotencyKey] = record
 	return record, nil
+}
+
+func TestClaudeCheckUsesAdmittedToolComposition(t *testing.T) {
+	for _, withLegacy := range []bool{false, true} {
+		name := "unit only"
+		if withLegacy {
+			name = "different legacy release retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			service, _, workspaces := newClaudeCheckFixture(t)
+			profile := &workspaces.profile
+			base := profile.Ready.LocalImage
+			base.ImageID = "sha256:" + strings.Repeat("b", 64)
+			verification := artifact.ToolUnitVerification{Base: base, Runtime: "runtime", Policy: "fixture"}
+			unit := artifact.ToolUnit{QueueKey: strings.Repeat("c", 64), InstallKey: strings.Repeat("d", 64), EngineID: base.EngineID,
+				AttemptID: "claude-attempt", Volume: "pandbox-fixture-claude", ManifestSHA256: strings.Repeat("e", 64),
+				Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"claude"}}}
+			unit.Verification = verification.Key(unit.InstallKey)
+			release := &environment.Resolution{LocalImage: base, WorkspaceImage: base.ImageID, Platform: base.Platform,
+				Tools: []environment.Tool{{ID: "claude"}}, Composition: &environment.ToolComposition{
+					Definition: profile.Definition.PublicationDefinition(), Verification: verification, Keys: []string{unit.QueueKey}, Units: []artifact.ToolUnit{unit}}}
+			var err error
+			release.WorkspaceBuildKey, release.EnvironmentFingerprint, err = release.Identity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile.UnitReady = release
+			if !withLegacy {
+				profile.Ready, profile.Desired = nil, nil
+			}
+			if err := service.CheckClaudeConnection(t.Context(), "owner"); err != nil {
+				t.Fatal(err)
+			}
+			if status := awaitClaudeCheck(t, service); status.State != "verified" {
+				t.Fatalf("Claude check did not complete: %+v", status)
+			}
+			workspaces.mu.Lock()
+			defer workspaces.mu.Unlock()
+			if req := workspaces.lastCreate; workspaces.created != 1 || req.ProfileID != profile.ID ||
+				req.ProfileRevision != profile.Revision || req.ReleaseID != release.ReleaseID() {
+				t.Fatalf("Claude check submitted the wrong release: %+v", req)
+			}
+		})
+	}
 }
 func (f *claudeWorkspaceFixture) Get(ctx context.Context, _ string, id string) (session.Record, error) {
 	return f.SessionByIdempotencyKey(ctx, id)
@@ -83,8 +134,11 @@ func newClaudeCheckFixture(t *testing.T) (*Service, *claudePublisherFixture, *cl
 		}
 	})
 	image := artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"}
-	ready := &environment.Resolution{LocalImage: image, WorkspaceImage: image.ImageID, Platform: image.Platform, EnvironmentFingerprint: "fixture"}
-	workspaces := &claudeWorkspaceFixture{records: map[string]session.Record{}, profile: environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Status: "ready", Ready: ready, Desired: ready}}
+	ready := &environment.Resolution{LocalImage: image, WorkspaceImage: image.ImageID, Platform: image.Platform, BuildContract: environment.LegacyWorkspaceBuildContract}
+	ready.WorkspaceBuildKey, ready.EnvironmentFingerprint, _ = ready.Identity()
+	profile := environment.Profile{ID: environment.DefaultProfileID, Revision: 1, Status: "ready", Ready: ready, Desired: ready}
+	profile.PublishedDefinition = profile.Definition.PublicationDefinition()
+	workspaces := &claudeWorkspaceFixture{records: map[string]session.Record{}, profile: profile}
 	service.ConfigureClaude("base", nil)
 	service.ConfigureClaudeChecks(workspaces, workspaces)
 	if err := service.ConnectClaude(context.Background(), "owner", "subscription-secret"); err != nil {
@@ -283,3 +337,111 @@ func TestClaudeSandboxCreationFailureDoesNotRejectToken(t *testing.T) {
 }
 
 var _ appRuntime.SandboxRuntime = (*claudePublisherFixture)(nil)
+
+func TestClaudeCheckCleanupSkipsCreationReservation(t *testing.T) {
+	s, _, w := newClaudeCheckFixture(t)
+	ctx := t.Context()
+	c, r, err := s.loadClaude(ctx, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Check = &claudeCheck{ID: "reserved", Revision: 1, Phase: "prepare", StartedAt: time.Now()}
+	if err := s.saveClaude(ctx, "owner", r, c); err != nil {
+		t.Fatal(err)
+	}
+	w.lookupErr = &session.CreationReservation{OwnerID: "owner", RequestFingerprint: strings.Repeat("a", 64)}
+	if err := s.recoverClaudeCheck(ctx, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	saved, _, err := s.loadClaude(ctx, "owner")
+	if err != nil || saved.Check != nil || w.deleted != 0 || w.created != 0 {
+		t.Fatalf("cleanup touched a reserved key: %v", err)
+	}
+}
+
+// During the cleanup of a check a new one only joins it. A device is told so;
+// the browser's answer has no check then, as before.
+func TestClaudeCheckCleanupIsNamedForDevicesOnly(t *testing.T) {
+	s, _, _ := newClaudeCheckFixture(t)
+	set := func(check *claudeCheck) ClaudeConnectionStatus {
+		t.Helper()
+		c, record, err := s.loadClaude(t.Context(), "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Check = check
+		if err := s.saveClaude(t.Context(), "owner", record, c); err != nil {
+			t.Fatal(err)
+		}
+		status, err := s.claudeStatus(t.Context(), "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	for _, phase := range []string{"prepare", "request", "cleanup"} {
+		status := set(&claudeCheck{ID: "check", Revision: 1, Phase: phase})
+		browser := phase != "cleanup"
+		if status.CheckPhase != phase || status.CheckRunning != browser || (status.CheckStage == phase) != browser {
+			t.Fatalf("%s = %+v", phase, status)
+		}
+		if raw, _ := json.Marshal(status); strings.Contains(string(raw), "cleanup") {
+			t.Fatalf("the browser's answer changed: %s", raw)
+		}
+	}
+	if status := set(nil); status.CheckPhase != "" || status.CheckRunning {
+		t.Fatalf("no check = %+v", status)
+	}
+}
+
+func TestSignInRunning(t *testing.T) {
+	for phase, want := range map[codexConnectionPhase]bool{
+		connectionProvisioning: true, connectionAuthorizing: true, connectionVerifying: true,
+		connectionActive: false, connectionRecovering: false, connectionClosed: false, connectionFailed: false,
+		// An old record without the phase it closes from.
+		connectionClosing: false,
+	} {
+		s, _, _ := newClaudeCheckFixture(t)
+		if running, err := s.SignInRunning(t.Context(), "owner"); running || err != nil {
+			t.Fatalf("no sign-in = %t, %v", running, err)
+		}
+		if _, _, err := s.connections.create(t.Context(), "owner", codexConnectionMetadata{SchemaVersion: codexConnectionSchemaVersion, Revision: 1,
+			Phase: phase, Generation: "sign-in", SessionID: "codex-owner"}); err != nil {
+			t.Fatal(err)
+		}
+		if running, err := s.SignInRunning(t.Context(), "owner"); running != want || err != nil {
+			t.Fatalf("%s = %t, %v", phase, running, err)
+		}
+		// A failed one without a container leaves no record at all.
+		if phase == connectionClosed || phase == connectionClosing || phase == connectionFailed {
+			continue
+		}
+		// The disconnect saves its intent and waits for a coordinator that does
+		// not run here. Only a sign-in stays one while it is cleaned up.
+		s.disconnectTimeout = 10 * time.Millisecond
+		err := s.Disconnect(t.Context(), "owner", "codex")
+		stored, loadErr := s.connections.load(t.Context(), "owner")
+		if loadErr != nil || stored.Metadata.Phase != connectionClosing || stored.Metadata.CloseFromPhase != phase {
+			t.Fatalf("disconnect from %s = %+v, %v, %v", phase, stored.Metadata, err, loadErr)
+		}
+		if running, err := s.SignInRunning(t.Context(), "owner"); running != want || err != nil {
+			t.Fatalf("closing from %s = %t, %v", phase, running, err)
+		}
+		if flow, err := s.CurrentLoginFlow("owner"); err != nil || flow.Status != "canceling" {
+			t.Fatalf("the browser's flow changed: %+v, %v", flow, err)
+		}
+	}
+	// A sign-in in memory: every state the browser offers to continue.
+	s, _, _ := newClaudeCheckFixture(t)
+	for status, want := range map[string]bool{"starting": true, "waiting": true, "canceling": true, "cleanup_pending": true, "connected": false, "canceled": false, "failed": false} {
+		s.mu.Lock()
+		s.flows["flow"] = &flowState{ownerID: "owner", flow: LoginFlow{ID: "flow", Status: status}}
+		s.mu.Unlock()
+		if running, err := s.SignInRunning(t.Context(), "owner"); running != want || err != nil {
+			t.Fatalf("%s = %t, %v", status, running, err)
+		}
+	}
+	s.mu.Lock()
+	delete(s.flows, "flow")
+	s.mu.Unlock()
+}

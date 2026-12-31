@@ -15,7 +15,8 @@ import (
 
 const (
 	// lookupTimeout bounds one sandbox or execution read.
-	lookupTimeout = 10 * time.Second
+	lookupTimeout                  = 10 * time.Second
+	processEndSandboxLookupTimeout = time.Second
 	// stderrTailLimit bounds the stderr published when a process exits.
 	stderrTailLimit = 1000
 )
@@ -52,6 +53,10 @@ func (r *runner) provision() {
 			r.succeed()
 			data := map[string]any{"status": string(StatusActive), "reason": "sandbox_ready"}
 			messenger.put(data)
+			r.announceInstructions(data)
+			if preparation := sandbox.Lifecycle.ProjectPreparation; preparation != nil && preparation.EnvironmentGuide != "" && !r.conv.ServiceControlled {
+				data["environment_guide"] = preparation.EnvironmentGuide
+			}
 			r.record(EventConversationStatus, "", data)
 			for _, role := range r.conv.Roles() {
 				r.activate(role)
@@ -124,8 +129,8 @@ func (r *runner) startAgent(role Role, resume bool, state AgentState, reason str
 		r.setAgentState(role, AgentUnavailable, "start_failed")
 		return
 	}
-	r.nextGeneration(role, key, resume)
-	a.PendingStart = pendingStart(a, r.partner(role), reason, a.ConversationStarted && resume, *a.StartTools)
+	resume = r.nextGeneration(role, key, resume)
+	a.PendingStart = pendingStart(a, r.partner(role), reason, resume, *a.StartTools)
 	r.prepareControlledStart(a)
 	live := newLiveAgent(a.Generation)
 	r.live[role.index()] = live
@@ -299,15 +304,16 @@ func (r *runner) begin(role Role) {
 }
 
 // nextGeneration prepares the start intent of a new process generation: its
-// key, the conversation it continues or opens, and its argv.
-func (r *runner) nextGeneration(role Role, key string, resume bool) {
+// key, the conversation it continues or opens, and its argv. It reports
+// whether the process will resume an existing conversation.
+func (r *runner) nextGeneration(role Role, key string, resume bool) bool {
 	a, other := r.conv.Participant(role), r.partner(role)
 	a.Generation++
 	a.ProcessKey, a.TurnID, a.Cursor, a.CursorSkip, a.MetaCursor, a.ExecutionID, a.PeerOutcomes = key, "", 0, 0, 0, "", nil
 	a.ProcessEnded, a.ResumeFailed = false, false
 	a.ReasoningItems = nil
 	a.forgetProcess()
-	resume = resume && a.ConversationID != "" && a.ConversationStarted
+	resume = resume && a.canResume()
 	// A Claude session ID that never received input is still unused and is
 	// started again with --session-id; resuming it would fail.
 	unused := a.ConversationID != "" && !a.ConversationStarted
@@ -318,15 +324,14 @@ func (r *runner) nextGeneration(role Role, key string, resume bool) {
 	case a.Spec.Kind == agents.Codex:
 		a.ConversationID, a.ConversationStarted = "", false
 	}
-	tools := processTools{}
-	if !r.conv.ServiceControlled {
-		tools.Messenger, tools.ChatFiles = r.messengerTools(role), r.chatFileTools(role)
-	}
+	tools := r.nextTools(role)
+	r.rememberCodexTold(a, resume, tools)
 	a.StartTools = &tools
 	a.StartArgv = codexArgv
 	if a.Spec.Kind == agents.Claude {
 		a.StartArgv = claudeArgv(a, other, key, resume, tools)
 	}
+	return resume
 }
 
 // partner returns the other participant of a pair, nil in a one-participant
@@ -391,11 +396,65 @@ func (r *runner) processEnded(role Role, generation int, state execution.StreamS
 	if !ok || a.ProcessEnded {
 		return
 	}
+	// A definitive refusal before dispatch has no running process to lose
+	// during teardown. Apply it before stale journal callbacks can intervene.
+	neverStarted := confirmedNonStart(state.Status, state.Reason, state.StartedAt) != ""
+	if live.checkingSandboxAtExit && !neverStarted {
+		return
+	}
 	if live.cancel != nil {
 		live.cancel()
 	}
+	live.accepting = false
+	ending := a.Ending
+	wouldRestart := ending == nil || ending.Generation != generation || ending.Action == endRestart
+	if r.closing() || neverStarted || !wouldRestart {
+		r.finishProcessEnd(role, generation, state)
+		return
+	}
+	live.inputClosed = true
+	live.checkingSandboxAtExit = true
+	r.checkSandboxAtProcessEnd(role, generation, live, state)
+}
+
+// checkSandboxAtProcessEnd resolves the deletion race without holding the
+// runner's command loop. The timeout callback applies ordinary exit handling
+// even if the sandbox read has yet to return.
+func (r *runner) checkSandboxAtProcessEnd(role Role, generation int, live *liveAgent, state execution.StreamState) {
+	ownerID, sessionID := r.conv.OwnerID, r.conv.SessionID
+	lookup, cancel := context.WithTimeout(r.ctx, processEndSandboxLookupTimeout)
+	complete := func(sandbox session.Record, err error) {
+		r.post(r.ctx, func() {
+			a, current, ok := r.current(role, generation)
+			if !ok || current != live || a.ProcessEnded {
+				return
+			}
+			r.batch(func() {
+				switch {
+				case r.closing():
+				case errors.Is(err, session.ErrNotFound), err == nil && (sandbox.Status == session.StateDeleting || sandbox.Status == session.StateDeleted):
+					// This shares the save that accounts for the terminal process frame.
+					_ = r.saveStopIntent(StatusStopped, ReasonSandboxClosed)
+				case err != nil:
+					r.service.logger.Warn("could not read sandbox at process exit; applying ordinary exit handling", "session_id", sessionID, "error", err)
+				}
+				r.finishProcessEnd(role, generation, state)
+			})
+		})
+	}
+	stopTimeout := context.AfterFunc(lookup, func() { complete(session.Record{}, lookup.Err()) })
+	go func() {
+		defer cancel()
+		sandbox, err := r.service.sandboxes.Get(lookup, ownerID, sessionID)
+		if stopTimeout() {
+			complete(sandbox, err)
+		}
+	}()
+}
+
+func (r *runner) finishProcessEnd(role Role, generation int, state execution.StreamState) {
+	a, live, _ := r.current(role, generation)
 	r.batch(func() {
-		live.accepting = false
 		if state.StartedAt != nil {
 			// A process whose start was not confirmed yet (awaitAcceptance)
 			// ran before it ended.
@@ -451,10 +510,12 @@ func (r *runner) processEnded(role Role, generation int, state execution.StreamS
 // V1 ended it, V1 could not read the rest of its output, or it exited.
 func (r *runner) endReason(a *Participant, generation int, state execution.StreamState) string {
 	switch {
+	case r.conv.StopReason == ReasonSandboxClosed:
+		return ReasonSandboxClosed
 	case state.Reason == "output_incomplete" || state.Reason == "execution_not_found":
 		return state.Reason
 	case r.closing() || (a.Ending != nil && a.Ending.Generation == generation):
-		return "process_stopped"
+		return ReasonProcessStopped
 	}
 	return "process_exited"
 }
@@ -618,7 +679,7 @@ func (r *runner) finishEnding(role Role, generation int, state execution.StreamS
 		if ending.Reason == "inactivity" && !r.othersBusy(role) {
 			// The conversation's idle stop; a retired process (input_unconfirmed)
 			// is the participant's own, its agent.status says so.
-			r.record(EventConversationStatus, "", map[string]any{"status": string(StatusActive), "reason": "idle_stopped", "idle_seconds": r.currentSettings().IdleSeconds})
+			r.record(EventConversationStatus, "", map[string]any{"status": string(StatusActive), "reason": "idle_stopped", "idle_seconds": idleSeconds})
 		}
 		if live != nil && r.hasAccepted(role) && live.startOwed == nil {
 			// Input arrived while the idle process ended.
@@ -708,7 +769,11 @@ func (r *runner) finishEnd(role Role, state AgentState, reason string) {
 		a.StartArgv, r.refused[role.index()] = nil, false
 	}
 	if state == AgentStopped {
-		r.endSending(role, a.Generation, "process_stopped")
+		endReason := ReasonProcessStopped
+		if reason == ReasonSandboxClosed {
+			endReason = reason
+		}
+		r.endSending(role, a.Generation, endReason)
 		r.failAccepted(role, "conversation_stopped")
 	}
 	if a.State == AgentWorking {
@@ -776,4 +841,7 @@ func (r *runner) cancelExecution(role Role, id string, cause execution.CancelRea
 
 // closing reports a terminal pair or one with a stop intent: it takes no new
 // work and does not restart processes.
-func (r *runner) closing() bool { return r.conv.Status.Terminal() || r.conv.StopStatus != "" }
+func (r *runner) closing() bool { return r.conv.closing() }
+
+// closing reports a conversation that ended or has a stop intent saved.
+func (c *Conversation) closing() bool { return c.Status.Terminal() || c.StopStatus != "" }

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestWorkerHeartbeatDistinguishesBuilderInitializationFromReadiness(t *testing.T) {
+func TestWorkerHeartbeatDistinguishesStartupFromReadiness(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "heartbeat")
 	markReady, stop := startWorkerHeartbeat(t.Context(), path)
 	defer stop()
@@ -61,14 +61,29 @@ func TestDeployHoldRequiresAnAbsentMarker(t *testing.T) {
 	}
 }
 
+func TestRetiredArtifactCommandDoesNotStartWorker(t *testing.T) {
+	heartbeat := filepath.Join(t.TempDir(), "heartbeat")
+	t.Setenv("PANDBOX_TOOL_WORKER_HEARTBEAT_FILE", heartbeat)
+	previous := os.Args
+	t.Cleanup(func() { os.Args = previous })
+	os.Args = []string{"pandbox-tool-worker", "local-artifact", "verify"}
+	if code := mainExit(); code != 2 {
+		t.Fatalf("retired command exited with %d, want 2", code)
+	}
+	if _, err := os.Stat(heartbeat); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired command started the Worker: %v", err)
+	}
+}
+
 func TestBuildxBuilderReceivesConsumerResourceLabels(t *testing.T) {
 	labels := map[string]string{
 		"io.pandbox.resource.managed": "true",
 		"io.pandbox.resource.owner":   "consumer-job",
 		"io.pandbox.resource.fence":   "consumer-attempt",
 	}
+	t.Setenv("PANDBOX_MAC_PHYSICAL_CPUS", "8")
 	builder := newBuildxBuilder("installation", labels)
-	if builder.OwnerScope != "installation" {
+	if builder.MacPhysicalCPUs != "8" || builder.OwnerScope != "installation" {
 		t.Fatalf("builder identity = %#v", builder)
 	}
 	if builder.ImageLabels["io.pandbox.resource.owner"] != "consumer-job" || builder.ImageLabels["io.pandbox.resource.fence"] != "consumer-attempt" {
