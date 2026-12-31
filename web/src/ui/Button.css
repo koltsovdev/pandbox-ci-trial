@@ -112,6 +112,14 @@ button.ui-button[data-appearance="dialog"][data-variant="cancel"]:not(:disabled)
   color: var(--color-danger);
 }
 
+@media (pointer: coarse), (max-width: 480px) {
+  .ui-button[data-touch-target="true"] { min-width: 48px; min-height: 48px; }
+  .ui-button[data-touch-target="true"][data-appearance="icon"] {
+    flex-basis: 48px;
+    --ui-icon-size: 20px;
+  }
+}
+
 .ui-button[data-appearance="list"][data-variant="primary"] {
   padding: .55rem .8rem;
   font-size: .875rem;

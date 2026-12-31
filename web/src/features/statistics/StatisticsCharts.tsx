@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { formatNumber } from "../../ui/formatNumber";
 import { DiskAccounting } from "./DiskAccounting";
 import { DiskUsageMeter } from "./DiskUsageMeter";
@@ -7,7 +7,8 @@ import { axisCapacity, bytesToGiB, chartPoints, gib } from "./series";
 import { rangeMilliseconds, type MetricCoverage, type Statistics, type StatisticsRange, type StorageView } from "./types";
 import type { StatisticsCursor } from "./useStatisticsCursor";
 
-export function StatisticsCharts({ latest, history, range, selection, cursor, onCursorChange, storage, onStorageChange, readFailed, receivedAt }: {
+/** CPU and RAM, then children (the sandbox table), then disk and its accounting. */
+export function StatisticsCharts({ latest, history, range, selection, cursor, onCursorChange, storage, onStorageChange, readFailed, receivedAt, children }: {
   latest?: Statistics;
   history?: Statistics;
   range: StatisticsRange;
@@ -18,6 +19,7 @@ export function StatisticsCharts({ latest, history, range, selection, cursor, on
   onStorageChange(view: StorageView): void;
   readFailed: boolean;
   receivedAt?: number;
+  children?: ReactNode;
 }) {
   const [initialTime] = useState(() => Date.now());
   const points = useMemo(() => chartPoints(history), [history]);
@@ -50,6 +52,7 @@ export function StatisticsCharts({ latest, history, range, selection, cursor, on
           available={Boolean(currentUsable || points.ram.host.length || points.ram.overlay.length)}
           reading={currentUsable ? `${partialPrefix(compute.memory_coverage)}${bytesToGiB(ram).toFixed(1)} / ${formatNumber(bytesToGiB(compute.memory_total_bytes))} GiB` : "—"} />
       </div>
+      {children}
       <div className="statistics-disk">
         <StatisticsChart metric="disk" {...chart}
           host={{ points: points.disk.host, step: diskStep, state: latest?.filesystem.state, lastGoodAt: latest?.filesystem.last_good_at }}

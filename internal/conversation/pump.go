@@ -95,14 +95,14 @@ func (r *runner) markSending(role Role, entry *InboxEntry, send *SendDescriptor)
 // message may overtake it then; an interrupt message waits out the turn it
 // interrupts, and every later message waits behind it.
 func (r *runner) nextEntry(role Role) *InboxEntry {
-	limit, waiting := r.currentSettings().MessagesPerMinute, false
+	waiting := false
 	now := r.service.now() // one instant for the whole scan: see recentPeerSends
 	for index := range r.conv.Inbox {
 		entry := &r.conv.Inbox[index]
 		if entry.To != role || entry.State != MessageAccepted {
 			continue
 		}
-		if entry.agentMessage() && !entry.RateCounted && len(r.recentSendsOf(entry, now)) >= limit {
+		if entry.agentMessage() && !entry.RateCounted && len(r.recentSendsOf(entry, now)) >= messagesPerMinute {
 			waiting = true
 			continue
 		}

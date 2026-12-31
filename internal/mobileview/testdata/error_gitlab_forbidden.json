@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "gitlab_forbidden",
+      "message": "The connected GitLab token may not change this merge request"
+    }
+  },
+  "status": 403
+}
