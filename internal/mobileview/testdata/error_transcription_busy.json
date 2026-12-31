@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "transcription_busy",
+      "message": "Another transcription is running; try again when it finishes"
+    }
+  },
+  "status": 429
+}

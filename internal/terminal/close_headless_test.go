@@ -2,12 +2,69 @@ package terminal
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
 )
+
+func TestHeadlessCloseRechecksAuthorizationInsideWorkspaceGate(t *testing.T) {
+	service, _, _, repository := policyFixture(t)
+	runtime := service.runtime.(*terminalAgentRuntime)
+	sessions, err := session.NewService(&terminalSessionRepository{record: session.Record{
+		ID: "session", OwnerID: "owner", LaunchMode: session.LaunchHeadless,
+	}}, runtime, terminalProvisioner{}, terminalImages{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.sessions = sessions
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	release, _, err := service.HoldSessionForConversation(ctx, "owner", "session")
+	if err != nil || release == nil {
+		t.Fatalf("transfer could not hold the gate: %v", err)
+	}
+	revoked := make(chan struct{})
+	checked := make(chan struct{})
+	result := make(chan error, 1)
+	stale := errors.New("the chat generation changed")
+	go func() {
+		_, err := service.CloseHeadlessAuthorized(ctx, "owner", "session", "old-close", func(context.Context) error {
+			close(checked)
+			select {
+			case <-revoked:
+				return stale
+			default:
+				return nil
+			}
+		})
+		result <- err
+	}()
+	for {
+		service.openGateMu.Lock()
+		refs := service.openGates["workspace\x00owner\x00session"].refs
+		service.openGateMu.Unlock()
+		if refs == 2 {
+			break
+		}
+		select {
+		case <-checked:
+			release()
+			t.Fatal("close checked the chat before acquiring the gate")
+		case <-ctx.Done():
+			release()
+			t.Fatal("close did not wait on the transfer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(revoked)
+	release()
+	if err := <-result; !errors.Is(err, stale) || len(repository.operations) != 0 {
+		t.Fatalf("a stale close reached the sandbox: %v, operations %v", err, repository.operations)
+	}
+}
 
 type policySandboxRuntime struct{ appRuntime.SandboxRuntime }
 

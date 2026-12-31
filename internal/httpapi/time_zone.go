@@ -19,7 +19,7 @@ type timeZoneAPI struct {
 	setting ownerSetting[installation.TimeZoneSettings]
 }
 
-func (api timeZoneAPI) register(mux *http.ServeMux) {
+func (api timeZoneAPI) register(mux routes) {
 	api.setting = ownerSetting[installation.TimeZoneSettings]{
 		path:            "/v1/settings/time-zone",
 		title:           "Time zone settings",

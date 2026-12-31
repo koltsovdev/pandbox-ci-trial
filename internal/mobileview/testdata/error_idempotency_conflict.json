@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "idempotency_conflict",
+      "message": "Idempotency-Key was used for a different message"
+    }
+  },
+  "status": 409
+}

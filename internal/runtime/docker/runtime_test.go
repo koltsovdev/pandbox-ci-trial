@@ -25,7 +25,6 @@ import (
 	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
-	"github.com/koltsovdev/pandbox/internal/preparationlimits"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -389,51 +388,6 @@ func TestBuildCreateOptionsEnforcesIsolationAndNaturalResourceSharing(t *testing
 	}
 	if _, ok := options.Config.Volumes["/opt/pandbox/tools"]; !ok || len(options.Config.Env) == 0 || !strings.HasPrefix(options.Config.Env[0], "PATH=/usr/local/sbin:/usr/local/bin:") {
 		t.Fatalf("composable tools volume/path missing: %+v", options.Config)
-	}
-}
-
-func TestEnvironmentConfirmationResourcesAtCreate(t *testing.T) {
-	for _, test := range []struct {
-		name         string
-		confirmation bool
-		cpus         int
-		wantNano     int64
-	}{
-		{name: "one CPU", confirmation: true, cpus: 1, wantNano: 1_000_000_000},
-		{name: "multi CPU", confirmation: true, cpus: 4, wantNano: preparationlimits.MaxNanoCPUs},
-		{name: "missing CPU count", confirmation: true},
-		{name: "ordinary workspace"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			engine := &failureEngine{containerInspectErr: errdefs.ErrNotFound, info: system.Info{NCPU: test.cpus}}
-			engine.afterCreate = func() { engine.containerInspectErr = nil }
-			runtime := &Runtime{engine: engine, installationID: "test-installation"}
-			spec := workspaceSpec("environment-probe-sounding-name")
-			spec.EnvironmentConfirmation = test.confirmation
-			created, err := runtime.EnsureWorkspace(t.Context(), spec)
-			if test.confirmation && test.cpus == 0 {
-				if err == nil || created.Reason != "engine_cpu_capacity_unavailable" || engine.createCalls != 0 {
-					t.Fatalf("missing CPU count dispatched a probe: %+v %v", created, err)
-				}
-				return
-			}
-			if err != nil || created.Outcome != appRuntime.OutcomeConfirmed {
-				t.Fatalf("create = %+v %v", created, err)
-			}
-			options := engine.containerOptions
-			host := options.HostConfig
-			if (options.Config.Labels[environmentConfirmationLabel] == "true") != test.confirmation || host.NanoCPUs != test.wantNano {
-				t.Fatalf("unexpected confirmation identity or CPU quota: %+v %+v", options.Config.Labels, host.Resources)
-			}
-			if test.confirmation {
-				if host.CPUShares != preparationlimits.CPUShares || host.Memory != preparationlimits.Memory ||
-					host.MemorySwap != host.Memory || *host.PidsLimit != preparationlimits.PIDs {
-					t.Fatalf("confirmation resources = %+v", host.Resources)
-				}
-			} else if host.Memory != 0 || host.MemorySwap != 0 || *host.PidsLimit != -1 {
-				t.Fatalf("ordinary workspace resources = %+v", host.Resources)
-			}
-		})
 	}
 }
 

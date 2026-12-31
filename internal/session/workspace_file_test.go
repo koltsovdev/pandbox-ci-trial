@@ -108,6 +108,11 @@ func TestReadWorkspaceFileDistinguishesTemporaryAndPermanentUnavailability(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.status == StateDeleted {
+				if _, err := s.ReadFile(t.Context(), "owner", record.ID, "export-copy"); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("deleted attachment = %v", err)
+				}
+			}
 			data, err := s.ReadWorkspaceFile(t.Context(), "owner", record.ID, "old", "repo/report.txt", 8)
 			if len(data) != 0 || !errors.Is(err, tc.want) {
 				t.Fatalf("unavailable workspace read = %q, %v; want %v", data, err, tc.want)
