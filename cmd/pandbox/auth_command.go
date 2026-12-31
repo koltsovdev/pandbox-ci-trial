@@ -25,6 +25,17 @@ import (
 
 func runCommand(ctx context.Context, args []string, getenv config.Getenv, stdin *os.File, stdout, stderr io.Writer) (bool, error) {
 	if len(args) == 2 && args[0] == "environment-probe" && args[1] == "smoke" {
+		// The update smoke of this release. Sandboxes of an earlier release
+		// cannot join the shared sandbox pool, so only an updater that first
+		// requires every room to be closed passes this marker.
+		if getenv("PANDBOX_UPDATE_ROOM_CHECK") != "1" {
+			return true, errors.New("this release runs sandboxes in a shared resource pool; update with an updater that checks for open rooms")
+		}
+		// The first pool updater understood only cgroupfs. On systemd it
+		// would start both services without the installation's slice.
+		if getenv("PANDBOX_UPDATE_SLICE_CHECK") != "1" {
+			return true, errors.New("this release requires an updater that supports the systemd sandbox slice")
+		}
 		smokeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		return true, environmentprobe.Smoke(smokeCtx, environmentprobe.SocketPath(getenv))

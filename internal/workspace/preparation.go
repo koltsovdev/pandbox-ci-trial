@@ -52,7 +52,10 @@ func (m *Manager) startProfilesLocked(ownerID string, owner *ownerProjection) {
 		if owner == nil || owner.profiles != operation {
 			return
 		}
-		if !errors.Is(err, errSourceDisabled) {
+		owner.profilesAttempted = true
+		if errors.Is(err, errSourceDisabled) {
+			m.publishMobileHealthLocked(owner, owner.snapshot)
+		} else {
 			next := cloneSnapshot(owner.snapshot)
 			if err == nil {
 				next.EnvironmentProfiles = profiles

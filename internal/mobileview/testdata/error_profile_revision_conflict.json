@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "profile_revision_conflict",
+      "message": "Environment profile changed; reload its current revision"
+    }
+  },
+  "status": 409
+}
