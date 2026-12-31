@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
 type apiConnectionProfiles interface {
@@ -17,20 +17,21 @@ type apiConnectionProfiles interface {
 	EnvironmentProfile(context.Context, string, string) (environment.Profile, error)
 }
 type apiConnectionAPI struct {
-	service    *apiconnections.Service
-	profiles   apiConnectionProfiles
-	auth       authAPI
-	invalidate func(string)
+	service     *apiconnections.Service
+	profiles    apiConnectionProfiles
+	profileView profileAPI
+	auth        authAPI
+	invalidate  func(string)
 }
 
-func (a apiConnectionAPI) register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/api-connections", a.auth.requireOwner(a.list))
+func (a apiConnectionAPI) register(mux routes) {
+	mux.HandleFunc("GET /api/v1/api-connections", ownerOrMobile(a.auth.requireOwner(a.list), a.listForDevice))
 	mux.HandleFunc("POST /api/v1/api-connections", a.mutation(a.save))
 	mux.HandleFunc("PUT /api/v1/api-connections/{id}", a.mutation(a.save))
 	mux.HandleFunc("DELETE /api/v1/api-connections/{id}", a.mutation(a.remove))
 	mux.HandleFunc("DELETE /api/v1/api-connections/{id}/token", a.mutation(a.disconnect))
 	if a.profiles != nil {
-		mux.HandleFunc("PUT /api/v1/environment-profiles/{id}/api-connections", a.mutation(a.assign))
+		mux.HandleFunc("PUT /api/v1/environment-profiles/{id}/api-connections", a.auth.ownerBrowserMutationOrMobile(a.assign))
 	}
 }
 func (a apiConnectionAPI) mutation(next principalHandler) http.HandlerFunc {
@@ -43,6 +44,17 @@ func (a apiConnectionAPI) list(w http.ResponseWriter, r *http.Request, _ auth.Ow
 		return
 	}
 	writeJSON(w, 200, map[string]any{"api_connections": all})
+}
+
+// listForDevice gives a device what it needs to choose connections for an
+// environment: ids and names.
+func (a apiConnectionAPI) listForDevice(w http.ResponseWriter, r *http.Request, _ string) {
+	all, err := a.service.List(r.Context())
+	if err != nil {
+		a.failure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"api_connections": mobileview.FromAPIConnections(all)})
 }
 
 // The JSON form of the largest valid connection edit, with room for escaping.
@@ -105,6 +117,11 @@ func (a apiConnectionAPI) disconnect(w http.ResponseWriter, r *http.Request, _ a
 }
 
 func (a apiConnectionAPI) assign(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	// Default belongs to every sandbox without a choice; a device only reads it.
+	if _, call := mobileCaller(r); call == mobileCallVerified && r.PathValue("id") == environment.DefaultProfileID {
+		writeAPIError(w, http.StatusForbidden, "default_profile_read_only", "The Default environment is changed in the browser")
+		return
+	}
 	var input struct {
 		ExpectedRevision int64    `json:"expected_revision"`
 		IDs              []string `json:"api_connection_ids"`
@@ -117,6 +134,12 @@ func (a apiConnectionAPI) assign(w http.ResponseWriter, r *http.Request, p auth.
 		a.failure(w, err)
 		return
 	}
+	if p.Device != nil {
+		if refusal := a.auth.recheckDevice(r, p); refusal != nil {
+			refusal.write(w)
+			return
+		}
+	}
 	// Deleted IDs confer no access and are pruned on assignment writes.
 	profile, err := a.profiles.UpdateProfileAPIConnectionsCAS(r.Context(), p.Owner.ID, r.PathValue("id"), input.ExpectedRevision, ids)
 	if err != nil {
@@ -127,7 +150,7 @@ func (a apiConnectionAPI) assign(w http.ResponseWriter, r *http.Request, p auth.
 	if a.invalidate != nil {
 		a.invalidate(p.Owner.ID)
 	}
-	writeJSON(w, 200, map[string]any{"profile": profile.PublicAt(time.Now().UTC())})
+	a.profileView.writeProfile(w, r, p.Owner.ID, profile, nil, http.StatusOK)
 }
 func (a apiConnectionAPI) failure(w http.ResponseWriter, err error) {
 	var assignment *profileAssignmentError

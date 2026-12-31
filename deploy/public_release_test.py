@@ -321,6 +321,7 @@ class PublicReleaseTest(unittest.TestCase):
         self.assertEqual(public_volumes, source_volumes)
         self.assertNotIn(b'public-gateway', compose)
         self.assertIn('deploy/desktop_binds.py', files)
+        self.assertIn('deploy/desktop_cpu.py', files)
         self.assertEqual(graph.count(b'    ports:'), 1)
         self.assertIn(b'"${PANDBOX_BIND_ADDRESS:-127.0.0.1}:${PANDBOX_PORT:-8080}:8080"', public_services)
         self.assertNotIn(b'managed-public', graph)

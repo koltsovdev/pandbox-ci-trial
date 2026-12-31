@@ -67,10 +67,40 @@ func (stockRoomCommands) RecentConfigurations(context.Context, string) ([]conver
 	return nil, nil
 }
 
-type stockCommandSandboxes struct{}
+type stockCommandSandboxes []session.Record
 
-func (stockCommandSandboxes) Get(context.Context, string, string) (session.Record, error) {
-	return session.Record{RepositoryID: "123", Messenger: true, DisplayIdentity: &session.DisplayIdentity{Name: "himalia"}}, nil
+func (s stockCommandSandboxes) List(context.Context, string) ([]session.Record, error) {
+	return s, nil
+}
+
+func seedStockPicker(t *testing.T, ctx context.Context, store *mongodb.Store) stockCommandSandboxes {
+	t.Helper()
+	var sandboxes stockCommandSandboxes
+	now := time.Now()
+	for i := 1; i <= 21; i++ {
+		name := fmt.Sprintf("room-%02d", i)
+		sandbox := session.Record{ID: "sandbox-" + name, OwnerID: auth.OwnerID, DisplayIdentity: &session.DisplayIdentity{Name: name},
+			LaunchMode: session.LaunchHeadless, Status: session.StateReady, RuntimeReachable: true,
+			RepositoryPath: "team/project", ProfileID: environment.DefaultProfileID, CreatedAt: now}
+		room := conversation.Conversation{ID: name, OwnerID: auth.OwnerID, SessionID: sandbox.ID,
+			IdempotencyKey: name, Fingerprint: strings.Repeat("c", 64), Status: conversation.StatusActive, Revision: 1,
+			CreatedAt: now, UpdatedAt: now, ActivityAt: now,
+			Participants: []conversation.Participant{{Role: conversation.Primary, Spec: conversation.AgentSpec{Kind: "codex", Model: "gpt-6.1-sol", Effort: "high"}}}}
+		if saved, err := store.InsertConversation(ctx, room); err != nil || !saved {
+			t.Fatalf("seed %s: saved=%v err=%v", name, saved, err)
+		}
+		sandboxes = append(sandboxes, sandbox)
+	}
+	return sandboxes
+}
+
+func (s stockCommandSandboxes) Get(_ context.Context, owner, id string) (session.Record, error) {
+	for _, sandbox := range s {
+		if sandbox.ID == id && sandbox.OwnerID == owner {
+			return sandbox, nil
+		}
+	}
+	return session.Record{ID: id, OwnerID: owner, LaunchMode: session.LaunchHeadless, Status: session.StateReady, RuntimeReachable: true, RepositoryID: "123", Messenger: true, DisplayIdentity: &session.DisplayIdentity{Name: "himalia"}}, nil
 }
 
 type stockWizardProfiles struct {
@@ -102,6 +132,13 @@ func (f stockCommandClose) PendingTabCloses(context.Context, terminal.CloseFilte
 
 func (f stockCommandClose) LoadTabClose(context.Context, string) (terminal.CloseOperation, error) {
 	return f.operation, nil
+}
+
+func (f stockCommandClose) CloseHeadlessAuthorized(ctx context.Context, owner, sandbox, key string, authorize func(context.Context) error) (terminal.CloseOperation, error) {
+	if err := authorize(ctx); err != nil {
+		return terminal.CloseOperation{}, err
+	}
+	return f.CloseHeadless(ctx, owner, sandbox, key)
 }
 
 func (f stockCommandClose) CloseHeadless(_ context.Context, owner, sandbox, key string) (terminal.CloseOperation, error) {
@@ -338,6 +375,38 @@ func proveStockMattermostCommands(t *testing.T, stock stockMattermost, store *mo
 			}
 		}
 	}
+	send(unlinked, "connect", "", owner, nil)
+	const pickerTitle = "Choose a running sandbox"
+	checkPicker := func(item stockCommandPost, start, buttons int) {
+		t.Helper()
+		groups := item.Props.Attachments
+		if len(groups) != 1 || groups[0].Title != "Running sandboxes" {
+			t.Fatalf("expected a single stock picker list, got %d attachments", len(groups))
+		}
+		lines, actions := strings.Split(groups[0].Text, "\n"), groups[0].Actions
+		if len(lines) != 10 || len(actions) != buttons || len(actions) > 12 {
+			t.Fatalf("stock picker has %d lines and %d actions", len(lines), len(actions))
+		}
+		for i, line := range lines {
+			name := fmt.Sprintf("room-%02d", start+i)
+			if !strings.HasPrefix(line, fmt.Sprintf("%d. %s · ", start+i, name)) || !strings.HasSuffix(line, " · ctx —") || actions[i].Name != name {
+				t.Fatalf("unexpected stock picker entry for %s: %q, action %q", name, line, actions[i].Name)
+			}
+		}
+	}
+	first := find(unlinked, pickerTitle, "room-10")
+	checkPicker(first, 1, 11)
+	nextPage, _ := first.button("Next")
+	clickStock(first, nextPage, http.StatusOK)
+	middle := find(unlinked, pickerTitle, "room-20")
+	checkPicker(middle, 11, 12)
+	previous, ok := middle.button("Previous")
+	if _, forward := middle.button("Next"); !ok || !forward || first.ID != middle.ID {
+		t.Fatal("stock picker lost its navigation or changed posts")
+	}
+	clickStock(middle, previous, http.StatusOK)
+	checkPicker(find(unlinked, pickerTitle, "room-10"), 1, 11)
+
 	send(unlinked, " /NeW ", "", owner, nil)
 	wizard := find(unlinked, "Pandbox", "Next")
 	pair := buttonOn(wizard, "Pair")
@@ -524,6 +593,12 @@ func seedStockCommandRoom(ctx context.Context, store *mongodb.Store, rooms *matt
 			{Role: conversation.Peer, TurnID: "peer-turn", TurnStartedAt: &started, State: conversation.AgentWorking,
 				Spec: conversation.AgentSpec{Kind: "codex", Model: "gpt-6.1-sol", Effort: "low"}},
 		},
+	}
+	room := rooms.rooms[link.ConversationID]
+	room.IdempotencyKey, room.Fingerprint, room.Revision = room.ID, strings.Repeat("c", 64), 1
+	room.ActivityAt, room.UpdatedAt = started, started
+	if saved, err := store.InsertConversation(ctx, room); err != nil || !saved {
+		return fmt.Errorf("seed command room: saved=%v err=%v", saved, err)
 	}
 	if err := store.InsertMattermostLinkAt(ctx, link, 0); err != nil {
 		return err

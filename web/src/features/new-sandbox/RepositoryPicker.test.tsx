@@ -45,6 +45,7 @@ describe('RepositoryPicker request lifecycle', () => {
     render(picker())
     await vi.advanceTimersByTimeAsync(150)
     const input = screen.getByLabelText('Search repositories')
+    expect([input.getAttribute('spellcheck'), input.getAttribute('autocorrect'), input.getAttribute('autocapitalize')]).toEqual(['false', 'off', 'none'])
     fireEvent.change(input, { target: { value: 'needle' } })
     initial.resolve({ repositories: [repository(1, 'stale/project')], next_page: null })
     await vi.advanceTimersByTimeAsync(150)

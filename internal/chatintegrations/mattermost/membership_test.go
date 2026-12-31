@@ -58,6 +58,13 @@ func connectMembershipTestWorker(t *testing.T, service *Service, address string)
 	return w
 }
 
+func connectMembershipTestServer(t *testing.T, service *Service, server *httptest.Server) *worker {
+	t.Helper()
+	w := connectMembershipTestWorker(t, service, server.URL)
+	w.client.http.Transport = server.Client().Transport
+	return w
+}
+
 func TestLinkedRoomRequiresMembershipAfterReconnect(t *testing.T) {
 	var botMember, ownerMember atomic.Bool
 	var servicePosts atomic.Int32

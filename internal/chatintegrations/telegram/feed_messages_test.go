@@ -1,13 +1,17 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 	"unicode/utf8"
 
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
@@ -131,7 +135,7 @@ func TestTelegramFeedPartnerDeletedPostWaitsForStandaloneStatus(t *testing.T) {
 		f.worker.checkLinkedChat(testGroup)
 		<-f.worker.room(testGroup).output.Reader.Done
 		const want = "Primary · Codex\n\nCodex → Claude · delivery unknown: process ended"
-		if f.links.seq.Load() != 4 || len(*edits) != 1 || !slices.Equal(statuses, []string{want, want}) ||
+		if f.links.seq.Load() != 4 || len(*edits) != 1 || !slices.Equal(statuses, []string{want, possibleDuplicatePrefix + want}) ||
 			f.count("accepted by Pandbox", testGroup) != 1 || f.count("Output still flows.", testGroup) != 1 {
 			t.Fatalf("deleted partner post: edits=%+v statuses=%q seq=%d", *edits, statuses, f.links.seq.Load())
 		}
@@ -151,8 +155,8 @@ func TestTelegramFeedPartnerReservesRichBlocksForAddressAndFooter(t *testing.T) 
 			{"last paragraph"},
 			{"Codex → Claude · accepted by Pandbox", "Running shell"},
 		})
-		if blocks := strings.Count((*writes)[2].Rich.HTML, "<p>"); blocks != richBlockLimit {
-			t.Fatalf("edited root has %d blocks, want %d", blocks, richBlockLimit)
+		if blocks := strings.Count((*writes)[2].Rich.HTML, "<p>"); blocks != richBlockLimit-1 {
+			t.Fatalf("edited root has %d blocks with one reserved for recovery, want %d", blocks, richBlockLimit-1)
 		}
 	})
 }
@@ -214,14 +218,18 @@ func TestTelegramFeedSandboxMessagesKeepNamesAndFitContinuations(t *testing.T) {
 				t.Fatalf("invalid neutral post (width=%d): %q", textWidth(post.Text), post.Text[:min(140, len(post.Text))])
 			}
 		}
-		for _, post := range f.posted[:3] {
+		title := agentTextEntity{Type: "bold", Length: textWidth(strings.TrimSuffix(prefix, " "))}
+		if !slices.Equal(f.posted[0].Entities, []agentTextEntity{title}) {
+			t.Fatalf("the sandbox heading is not the only bold text: %v", f.posted[0].Entities)
+		}
+		for _, post := range f.posted[1:3] {
 			if len(post.Entities) != 0 {
 				t.Fatalf("long plain text has unexpected entities: %v", post.Entities)
 			}
 		}
 		entities := f.posted[3].Entities
-		if len(entities) != 1 || entities[0].Type != "bold" ||
-			entities[0].Offset != textWidth("io → thebe: Here is the ") || entities[0].Length != textWidth("reply") {
+		if len(entities) != 2 || entities[0] != (agentTextEntity{Type: "bold", Length: textWidth("io → thebe:")}) || entities[1].Type != "bold" ||
+			entities[1].Offset != textWidth("io → thebe: Here is the ") || entities[1].Length != textWidth("reply") {
 			t.Fatalf("bold fell outside its text after the sandbox names: %+v", entities)
 		}
 		if f.worker.room(testGroup).activity.placement.Anchor(conversation.Primary) != nil {
@@ -258,6 +266,55 @@ func TestTelegramFeedSandboxResumeKeepsTheConfirmedPrefix(t *testing.T) {
 		<-r.output.Reader.Done
 		if f.links.seq.Load() != 1 || f.count("thebe → io:", testGroup) != 1 || attempts != 2 {
 			t.Fatalf("Resume retried the wrong parts: seq=%d, continuations=%d", f.links.seq.Load(), attempts)
+		}
+	})
+}
+
+func TestTelegramWebInputIsLiteralAndResumesWithoutRepeatingPrefix(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		text := "  /command @channel\n<>& **literal**\n" + strings.Repeat("🚀", textLimit) + "\nEND"
+		event := conversation.Event{Seq: 3, Type: conversation.EventUserInput, Role: conversation.Peer, Data: map[string]any{"from_web": true, "text": text}}
+		f := setupChatFixture(t,
+			conversation.Event{Seq: 1, Type: conversation.EventUserInput, Data: map[string]any{"from_web": true, "text": "before link"}},
+			conversation.Event{Seq: 2, Type: conversation.EventUserInput, Data: map[string]any{"text": "API or old input"}},
+			event)
+		f.worker.presentation.Store(&installation.ChatPresentation{DisabledMessageSources: installation.ChatMessagePeer | installation.ChatMessageTools | installation.ChatMessageBetweenAgents |
+			installation.ChatMessageSystem})
+		f.links.seq.Store(1)
+		attempts := 0
+		f.reply = func(message sendMessage) (*http.Response, error) {
+			if strings.HasSuffix(message.Text, "\nEND") {
+				attempts++
+				if attempts == 1 {
+					return nil, context.DeadlineExceeded
+				}
+			}
+			return nil, nil
+		}
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		if f.links.seq.Load() != 3 || f.count("Message from the web:", testGroup) != 1 || attempts != 2 {
+			t.Fatalf("cursor=%d, final attempts=%d, posts=%d", f.links.seq.Load(), attempts, len(f.posted))
+		}
+		var quoted strings.Builder
+		for index, post := range f.posted {
+			entities := post.Entities
+			if index == 0 {
+				if len(entities) == 0 || entities[0] != (agentTextEntity{Type: "bold", Length: textWidth("Message from the web:")}) {
+					t.Fatalf("the web title is not bold: %+v", entities)
+				}
+				entities = entities[1:]
+			}
+			if len(entities) != 1 || entities[0].Type != "pre" || textWidth(post.Text) > textLimit ||
+				strings.Contains(post.Text, "@channel") {
+				t.Fatalf("invalid quote: %+v", post.Entities)
+			}
+			if index != len(f.posted)-1 { // The final continuation is retried with identical text.
+				quoted.WriteString(strings.TrimPrefix(post.Text, "Message from the web:\n\n"))
+			}
+		}
+		if strings.ReplaceAll(quoted.String(), "\u200b", "") != text {
+			t.Fatal("quoted text differs from the committed input")
 		}
 	})
 }
@@ -333,6 +390,154 @@ func TestTelegramFeedAgentNoticesFollowMeaningfulTransitions(t *testing.T) {
 		}
 		if got := f.links.seq.Load(); got != 16 {
 			t.Fatalf("cursor=%d", got)
+		}
+	})
+}
+
+func TestTelegramPostsOneNoticeForSandboxDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupChatFixture(t,
+			conversation.Event{Seq: 1, Type: conversation.EventAgentStatus, Role: conversation.Primary,
+				Data: map[string]any{"state": "stopped", "reason": "sandbox_closed"}},
+			conversation.Event{Seq: 2, Type: conversation.EventAgentTurn, Role: conversation.Primary,
+				Data: map[string]any{"phase": "completed", "status": "interrupted", "reason": "sandbox_closed"}},
+			conversation.Event{Seq: 3, Type: conversation.EventMessageUnknown, Role: conversation.Primary,
+				Data: map[string]any{"message_id": "input", "reason": conversation.ReasonSandboxClosed}},
+			conversation.Event{Seq: 4, Type: conversation.EventConversationStatus,
+				Data: map[string]any{"status": "stopped", "reason": "sandbox_closed"}})
+		f.source.current.StatusReason = conversation.ReasonSandboxClosed
+		f.source.readMessage = func(context.Context, string, string, string) (conversation.Message, error) {
+			return conversation.Message{ID: "input", To: conversation.Primary}, nil
+		}
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		if writes := f.postedTo(testGroup); len(writes) != 1 || writes[0].Text != "The sandbox was closed. The connection has ended." || writes[0].Reply != nil {
+			t.Fatalf("posts = %+v", writes)
+		}
+	})
+}
+
+type deletionOutcomeWatchSource struct {
+	*outputSource
+	mu   sync.Mutex
+	wake chan struct{}
+}
+
+func (s *deletionOutcomeWatchSource) Get(ctx context.Context, owner, id string) (conversation.Conversation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outputSource.Get(ctx, owner, id)
+}
+
+func (s *deletionOutcomeWatchSource) Events(ctx context.Context, owner, id string, after uint64, limit int) ([]conversation.Event, <-chan struct{}, conversation.Conversation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outputSource.Events(ctx, owner, id, after, limit)
+}
+
+func (s *deletionOutcomeWatchSource) WatchEvents(context.Context, string, string) (<-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wake, nil
+}
+
+func (*deletionOutcomeWatchSource) ReleaseWaiter(string, <-chan struct{}) {}
+
+func (s *deletionOutcomeWatchSource) publishClosed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.current.Status, s.current.StatusReason, s.current.EventSeq = conversation.StatusStopped, conversation.ReasonSandboxClosed, 2
+	s.events = append(s.events, conversation.Event{Seq: 2, Type: conversation.EventConversationStatus,
+		Data: map[string]any{"status": "stopped", "reason": conversation.ReasonSandboxClosed}})
+	if s.wake != nil {
+		close(s.wake)
+		s.wake = make(chan struct{})
+	}
+}
+
+func TestTelegramPostsClosedNoticePromptlyWithoutRecordingDeliveryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		watch   bool
+		maxWait time.Duration
+	}{
+		{name: "wake on publication", watch: true, maxWait: time.Second},
+		{name: "poll without a watcher", maxWait: 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := setupChatFixture(t,
+					conversation.Event{Seq: 1, Type: conversation.EventAgentTurn, Role: conversation.Primary,
+						Data: map[string]any{"phase": "completed", "status": "interrupted", "reason": conversation.ReasonSandboxClosed}})
+				f.source.current.Status = conversation.StatusActive
+				source := &deletionOutcomeWatchSource{outputSource: f.source}
+				if tc.watch {
+					source.wake = make(chan struct{})
+				}
+				f.worker.service.deps.Conversations = source
+				var warnings bytes.Buffer
+				f.worker.service.deps.Logger = slog.New(slog.NewTextHandler(&warnings, &slog.HandlerOptions{Level: slog.LevelWarn}))
+				var postedAt time.Time
+				f.reply = func(sendMessage) (*http.Response, error) {
+					postedAt = time.Now()
+					return nil, nil
+				}
+				r := f.worker.room(testGroup)
+				if err := f.worker.followOutput(f.worker.ctx, r, f.links.link); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				if seq, delay := f.links.seq.Load(), r.deliveryDelay.Load(); seq != 0 || delay != nil || !postedAt.IsZero() || warnings.Len() != 0 {
+					t.Fatalf("normal deletion was reported as delayed while pending: cursor=%d delay=%+v posted=%v warnings=%s", seq, delay, postedAt, &warnings)
+				}
+				outcomeAt := time.Now()
+				source.publishClosed()
+				<-r.output.Reader.Done
+				writes := f.postedTo(testGroup)
+				if elapsed := postedAt.Sub(outcomeAt); postedAt.IsZero() || elapsed < 0 || elapsed > tc.maxWait {
+					t.Fatalf("closed notice arrived %v after the outcome", elapsed)
+				}
+				if len(writes) != 1 || writes[0].Text != "The sandbox was closed. The connection has ended." || r.deliveryDelay.Load() != nil || warnings.Len() != 0 {
+					t.Fatalf("posts=%+v delay=%+v warnings=%s", writes, r.deliveryDelay.Load(), &warnings)
+				}
+			})
+		})
+	}
+}
+
+func TestTelegramReportsIncompleteSandboxDeletionAndInterruptedWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupChatFixture(t,
+			conversation.Event{Seq: 1, Type: conversation.EventAgentStatus, Role: conversation.Primary,
+				Data: map[string]any{"state": "stopped", "reason": conversation.ReasonSandboxClosed}},
+			conversation.Event{Seq: 2, Type: conversation.EventAgentTurn, Role: conversation.Primary,
+				Data: map[string]any{"phase": "completed", "status": "interrupted", "reason": conversation.ReasonSandboxClosed}},
+			conversation.Event{Seq: 3, Type: conversation.EventMessageUnknown, Role: conversation.Primary,
+				Data: map[string]any{"message_id": "input", "reason": conversation.ReasonSandboxClosed}})
+		f.source.current.Status = conversation.StatusActive
+		f.source.readMessage = func(context.Context, string, string, string) (conversation.Message, error) {
+			return conversation.Message{ID: "input", To: conversation.Primary}, nil
+		}
+		f.worker.checkLinkedChat(testGroup)
+		synctest.Wait()
+		if seq, writes := f.links.seq.Load(), f.postedTo(testGroup); seq != 1 || len(writes) != 0 {
+			t.Fatalf("pending deletion advanced cursor=%d, posts=%+v", seq, writes)
+		}
+		reader := f.worker.room(testGroup).output.Reader
+		reader.Cancel()
+		<-reader.Done
+		f.source.current.Status, f.source.current.StatusReason, f.source.current.EventSeq = conversation.StatusStopped, conversation.ReasonSandboxDeleteIncomplete, 4
+		f.source.events = append(f.source.events, conversation.Event{Seq: 4, Type: conversation.EventConversationStatus,
+			Data: map[string]any{"status": "stopped", "reason": conversation.ReasonSandboxDeleteIncomplete}})
+		f.worker.checkLinkedChat(testGroup)
+		<-f.worker.room(testGroup).output.Reader.Done
+		writes := f.postedTo(testGroup)
+		if len(writes) != 3 || !strings.Contains(writes[0].Text, "Interrupted") ||
+			!strings.Contains(writes[1].Text, "has an unknown outcome (process stopped)") ||
+			writes[2].Text != "The sandbox deletion did not finish. The conversation has stopped." {
+			t.Fatalf("posts = %+v", writes)
 		}
 	})
 }

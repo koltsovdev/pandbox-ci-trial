@@ -76,7 +76,7 @@ func TestSessionTitlePatchUsesOwnerWriteScopeAndKeepsRecap(t *testing.T) {
 				return
 			}
 			var value struct{ Session session.Record }
-			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || value.Session.Title != title ||
+			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || value.Session.Title != title || value.Session.DisplayTitle != title ||
 				value.Session.ViewRevision != 9 || value.Session.RecapSettingRevision != 2 ||
 				value.Session.RecapEnabled == nil || !*value.Session.RecapEnabled {
 				t.Fatalf("incorrect title acknowledgement: %s (%v)", response.Body, err)
@@ -196,5 +196,107 @@ func TestSessionRenameSettlesALostAcknowledgement(t *testing.T) {
 				t.Fatalf("audit events %v, want session_rename=%s only and no title: %s", events, tc.outcome, &logs)
 			}
 		})
+	}
+}
+
+type renameProbe struct {
+	titleHTTPStore
+	reads, writes int
+}
+
+func (s *renameProbe) SessionByID(ctx context.Context, id string) (session.Record, error) {
+	s.reads++
+	return s.titleHTTPStore.SessionByID(ctx, id)
+}
+
+func (s *renameProbe) UpdateSessionTitle(ctx context.Context, owner, id, title string) (session.Record, error) {
+	s.writes++
+	return s.titleHTTPStore.UpdateSessionTitle(ctx, owner, id, title)
+}
+
+func TestDeviceSessionPatchRechecksDeviceBeforeRename(t *testing.T) {
+	for _, reason := range []string{"revoked", "unavailable"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newMobileHTTPFixture(t, true, nil)
+			token := f.signIn()
+			repo := &renameProbe{}
+			repo.record = session.Record{ID: "s1", OwnerID: auth.OwnerID, LaunchMode: session.LaunchHeadless,
+				Status: session.StateReady, Title: "Before", ViewRevision: 3}
+			handler := mobileSessionHandlerOver(t, f, repo, nil, nil)
+			req := withBearer(jsonRequest(http.MethodPatch, "/v1/sessions/s1", map[string]string{"title": "After"}), token)
+			req.Body = &changedDeviceBody{req.Body, func() {
+				if reason == "revoked" {
+					if err := f.service.RevokeMobileDevice(t.Context(), auth.OwnerID, deviceID(token)); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				f.store.mu.Lock()
+				f.store.deviceReadErr = errors.New("store down")
+				f.store.mu.Unlock()
+			}}
+			var logs bytes.Buffer
+			response := serveWith(requestLogging(slog.New(slog.NewJSONHandler(&logs, nil)), handler), req)
+			if reason == "revoked" {
+				wantMobile401(t, response, "revoked")
+			} else {
+				wantError(t, response, http.StatusServiceUnavailable, "dependency_unavailable")
+			}
+			if repo.reads != 0 || repo.writes != 0 || repo.record.Title != "Before" || repo.record.ViewRevision != 3 {
+				t.Fatalf("refused rename: %d reads, %d writes, title %q, revision %d", repo.reads, repo.writes, repo.record.Title, repo.record.ViewRevision)
+			}
+			var outcomes []string
+			for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+				var entry struct{ Event, Outcome string }
+				if json.Unmarshal(line, &entry) == nil && entry.Event == "session_rename" {
+					outcomes = append(outcomes, entry.Outcome)
+				}
+			}
+			if len(outcomes) != 1 || outcomes[0] != "device_refused" {
+				t.Fatalf("rename audit outcomes = %v, want [device_refused]", outcomes)
+			}
+		})
+	}
+}
+
+func TestDeviceSessionPatchOnlyRenamesAndReturnsTheDeviceView(t *testing.T) {
+	f := newMobileHTTPFixture(t, true, nil)
+	token := f.signIn()
+	repo := &ackLossTitleStore{commit: true}
+	repo.record = secretSession()
+	repo.record.LaunchMode = session.LaunchHeadless
+	repo.record.Lifecycle.LastDeleteResult = &session.DeleteResult{
+		OperationID: "previous", Outcome: "rejected", Reason: "workspace_not_clean",
+		Report: &session.CloseReport{ModifiedFiles: []string{"private/notes.txt"}},
+	}
+	handler := mobileSessionHandlerOver(t, f, repo, nil, nil)
+	patch := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPatch, "/v1/sessions/s1", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		return serveWith(handler, withBearer(r, token))
+	}
+	for _, body := range []string{`{"recap_enabled":true,"expected_revision":0}`, `{"title":"X","recap_enabled":null}`, `{"title":"X","other":1}`, `{"Title":"X"}`, `{}`} {
+		wantError(t, patch(body), 400, "invalid_request")
+	}
+	if repo.record.ViewRevision != 0 || repo.record.RecapSettingRevision != 0 {
+		t.Fatal("invalid patch changed the session")
+	}
+	for _, tc := range []struct {
+		status         int
+		request, title string
+	}{{200, "First", "First"}, {409, "Second", "Newer rename"}} {
+		repo.newer = tc.status == 409
+		res := patch(`{"title":"` + tc.request + `"}`)
+		if tc.status == 409 {
+			wantError(t, res, 409, "session_rename_superseded")
+		}
+		var out struct{ Session map[string]any }
+		if res.Code != tc.status || json.Unmarshal(res.Body.Bytes(), &out) != nil || out.Session["title"] != tc.title || out.Session["can_rename"] != true || strings.Contains(res.Body.String(), mobileSecret) {
+			t.Fatalf("rename = %d %s", res.Code, res.Body)
+		}
+		last, ok := out.Session["last_deletion_result"].(map[string]any)
+		if !ok || last["operation_id"] != "previous" || last["close_check"] != nil || strings.Contains(res.Body.String(), "private/notes.txt") {
+			t.Fatalf("expected only the deletion summary on rename: %s", res.Body)
+		}
 	}
 }

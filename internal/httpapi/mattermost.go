@@ -17,7 +17,7 @@ type mattermostAPI struct {
 	auth    authAPI
 }
 
-func (api mattermostAPI) register(mux *http.ServeMux) {
+func (api mattermostAPI) register(mux routes) {
 	const base = "/api/v1/integrations/mattermost"
 	mux.HandleFunc("GET "+base, api.auth.requireBrowserPrincipal(api.get))
 	mux.HandleFunc("PUT "+base, api.auth.ownerBrowserMutation(api.configure))
