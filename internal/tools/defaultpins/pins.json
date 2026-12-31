@@ -1,0 +1,105 @@
+{
+  "schema": "pandbox.default-tool-pins.v1",
+  "selections": [
+    {
+      "tool": "claude",
+      "platform": "linux/amd64",
+      "backend": "npm:@anthropic-ai/claude-code",
+      "version": "2.1.354",
+      "source_identity": "npm:@anthropic-ai/claude-code@2.1.354",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "codex",
+      "platform": "linux/amd64",
+      "backend": "npm:@openai/codex",
+      "version": "0.179.0",
+      "source_identity": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0.tgz",
+      "integrity": "sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA==",
+      "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0.tgz",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "github-cli",
+      "platform": "linux/amd64",
+      "backend": "aqua:cli/cli",
+      "version": "2.108.0",
+      "source_identity": "aqua:cli/cli@2.108.0",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "gitlab-cli",
+      "platform": "linux/amd64",
+      "backend": "gitlab:gitlab-org/cli",
+      "version": "1.140.0",
+      "source_identity": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases?per_page=100#v1.140.0",
+      "integrity": "122d79b077a23cebe169e9fc529b2fb94dcb7591babf9dfd6ece0ef32ef12b3c",
+      "source_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/glab_1.140.0_linux_amd64.tar.gz",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "python",
+      "platform": "linux/amd64",
+      "backend": "core:python",
+      "version": "3.15.3",
+      "source_identity": "core:python@3.15.3",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:9ad8d3d9fae9769bb9b388921934cebfa1f509d9ce74d7b4c6b05ac4313a867d"
+    },
+    {
+      "tool": "claude",
+      "platform": "linux/arm64",
+      "backend": "npm:@anthropic-ai/claude-code",
+      "version": "2.1.354",
+      "source_identity": "npm:@anthropic-ai/claude-code@2.1.354",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "codex",
+      "platform": "linux/arm64",
+      "backend": "npm:@openai/codex",
+      "version": "0.179.0",
+      "source_identity": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0.tgz",
+      "integrity": "sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA==",
+      "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0.tgz",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "github-cli",
+      "platform": "linux/arm64",
+      "backend": "aqua:cli/cli",
+      "version": "2.108.0",
+      "source_identity": "aqua:cli/cli@2.108.0",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "gitlab-cli",
+      "platform": "linux/arm64",
+      "backend": "gitlab:gitlab-org/cli",
+      "version": "1.140.0",
+      "source_identity": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/releases?per_page=100#v1.140.0",
+      "integrity": "1ba946e3599f9a32ffde4726c11aa9a24e7640ae80c6933a03e754e5600767b5",
+      "source_url": "https://gitlab.com/gitlab-org/cli/-/releases/v1.140.0/downloads/glab_1.140.0_linux_arm64.tar.gz",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    },
+    {
+      "tool": "python",
+      "platform": "linux/arm64",
+      "backend": "core:python",
+      "version": "3.15.3",
+      "source_identity": "core:python@3.15.3",
+      "integrity": "",
+      "source_url": "",
+      "installer_identity": "mise:2026.9.16:sha256:8ec6b648184928d8d48a43af445d2a781897cf4c4d508442b4ddd3392abb11c9"
+    }
+  ]
+}

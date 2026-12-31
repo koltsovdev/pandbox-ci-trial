@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "gitlab_limited",
+      "message": "GitLab is limiting requests right now; try again in a minute"
+    }
+  },
+  "status": 429
+}

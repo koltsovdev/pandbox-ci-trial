@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "question_closed",
+      "message": "This question is already closed"
+    }
+  },
+  "status": 409
+}

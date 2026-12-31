@@ -201,7 +201,7 @@ def safe_failure(error):
     # The protected authoritative journal retains original operational causes.
     # Export only closed categories: ASCII paths/names are still personal text.
     allowed = {
-        'prepared_update_refused', 'protected_input_stat_failed',
+        'prepared_update_refused', 'outdated_pipeline', 'protected_input_stat_failed',
         'protected_input_identity_invalid', 'protected_directory_permissions',
         'protected_file_permissions', 'verification_budget_exhausted',
         'unsupported_configuration_drift', 'unsupported_release_constant',
@@ -219,7 +219,7 @@ def safe_failure(error):
         'cutover_engine_unproven', 'cutover_lock_lost', 'candidate_identity_unproven', 'cutover_runtime_unproven',
         'cutover_mutation_unconfirmed', 'cutover_observation_timed_out', 'candidate_failure_unproven',
         'candidate_binding_drift', 'candidate_not_ready', 'candidate_runtime_drift', 'cutover_budget_exhausted',
-        'rollback_image_unavailable',
+        'rollback_image_unavailable', 'open_rooms', 'rooms_unconfirmed', 'sandbox_slice_unavailable',
     }
     category = getattr(error, 'details', {}).get('category')
     if category in allowed:

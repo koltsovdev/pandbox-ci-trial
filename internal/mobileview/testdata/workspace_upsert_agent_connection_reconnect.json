@@ -1,0 +1,12 @@
+{
+  "type": "resource.upsert",
+  "sequence": 18,
+  "kind": "agent_connection",
+  "id": "codex",
+  "data": {
+    "state": "reconnect_required",
+    "reason_code": "migration_required",
+    "can_launch": false,
+    "check_running": false
+  }
+}

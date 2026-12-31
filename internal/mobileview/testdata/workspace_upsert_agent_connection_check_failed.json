@@ -1,0 +1,12 @@
+{
+  "type": "resource.upsert",
+  "sequence": 19,
+  "kind": "agent_connection",
+  "id": "claude",
+  "data": {
+    "state": "check_failed",
+    "reason_code": "check_timeout",
+    "can_launch": true,
+    "check_running": true
+  }
+}

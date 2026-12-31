@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4540,
+  "range": {
+    "from_seq": 4520,
+    "through_seq": 4540
+  },
+  "items": [
+    {
+      "id": "m:msg-4522",
+      "origin_seq": 4522,
+      "rev": 4522,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:22Z",
+      "updated_at": "2026-12-02T12:20:22Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-4522",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#6 Keep the CSV export? → yes. Keep CSV.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:22Z",
+        "question_number": 6
+      },
+      "fallback_text": "Your response to card #6"
+    },
+    {
+      "id": "m:msg-4535",
+      "origin_seq": 4535,
+      "rev": 4535,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:35Z",
+      "updated_at": "2026-12-02T12:20:35Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-4535",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#7 MR !4 → merged into main on GitLab.\nThe result of the pipeline of main arrives later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:35Z",
+        "question_number": 7
+      },
+      "fallback_text": "Pandbox update for merge request #7"
+    }
+  ],
+  "before": "f1.cDF8YmVmb3JlfDQ1MjA",
+  "changes": "f1.cDF8Y2hhbmdlc3w0NTQw"
+}

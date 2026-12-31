@@ -7,8 +7,8 @@ import { App } from "./App";
 import { authenticatedFetch, emitWorkspaceProjection, jsonResponse, terminal } from "./App.test.fixtures";
 import type { WorkspaceConnectionState } from "./workspaceStream";
 
-const interactive = { id: "sandbox-1", status: "ready", capabilities: [], tools: [], created_at: "2026-11-01T00:00:00Z" };
-const headless = { ...interactive, id: "api", launch_mode: "headless", session_integration: "api", repository_path: "group/status", ready_for_work: true, runtime_reachable: true, active_executions: 1, conversation_activity: { working: true }, agent_selection: { kind: "codex", model: "model", effort: "high" } };
+const interactive = { id: "sandbox-1", display_title: "Sandbox sandbox-", status: "ready", capabilities: [], tools: [], created_at: "2026-11-01T00:00:00Z" };
+const headless = { ...interactive, id: "api", display_title: "Codex @ status", launch_mode: "headless", session_integration: "api", repository_path: "group/status", ready_for_work: true, runtime_reachable: true, active_executions: 1, conversation_activity: { working: true }, agent_selection: { kind: "codex", model: "model", effort: "high" } };
 const agentTab = (id: string) => ({ ...terminal(id, id), launch_kind: "codex", agent: { kind: "codex", activity: "working", revision: 1, pending_input_count: 0 } });
 const advance = async (milliseconds: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(milliseconds); }); };
 const connection = (state: WorkspaceConnectionState) => act(() => emitWorkspaceProjection({ state }));

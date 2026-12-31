@@ -294,10 +294,11 @@ func (c *Controller) materializeProjectContext(ctx context.Context, agent appRun
 		if e := json.Unmarshal(value.ContextPayload, &dto); e != nil {
 			return e
 		}
-		if err := appRuntime.MaterializeEnvironmentContext(ctx, agent, sandbox, dto); err != nil {
+		guide, err := appRuntime.MaterializeEnvironmentContext(ctx, agent, sandbox, dto)
+		if err != nil {
 			return err
 		}
-		value.ContextConfirmed = true
+		value.ContextConfirmed, value.EnvironmentGuide = true, guide
 		c.projectEvent(record, value, "environment_context_materialized")
 		if value.Complete() {
 			c.projectEvent(record, value, "agent_context_available")
@@ -315,6 +316,9 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 	dto := appRuntime.EnvironmentContext{Version: 1, Revision: p.ContextRevision, SandboxID: record.ID, InstallationID: installation, ProfileRevision: record.ProfileRevision, ImageID: record.SandboxImage, Workspace: workspace, SetupMode: setupMode, SetupDirectory: setupDirectory, Preparation: p, BrowserPath: p.BrowserPath, Tools: []appRuntime.ContextTool{}, Services: []appRuntime.ContextService{}}
 	for _, access := range record.Lifecycle.Provision.Spec.Preparation.GitAccess {
 		dto.GitAccess = append(dto.GitAccess, appRuntime.ContextGitAccess{Source: access.Source, Host: access.Host, CLI: access.CLI})
+	}
+	if identity := record.Lifecycle.Provision.Spec.Preparation.GitIdentity; identity != nil {
+		dto.GitIdentity = &appRuntime.ContextGitIdentity{Name: identity.Name, Email: identity.Email}
 	}
 	if record.Environment != nil {
 		dto.Platform = record.Environment.Platform
@@ -343,6 +347,8 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 			if parsed, e := url.Parse(settings[variable]); e == nil {
 				endpoint = parsed.Host
 			}
+			// A snapshot taken when this context is published; a later retry
+			// or recovery does not rewrite it.
 			health := "not_observed"
 			observed := ""
 			for _, step := range record.Lifecycle.Provision.Spec.ServiceSteps {
@@ -350,6 +356,11 @@ func projectContext(record Record, p projectsetup.Preparation, installation stri
 					health = step.Health
 					if !step.ObservedAt.IsZero() {
 						observed = step.ObservedAt.UTC().Format(time.RFC3339)
+					}
+				} else if step.ID == service.ID && failedAtStart(step) {
+					health = step.Health
+					if step.StartFailure != nil {
+						observed = step.StartFailure.At.UTC().Format(time.RFC3339)
 					}
 				}
 			}
