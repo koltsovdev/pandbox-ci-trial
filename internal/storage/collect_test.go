@@ -162,7 +162,7 @@ func installationEngine(t *testing.T) (*fakeEngine, string) {
 		}},
 		BuildCache: client.BuildCacheDiskUsage{TotalCount: 3, TotalSize: 77},
 	}
-	mounts := map[string]string{state: "worker_state", filepath.Join(state, "cache"): "tool_cache", filepath.Join(root, "diagnostics"): diagnosticsHold}
+	mounts := map[string]string{state: "worker_state", filepath.Join(state, "cache"): "tool_cache", filepath.Join(root, "diagnostics"): ItemDiagnostics}
 	return &fakeEngine{info: system.Info{ID: "engine-a", OSType: "linux", Driver: "overlayfs", LoggingDriver: "json-file"}, self: self, list: list, disk: disk, mounts: mounts}, root
 }
 
@@ -272,12 +272,12 @@ func TestFilesystemsAndWalks(t *testing.T) {
 		t.Fatalf("state files %+v", files)
 	}
 	logs := categoryOf(t, s, CategoryLogs)
-	if logs.State != Partial || logs.Reason != "not_reported_by_the_engine" || itemOf(logs, diagnosticsHold) == nil || itemOf(logs, "container_logs").Bytes != nil {
+	if logs.State != Partial || logs.Reason != "not_reported_by_the_engine" || itemOf(logs, ItemDiagnostics) == nil || itemOf(logs, "container_logs").Bytes != nil {
 		t.Fatalf("logs %+v", logs)
 	}
 	// "/", one filesystem for the bind mounts (same device in this test) and
 	// the database server's view.
-	if len(s.Filesystems) != 3 || s.Filesystems[0].ID != "engine_container_storage" || s.Filesystems[1].ID != diagnosticsHold || s.Filesystems[2].AvailableBytes != 400 || s.Filesystems[2].FreeBytes != nil {
+	if len(s.Filesystems) != 3 || s.Filesystems[0].ID != "engine_container_storage" || s.Filesystems[1].ID != ItemDiagnostics || s.Filesystems[2].AvailableBytes != 400 || s.Filesystems[2].FreeBytes != nil {
 		t.Fatalf("filesystems %+v", s.Filesystems)
 	}
 
@@ -295,7 +295,7 @@ func TestFilesystemsAndWalks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Filesystems[1].ID != diagnosticsHold {
+	if s.Filesystems[1].ID != ItemDiagnostics {
 		t.Fatalf("the filesystem id follows the Engine's mount order: %+v", s.Filesystems)
 	}
 	if source := sourceOf(s, SourceStatfs); source.State != Partial || source.Reason != "unreadable:tool_temporary_files" {
@@ -305,7 +305,7 @@ func TestFilesystemsAndWalks(t *testing.T) {
 	if absent := itemOf(files, "tool_temporary_files"); absent == nil || absent.State != NotMeasured || absent.Bytes != nil || files.State != Partial {
 		t.Fatalf("an unreadable mount %+v", files)
 	}
-	if again := itemOf(files, "builder_client_state"); again == nil || !again.Detail || again.Bytes != nil || again.Reason != "included_in:"+diagnosticsHold {
+	if again := itemOf(files, "builder_client_state"); again == nil || !again.Detail || again.Bytes != nil || again.Reason != "included_in:"+ItemDiagnostics {
 		t.Fatalf("a directory mounted twice is counted twice: %+v", files)
 	}
 }

@@ -125,6 +125,7 @@ class Maintenance:
         self.receipt, self.trust, self.scratch = receipt, trust, scratch
         self.intent = pending_operation(receipt)
         self.step = 'preflight'
+        self.pool_transition = False
         self.stage = stage
         self.settings = updater.read_settings(state, installation)
 
@@ -225,6 +226,8 @@ class Maintenance:
         writers = tuple(ContainerIdentity(inventory[svc]['Id'], inventory[svc]['Image']) for svc in updater.SERVICES)
         def stop_other_writers():
             self.quiet(authority, allowed)
+            if self.pool_transition:
+                updater.require_closed_rooms(self.engine, self.installation, authority.container.id)
             self.capture_auth(graph, authority, 'backup')
 
         stopped = copy.stop(volume, writers, timeout=160, before_mongo_stop=stop_other_writers)
@@ -325,6 +328,7 @@ class Maintenance:
         self.intent = dict(kind='public', schema=1, phase='prepared', installation_id=self.installation['installation_id'],
                            previous=previous, desired=desired, candidate_start_dispatched=False, started_at=time.time(),
                            candidate_generation=secrets.token_hex(16),
+                           previous_slice=updater.systemd_pool.mounted(previous_inventory['pandbox']),
                            previous_containers={service: previous_inventory[service]['Id'] for service in updater.SERVICES},
                            previous_worker={'running': previous_inventory['tool-worker']['State']['Running']})
         self.receipt['update'] = self.intent
@@ -361,8 +365,14 @@ class Maintenance:
         self.restore_mongo_command(previous, self.installation['project_name'] + '-restore-preflight')
         probe_volume = updater.verify_compose(self.engine, self.installation, self.settings, graph, previous=previous)
         self.step = 'candidate_ipc'
-        updater.prepare_buildkit_image(self.engine, self.installation['platform'])
         updater.probe_preflight(self.engine, self.installation, self.settings, graph, probe_volume)
+        self.pool_transition = updater.pool_transition(self.engine, previous['images'], graph['images'], self.installation)
+        if self.pool_transition:
+            updater.require_closed_rooms(self.engine, self.installation, inventory['mongo']['Id'])
+        # Decide on the slice, without changes, before the backup stops the
+        # writers. The candidate start prepares it again after its own stop.
+        with updater.bounded_deadline(self.engine, self.engine.deadline - updater.ROLLBACK_SECONDS):
+            updater.check_candidate_slice(self.engine, self.installation, graph)
         prior_intent = self.intent
         try:
             self.begin(desired, inventory)
@@ -534,7 +544,8 @@ class Maintenance:
                 self.intent['restore_a_dispatched'] = True
                 self.save()
 
-            replacement = dict(graph, keep_worker_stopped=not self.intent['previous_worker']['running'])
+            replacement = dict(graph, keep_worker_stopped=not self.intent['previous_worker']['running'],
+                               restore_slice=self.intent.get('previous_slice', False))
             updater.replace_services(self.engine, self.installation, self.settings, replacement,
                                      before_start=first_restore_start)
         self.step = 'restored_readiness'

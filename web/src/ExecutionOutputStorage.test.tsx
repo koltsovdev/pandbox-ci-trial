@@ -9,6 +9,8 @@ import { DateTimeProvider } from "./ui/DateTime";
 
 vi.mock("./api", () => ({ api: { executionOutputPolicy: vi.fn(), saveExecutionOutputPolicy: vi.fn() } }));
 const GiB = 1024 ** 3;
+// env="test" hides the animation but not its timer. A tooltip removed during its first frame leaves that timer running after the test.
+const stillTooltips = { components: { Tooltip: { defaultProps: { transitionProps: { duration: 0 } } } } };
 const policy: ExecutionOutputPolicy = { revision: 1, execution_output_storage_limit_bytes: GiB, effective_limit_bytes: GiB, retained_bytes: GiB / 4, usage_known: true, status: "applied" };
 beforeEach(() => {
   vi.resetAllMocks();
@@ -24,7 +26,7 @@ it("describes a measured zero with its time and ignores a time on unknown usage"
   const observedAt = "2026-11-17T14:15:00Z";
   const measured = { ...policy, retained_bytes: 0, usage_observed_at: observedAt };
   vi.mocked(api.executionOutputPolicy).mockResolvedValue({ policy: measured });
-  render(<MantineProvider env="test"><DateTimeProvider timeZone="Pacific/Honolulu"><ExecutionOutputStorage /></DateTimeProvider></MantineProvider>);
+  render(<MantineProvider env="test" theme={stillTooltips}><DateTimeProvider timeZone="Pacific/Honolulu"><ExecutionOutputStorage /></DateTimeProvider></MantineProvider>);
   const input = screen.getByRole("spinbutton", { name: "Execution output limit" });
   const measurement = "Last measured: 2026-11-17 04:15:00 Pacific/Honolulu (UTC-10:00)";
   await waitFor(() => expect(input).toHaveAccessibleDescription(`Used 0 B of 1 GiB (0%) The oldest records are removed when the limit is reached. ${measurement}`));

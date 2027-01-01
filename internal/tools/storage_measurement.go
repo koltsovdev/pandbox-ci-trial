@@ -56,7 +56,7 @@ func (w *Worker) runStorageLoop(ctx context.Context) {
 	}
 	schedule := storageLoopSchedule{notBefore: w.now().Add(w.config.StorageStabilization)}
 	if w.config.StorageStabilization > 0 && w.ownsWorkerState(ctx) {
-		w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: "stabilizing", Until: schedule.notBefore})
+		w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: storage.ReasonStabilizing, Until: schedule.notBefore})
 	}
 	poll := time.NewTicker(w.config.PollEvery)
 	defer poll.Stop()
@@ -102,7 +102,7 @@ func (w *Worker) measureScheduledStorage(ctx context.Context, repository Storage
 		took = w.measureScheduledFullStorage(ctx, repository, state, schedule, requested)
 	} else {
 		budget := schedule.narrowBudget()
-		w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: "sandbox_disk_in_progress", Until: w.now().Add(budget + storageWriteTimeout)})
+		w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: storage.ReasonSandboxDiskInProgress, Until: w.now().Add(budget + storageWriteTimeout)})
 		var err error
 		took, err = w.measureSandboxDisk(ctx, budget)
 		schedule.nextSandboxSample = w.now().Add(resources.DiskCadence)
@@ -116,13 +116,13 @@ func (w *Worker) measureScheduledStorage(ctx context.Context, repository Storage
 		}
 	}
 	schedule.notBefore = w.now().Add(storageCooldown(took))
-	w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: "cooldown", Until: schedule.notBefore})
+	w.storageSchedule(ctx, storage.MeasurementSchedule{Reason: storage.ReasonCooldown, Until: schedule.notBefore})
 }
 
 func (w *Worker) measureScheduledFullStorage(ctx context.Context, repository StorageRepository, state storage.State, schedule *storageLoopSchedule, requested bool) time.Duration {
-	active := storage.MeasurementSchedule{Reason: "measurement_in_progress", Revision: state.Requested, Until: w.now().Add(storage.DefaultBudget + storageWriteTimeout)}
+	active := storage.MeasurementSchedule{Reason: storage.ReasonMeasurementInProgress, Revision: state.Requested, Until: w.now().Add(storage.DefaultBudget + storageWriteTimeout)}
 	if !requested {
-		active.Reason = "sandbox_disk_in_progress"
+		active.Reason = storage.ReasonSandboxDiskInProgress
 	}
 	w.storageSchedule(ctx, active)
 	measurement := w.measureStorage(ctx, repository, state)
@@ -184,9 +184,9 @@ func (w *Worker) measureStorage(ctx context.Context, repository StorageRepositor
 	}
 	attrs := []any{"event", "storage_measurement", "revision", revision, "duration_ms", took.Milliseconds()}
 	if err != nil {
-		reason := "failed"
+		reason := storage.ReasonFailed
 		if errors.Is(err, storage.ErrEngineUnavailable) {
-			reason = "engine_unavailable"
+			reason = storage.ReasonEngineUnavailable
 		}
 		if recordErr := repository.RecordStorageFailure(ctx, revision, reason); recordErr != nil {
 			attrs = append(attrs, "record_error", recordErr)
@@ -240,7 +240,7 @@ func (b BuildxBuilder) BuilderBinding(ctx context.Context) (storage.BuilderBindi
 	if container.State.Running {
 		err = b.verifyRunningManagedBuilder(ctx, m, container, engine.SwapLimit)
 	} else {
-		err = b.verifyManagedVolume(ctx, m, false)
+		err = b.verifyManagedVolume(ctx, m)
 	}
 	if err != nil {
 		return storage.BuilderBinding{}, err

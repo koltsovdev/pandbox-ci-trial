@@ -9,14 +9,27 @@ type connectionProblem struct {
 
 const maxConnectionProblems = 256
 
-// noteProblem retains bounded observations for this Manager. The public
-// projection only uses observations for the current credential revision.
+// noteProblem keeps the outcome of a request and tells of a changed one.
 func (s *Service) noteProblem(c Connection, code string) {
+	if s.keepProblem(c, code) && s.observed != nil {
+		s.observed()
+	}
+}
+
+// keepProblem retains bounded observations for this Manager. The public
+// projection only uses observations for the current credential revision, so
+// one of an earlier revision counts as none. It reports whether the
+// projection may have changed.
+func (s *Service) keepProblem(c Connection, code string) bool {
 	s.healthMu.Lock()
 	defer s.healthMu.Unlock()
+	before := ""
 	if existing, ok := s.problems[c.ID]; ok {
 		if existing.revision > c.Revision {
-			return
+			return false
+		}
+		if existing.revision == c.Revision {
+			before = existing.code
 		}
 	} else if code != "" && len(s.problems) >= maxConnectionProblems {
 		for id := range s.problems {
@@ -26,9 +39,10 @@ func (s *Service) noteProblem(c Connection, code string) {
 	}
 	if code == "" {
 		delete(s.problems, c.ID)
-		return
+	} else {
+		s.problems[c.ID] = connectionProblem{revision: c.Revision, code: code}
 	}
-	s.problems[c.ID] = connectionProblem{revision: c.Revision, code: code}
+	return before != code
 }
 
 func (s *Service) public(c Connection) Connection {

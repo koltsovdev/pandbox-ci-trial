@@ -40,7 +40,7 @@ func walkAllocated(ctx context.Context, root string) (walkResult, error) {
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if result.partial == "" {
-				result.partial = "unreadable_entries"
+				result.partial = ReasonUnreadableEntries
 			}
 			if entry != nil && entry.IsDir() {
 				return fs.SkipDir
@@ -52,14 +52,14 @@ func walkAllocated(ctx context.Context, root string) (walkResult, error) {
 			return stop
 		}
 		if result.entries >= walkEntryLimit {
-			result.partial = "entry_limit"
+			result.partial = ReasonEntryLimit
 			return stop
 		}
 		result.entries++
 		info, err := entry.Info()
 		if err != nil {
 			if result.partial == "" {
-				result.partial = "unreadable_entries"
+				result.partial = ReasonUnreadableEntries
 			}
 			return nil
 		}

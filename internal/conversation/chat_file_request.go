@@ -3,7 +3,6 @@ package conversation
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -20,21 +19,27 @@ var (
 	ErrNoChatFileTarget        = errors.New("the room has no connected chat")
 	ErrAmbiguousChatFileTarget = errors.New("the room has more than one connected chat")
 	ErrChatFileGone            = errors.New("the workspace file is no longer available for delivery")
+	errChatFileCopy            = errors.New("the copy of the file could not be saved")
+	errChatFileTargetUnknown   = errors.New("the connected chat could not be determined")
 )
 
 // ChatFileTarget resolves the current integration, never a destination supplied
 // by the tool. The provider can impose a smaller file limit, if known.
 type ChatFileTarget func(ctx context.Context, ownerID, conversationID string) (FileExportRef, int64, error)
 
-// SetChatFileExports installs the reader, exact target resolver and owner-level
-// availability check that runs before a new execution exposes the tool.
-func (s *Service) SetChatFileExports(reader chatFileReader, target ChatFileTarget, available func(ownerID string) bool) {
+// webOnlyExportNotice tells the agent that no chat receives the file.
+const webOnlyExportNotice = "The file is available only in the web conversation: no connected chat can receive it."
+
+// SetChatFileExports installs the file store and the exact target resolver. The
+// store alone offers the tool to new executions. Requests are refused as
+// temporary until the resolver is installed.
+func (s *Service) SetChatFileExports(files chatFileStore, target ChatFileTarget) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.chatFiles, s.chatFileTarget, s.chatFileAvailable = reader, target, available
+	s.chatFiles, s.chatFileTarget = files, target
 }
 
-func (s *Service) chatFileDependencies() (chatFileReader, ChatFileTarget) {
+func (s *Service) chatFileDependencies() (chatFileStore, ChatFileTarget) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.chatFiles, s.chatFileTarget
@@ -53,16 +58,11 @@ type chatFileAdmission struct {
 	ref      *FileExportRef
 	name     string
 	size     int
+	width    int
+	height   int
 }
 
-func decodeChatFileRequest(event execution.Event) *chatFileAdmission {
-	if event.Stream != "peer" {
-		return nil
-	}
-	data, err := base64.StdEncoding.DecodeString(event.Data)
-	if err != nil {
-		return nil
-	}
+func decodeChatFileRequest(data []byte) *chatFileAdmission {
 	var request chatFileRequest
 	if json.Unmarshal(data, &request) != nil || request.Type != execution.ChatFileRequestType || request.PeerRequestID == "" || len(request.PeerRequestID) > 64 {
 		return nil
@@ -99,18 +99,14 @@ func (r *runner) prepareChatFile(ctx context.Context, role Role, generation int,
 func (s *Service) readChatFileAdmission(parent context.Context, ownerID, roomID, sessionID, executionID string, admission *chatFileAdmission) {
 	ctx, cancel := context.WithDeadline(parent, minTime(admission.request.DeadlineAt, time.Now().Add(chatFileAdmissionTimeout)))
 	defer cancel()
-	_, resolve := s.chatFileDependencies()
+	files, resolve := s.chatFileDependencies()
 	if resolve == nil {
-		admission.decision = chatFileRefusal(ErrNoChatFileTarget)
+		admission.decision = chatFileRefusal(errChatFileTargetUnknown)
 		return
 	}
-	ref, limit, err := resolve(ctx, ownerID, roomID)
+	ref, limit, err := resolve.orWebOnly(ctx, ownerID, roomID)
 	if err != nil {
 		admission.decision = chatFileRefusal(err)
-		return
-	}
-	if ref.Provider == "" || ref.Instance == "" || ref.ChannelID == "" || ref.LinkGeneration == "" {
-		admission.decision = chatFileRefusal(ErrNoChatFileTarget)
 		return
 	}
 	record, err := s.chatFileExecution(ctx, ownerID, sessionID, executionID)
@@ -118,12 +114,12 @@ func (s *Service) readChatFileAdmission(parent context.Context, ownerID, roomID,
 		admission.decision = chatFileRefusal(err)
 		return
 	}
-	file, err := s.checkChatFile(ctx, chatFileSource{ownerID, sessionID, record.RuntimeIncarnation, admission.request.Path}, limit)
+	file, err := s.checkChatFile(ctx, chatFileSource{ownerID: ownerID, sessionID: sessionID, incarnation: record.RuntimeIncarnation, relative: admission.request.Path}, limit)
 	if err != nil {
 		admission.decision = chatFileRefusal(err)
 		return
 	}
-	current, latestLimit, err := resolve(ctx, ownerID, roomID)
+	current, latestLimit, err := resolve.orWebOnly(ctx, ownerID, roomID)
 	if err != nil {
 		admission.decision = chatFileRefusal(err)
 		return
@@ -141,12 +137,37 @@ func (s *Service) readChatFileAdmission(parent context.Context, ownerID, roomID,
 		admission.decision = chatFileRefusal(errChatFileStaleProcess)
 		return
 	}
+	ref.SessionID, ref.RuntimeIncarnation, ref.RelativePath, ref.SHA256 = sessionID, record.RuntimeIncarnation, admission.request.Path, file.sha256
+	if ref.WebOnly() {
+		if _, err := files.UploadFile(ctx, ownerID, sessionID, ref.copyName(), file.data); err != nil {
+			s.logger.Warn("conversation could not save the copy of a shared file", "conversation_id", roomID, "error", err)
+			admission.decision = chatFileRefusal(errChatFileCopy)
+			return
+		}
+	}
 	if ctx.Err() != nil {
 		admission.decision = chatFileRefusal(ctx.Err())
 		return
 	}
-	ref.SessionID, ref.RuntimeIncarnation, ref.RelativePath, ref.SHA256 = sessionID, record.RuntimeIncarnation, admission.request.Path, file.sha256
 	admission.ref, admission.name, admission.size = &ref, file.name, len(file.data)
+	if cfg, _, refusal := chatImageConfig(file.data); refusal == "" {
+		admission.width, admission.height = cfg.Width, cfg.Height
+	}
+}
+
+// orWebOnly resolves the destination. A room without a usable chat has none,
+// which is not an error: the web conversation still offers the file.
+func (resolve ChatFileTarget) orWebOnly(ctx context.Context, ownerID, roomID string) (FileExportRef, int64, error) {
+	ref, limit, err := resolve(ctx, ownerID, roomID)
+	switch {
+	case errors.Is(err, ErrNoChatFileTarget):
+		return FileExportRef{}, 0, nil
+	case err != nil:
+		return FileExportRef{}, 0, err
+	case !ref.HasDestination():
+		return FileExportRef{}, 0, errChatFileTargetUnknown
+	}
+	return ref, limit, nil
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -158,8 +179,6 @@ func minTime(a, b time.Time) time.Time {
 
 func chatFileRefusal(err error) execution.PeerDecision {
 	switch {
-	case errors.Is(err, ErrNoChatFileTarget):
-		return execution.PeerDecision{Code: "chat_not_connected", Message: "This room has no connected chat."}
 	case errors.Is(err, ErrAmbiguousChatFileTarget):
 		return execution.PeerDecision{Code: "chat_ambiguous", Message: "More than one chat is connected to this room."}
 	case errors.Is(err, appRuntime.ErrFileTooLarge):
@@ -169,7 +188,7 @@ func chatFileRefusal(err error) execution.PeerDecision {
 	case errors.Is(err, errChatFileStaleProcess), errors.Is(err, execution.ErrNotFound), errors.Is(err, appRuntime.ErrSandboxIdentityMismatch):
 		return execution.PeerDecision{Code: "stale_process", Message: "This execution is no longer the current primary."}
 	default:
-		return execution.PeerDecision{Code: "export_unavailable", Message: "Pandbox could not verify the chat or read the file. Try again later."}
+		return execution.PeerDecision{Code: "export_unavailable", Message: "Pandbox could not verify the chat, read the file or save its copy. Try again later."}
 	}
 }
 
@@ -192,12 +211,16 @@ func (r *runner) admitChatFile(role Role, generation int, sequence uint64, a *Pa
 		return
 	case admission.ref != nil:
 		exportID := peerMessageID(r.conv.ID, id, strconv.Itoa(generation)+"/"+request.PeerRequestID)
-		r.record(EventAgentFileExport, role, map[string]any{"export_id": exportID, "name": admission.name, "size": admission.size})
-		event := &r.unsent[len(r.unsent)-1]
-		before := eventSize(*event)
-		event.FileExport = admission.ref
-		r.sizeOutbox(eventSize(*event) - before)
+		data := map[string]any{"export_id": exportID, "name": admission.name, "size": admission.size}
+		if admission.width > 0 && admission.height > 0 {
+			data["width"], data["height"] = admission.width, admission.height
+		}
+		r.record(EventAgentFileExport, role, data)
+		r.amendEvent(func(event *Event) { event.FileExport = admission.ref })
 		decision = execution.PeerDecision{OK: true, MessageID: exportID}
+		if admission.ref.WebOnly() {
+			decision.Message = webOnlyExportNotice
+		}
 	case decision.Code == "":
 		decision = chatFileRefusal(nil)
 	}
@@ -205,10 +228,15 @@ func (r *runner) admitChatFile(role Role, generation int, sequence uint64, a *Pa
 	r.afterSave(func() { r.replyPeer(role, id, request.PeerRequestID, decision) })
 }
 
-// ReadChatFileExport verifies the immutable source again. Only the verified
-// buffer can go to the provider. The producing execution may have ended.
+// ReadChatFileExport verifies the immutable source again, or the saved copy of
+// a web-only export. Only the verified buffer can go to the provider or the
+// browser. The producing execution may have ended.
 func (s *Service) ReadChatFileExport(ctx context.Context, ownerID string, ref FileExportRef, size int64) ([]byte, error) {
-	file, err := s.checkChatFile(ctx, chatFileSource{ownerID, ref.SessionID, ref.RuntimeIncarnation, ref.RelativePath}, max(size, 1))
+	source := chatFileSource{ownerID: ownerID, sessionID: ref.SessionID, incarnation: ref.RuntimeIncarnation, relative: ref.RelativePath}
+	if ref.WebOnly() {
+		source.copyName = ref.copyName()
+	}
+	file, err := s.checkChatFile(ctx, source, max(size, 1))
 	switch {
 	case errors.Is(err, session.ErrNotFound), errors.Is(err, session.ErrWorkspaceFileUnavailable), errors.Is(err, appRuntime.ErrSandboxContainerMissing), errors.Is(err, appRuntime.ErrSandboxIdentityMismatch),
 		errors.Is(err, appRuntime.ErrFileNotFound), errors.Is(err, appRuntime.ErrFileChanged), errors.Is(err, appRuntime.ErrFileTooLarge):

@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/resources"
@@ -17,6 +19,7 @@ const (
 
 type statisticsSource interface {
 	Statistics(context.Context, string, string, resources.Range) (resources.Statistics, error)
+	Readings(context.Context, string) (resources.Readings, error)
 	Saved() <-chan struct{}
 	DiskVersion(context.Context) ([2]time.Time, error)
 }
@@ -32,9 +35,14 @@ type statisticsFeed struct {
 	source  statisticsSource
 	storage statisticsStorage
 
-	mu              sync.Mutex
-	listeners       map[chan struct{}]struct{}
-	storageRevision uint64
+	mu        sync.Mutex
+	listeners map[chan struct{}]struct{}
+	// Serialize the first reading after a gap with the regular checks
+	// without blocking subscriptions or readers of the last revision.
+	storageMu       sync.Mutex
+	storageVersion  storage.StatisticsVersion
+	storageFailed   bool
+	storageRevision atomic.Uint64
 }
 
 func newStatisticsFeed(ctx context.Context, source statisticsSource, disk statisticsStorage) *statisticsFeed {
@@ -47,13 +55,12 @@ func (f *statisticsFeed) run(ctx context.Context) {
 	ticker := time.NewTicker(statisticsPollPeriod)
 	defer ticker.Stop()
 	var lastDisk [2]time.Time
-	var lastStorage storage.StatisticsVersion
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-f.source.Saved():
-			f.publish(false)
+			f.publish(nil)
 		case <-ticker.C:
 			if !f.active() {
 				continue
@@ -64,20 +71,40 @@ func (f *statisticsFeed) run(ctx context.Context) {
 			if diskChanged {
 				lastDisk = disk
 			}
-			storageChanged := false
-			if f.storage != nil {
-				latest, err := f.storage.StatisticsVersion(checkCtx)
-				storageChanged = err == nil && latest != lastStorage
-				if storageChanged {
-					lastStorage = latest
-				}
-			}
+			storageChanged := f.checkStorage(checkCtx, nil)
 			cancel()
-			if diskChanged || storageChanged {
-				f.publish(storageChanged)
+			if diskChanged && !storageChanged {
+				f.publish(nil)
 			}
 		}
 	}
+}
+
+// checkStorage keeps the last successful version even while nobody watches.
+// The first successful check establishes a revision even for an empty disk.
+// It returns true when it has notified all listeners except the caller.
+func (f *statisticsFeed) checkStorage(ctx context.Context, except chan struct{}) bool {
+	if f.storage == nil {
+		return false
+	}
+	f.storageMu.Lock()
+	defer f.storageMu.Unlock()
+	version, err := f.storage.StatisticsVersion(ctx)
+	if err != nil {
+		if !f.storageFailed {
+			slog.Warn("The state of the disk breakdown could not be read", "event", "resource_readings", "outcome", "partial", "error", err)
+			f.storageFailed = true
+		}
+		return false
+	}
+	f.storageFailed = false
+	if f.revision() != 0 && version == f.storageVersion {
+		return false
+	}
+	f.storageVersion = version
+	f.storageRevision.Add(1)
+	f.publish(except)
+	return true
 }
 
 func (f *statisticsFeed) active() bool {
@@ -97,19 +124,16 @@ func (f *statisticsFeed) watch(wake chan struct{}, active bool) {
 }
 
 func (f *statisticsFeed) revision() uint64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.storageRevision
+	return f.storageRevision.Load()
 }
 
-func (f *statisticsFeed) publish(storageChanged bool) {
+func (f *statisticsFeed) publish(except chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if storageChanged {
-		f.storageRevision++
-	}
 	for wake := range f.listeners {
-		wakeStatistics(wake)
+		if wake != except {
+			wakeStatistics(wake)
+		}
 	}
 }
 
