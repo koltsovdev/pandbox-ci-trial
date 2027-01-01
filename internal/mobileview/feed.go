@@ -3,6 +3,8 @@ package mobileview
 import (
 	"time"
 	"unicode/utf8"
+
+	"github.com/koltsovdev/pandbox/internal/conversation"
 )
 
 // The conversation feed as a mobile device reads it: flat elements built on
