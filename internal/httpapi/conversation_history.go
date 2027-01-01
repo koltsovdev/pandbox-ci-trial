@@ -60,13 +60,14 @@ type ConversationHistoryPart struct {
 type conversationHistoryAPI struct {
 	history ConversationHistory
 	auth    authAPI
+	changed func(owner string)
 }
 
-func (api conversationHistoryAPI) register(mux *http.ServeMux) {
-	// Like the execution output storage: an owner browser session only.
+func (api conversationHistoryAPI) register(mux routes) {
+	// Like the execution output storage.
 	storage := outputStorageAPI{auth: api.auth}
-	mux.HandleFunc("GET /v1/settings/conversation-history", storage.authorize(api.get))
-	mux.HandleFunc("PUT /v1/settings/conversation-history", api.auth.mutation(storage.authorize(api.update)))
+	mux.HandleFunc("GET /v1/settings/conversation-history", api.auth.authorizeOwnerBrowserOrMobile("Storage settings", api.get))
+	mux.HandleFunc("PUT /v1/settings/conversation-history", ownerOrMobile(api.auth.mutation(storage.authorize(api.update)), api.update))
 }
 
 func (api conversationHistoryAPI) get(w http.ResponseWriter, r *http.Request, _ string) {
@@ -74,19 +75,21 @@ func (api conversationHistoryAPI) get(w http.ResponseWriter, r *http.Request, _ 
 	api.respond(w, r, view, err)
 }
 
-func (api conversationHistoryAPI) update(w http.ResponseWriter, r *http.Request, _ string) {
+func (api conversationHistoryAPI) update(w http.ResponseWriter, r *http.Request, owner string) {
 	var input struct {
 		Revision *int64 `json:"expected_revision"`
 		Limit    *int64 `json:"conversation_history_limit_bytes"`
 	}
-	if !decodeJSON(w, r, &input) {
+	if !api.auth.decodeChange(w, r, &input) {
 		return
 	}
 	if input.Revision == nil || *input.Revision < 0 || input.Limit == nil {
 		writeAPIError(w, 400, "invalid_request", "expected_revision (0 or more) and conversation_history_limit_bytes are required")
 		return
 	}
+	journalValue(w, map[string]any{"conversation_history_limit_bytes": *input.Limit})
 	view, err := api.history.UpdateHistoryLimit(r.Context(), *input.Revision, *input.Limit)
+	tellSaved(api.changed, owner, err)
 	api.respond(w, r, view, err)
 }
 

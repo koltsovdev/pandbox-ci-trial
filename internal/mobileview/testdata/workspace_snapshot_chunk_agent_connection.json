@@ -1,0 +1,11 @@
+{
+  "type": "snapshot.chunk",
+  "snapshot_id": "m9Qx2kVt",
+  "kind": "agent_connection",
+  "id": "codex",
+  "data": {
+    "state": "connected",
+    "can_launch": true,
+    "check_running": false
+  }
+}

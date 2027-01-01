@@ -37,7 +37,7 @@ func (w *worker) updates(ctx context.Context, offset int64, limit, timeout int) 
 	logger := w.service.deps.Logger
 	if err == nil {
 		w.lastUsed.Store(now.UnixMilli())
-		w.ready.Store(true)
+		w.setReady(true)
 		if health.reportedFailure {
 			logger.Info("Telegram update polling recovered", "event", "telegram_poll_recovered", "failed_attempts", health.failures)
 		}
@@ -45,7 +45,7 @@ func (w *worker) updates(ctx context.Context, offset int64, limit, timeout int) 
 		health.reportedFailure = false
 		return updates, nil
 	}
-	w.ready.Store(false)
+	w.setReady(false)
 	health.failures++
 	if health.lastLog.IsZero() || now.Sub(health.lastLog) >= pollFailureLogInterval {
 		health.lastLog = now

@@ -10,6 +10,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/mattermost"
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
 type mattermostAPI struct {
@@ -17,12 +18,12 @@ type mattermostAPI struct {
 	auth    authAPI
 }
 
-func (api mattermostAPI) register(mux *http.ServeMux) {
+func (api mattermostAPI) register(mux routes) {
 	const base = "/api/v1/integrations/mattermost"
-	mux.HandleFunc("GET "+base, api.auth.requireBrowserPrincipal(api.get))
-	mux.HandleFunc("PUT "+base, api.auth.ownerBrowserMutation(api.configure))
-	mux.HandleFunc("PATCH "+base+"/presentation", api.auth.ownerBrowserMutation(api.setPresentation))
-	mux.HandleFunc("DELETE "+base, api.auth.ownerBrowserMutation(api.disconnect))
+	mux.HandleFunc("GET "+base, principalOrMobile(api.auth.requireBrowserPrincipal(api.get), api.getForDevice))
+	mux.HandleFunc("PUT "+base, principalOrMobile(api.auth.ownerBrowserMutation(api.configure), api.configureForDevice))
+	mux.HandleFunc("PATCH "+base+"/presentation", api.auth.ownerBrowserMutationOrMobile(api.setPresentation))
+	mux.HandleFunc("DELETE "+base, api.auth.ownerBrowserMutationOrMobile(api.disconnect))
 	mux.HandleFunc("POST "+base+"/binding-code", api.auth.ownerBrowserMutation(api.issueCode))
 	mux.HandleFunc("POST "+base+"/action", api.action)
 }
@@ -30,7 +31,7 @@ func (api mattermostAPI) register(mux *http.ServeMux) {
 func (api mattermostAPI) get(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	settings, err := api.service.Settings(r.Context(), principal.Owner.ID)
 	if err != nil {
-		writeMattermostError(w, err)
+		writeMattermostError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -44,7 +45,7 @@ func (api mattermostAPI) configure(w http.ResponseWriter, r *http.Request, princ
 	}
 	settings, err := api.service.Configure(r.Context(), principal.Owner.ID, input)
 	if err != nil {
-		writeMattermostError(w, err)
+		writeMattermostError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -56,19 +57,20 @@ func (api mattermostAPI) setPresentation(w http.ResponseWriter, r *http.Request,
 	if !decodeJSONLimit(w, r, &patch, 2<<10) {
 		return
 	}
-	prefs, err := api.service.SetPresentation(r.Context(), principal.Owner.ID, patch)
+	journalValue(w, patch)
+	prefs, err := api.service.SetPresentation(r.Context(), principal.Owner.ID, patch, api.auth.deviceMayWrite(r))
 	if err != nil {
-		writeMattermostError(w, err)
+		writeMattermostError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, prefs)
+	writeJSON(w, http.StatusOK, presentationFor(principal, installation.ChatMattermost, prefs))
 }
 
 func (api mattermostAPI) issueCode(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	code, err := api.service.IssueCode(r.Context(), principal.Owner.ID)
 	if err != nil {
-		writeMattermostError(w, err)
+		writeMattermostError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -76,8 +78,8 @@ func (api mattermostAPI) issueCode(w http.ResponseWriter, r *http.Request, princ
 }
 
 func (api mattermostAPI) disconnect(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	if err := api.service.Disconnect(r.Context(), principal.Owner.ID); err != nil {
-		writeMattermostError(w, err)
+	if err := api.service.Disconnect(r.Context(), principal.Owner.ID, api.auth.deviceMayWrite(r)); err != nil {
+		writeMattermostError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -95,13 +97,24 @@ func (api mattermostAPI) action(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := api.service.Action(input)
 	if err != nil {
-		writeMattermostError(w, err)
+		writeMattermostError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
 }
 
-func writeMattermostError(w http.ResponseWriter, err error) {
+// presentationFor leaves out of a device's answer what the chat does not have.
+func presentationFor(principal auth.Principal, provider installation.ChatProvider, prefs installation.ChatPresentation) any {
+	if principal.Device == nil {
+		return prefs
+	}
+	return mobileview.FromChatPresentation(provider, prefs)
+}
+
+func writeMattermostError(w http.ResponseWriter, r *http.Request, err error) {
+	if writeDeviceRefusal(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, installation.ErrInvalidChatPresentation):
 		writeAPIError(w, http.StatusBadRequest, "invalid_mattermost_presentation", "Choose a valid Mattermost presentation setting.")
@@ -122,6 +135,7 @@ func writeMattermostError(w http.ResponseWriter, err error) {
 	case errors.Is(err, mattermost.ErrActionInput):
 		writeAPIError(w, http.StatusBadRequest, "invalid_mattermost_action", "Mattermost action is incomplete")
 	default:
+		logRequestError(r, "Mattermost settings", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "mattermost_unavailable", "Pandbox could not complete the Mattermost request")
 	}
 }

@@ -277,6 +277,39 @@ func TestAuthImageVerificationUsesOnlyItsCanonicalRoleContract(t *testing.T) {
 	}
 }
 
+func TestUnitBackedCodexOwnerDeleteRemovesOnlyItsProjection(t *testing.T) {
+	engine, expected := newOwnerStorageEngine()
+	projection := strings.Repeat("d", 64)
+	const home, tool = "pandbox-owner-home", "pandbox-tool-unit"
+	engine.mounts = []containertypes.MountPoint{
+		{Type: mounttypes.TypeVolume, Name: projection, Destination: "/run/pandbox", RW: true},
+		{Type: mounttypes.TypeVolume, Name: tool, Destination: "/opt/pandbox/environment/units/" + strings.Repeat("a", 64)},
+		{Type: mounttypes.TypeVolume, Name: home, Destination: "/home/sandbox", RW: true},
+	}
+	for _, mount := range engine.mounts {
+		engine.volumes[mount.Name] = volumetypes.Volume{Name: mount.Name, CreatedAt: "2026-10-19T00:00:00Z", Driver: "local", Scope: "local"}
+	}
+	r := &Runtime{engine: engine, installationID: "test-installation"}
+	observed, err := r.Inspect(t.Context(), expected.ContainerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := observed.DisposableVolumes; len(got) != 1 || got[0].Name != projection {
+		t.Fatalf("expected authority for the projection volume only, got %+v", got)
+	}
+	if err := r.Delete(t.Context(), observed); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := engine.volumes[projection]; exists {
+		t.Fatal("login projection volume leaked")
+	}
+	for _, name := range []string{home, tool} {
+		if _, exists := engine.volumes[name]; !exists {
+			t.Fatalf("persistent volume %q was removed", name)
+		}
+	}
+}
+
 type transientCleanupFailureEngine struct {
 	*ownerStorageEngine
 	loseContainerReply, failVolume, keepVolume bool

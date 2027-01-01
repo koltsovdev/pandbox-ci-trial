@@ -8,6 +8,7 @@ export function useTabClose(
   onTerminal: (terminal: TerminalResource) => void,
   onQuestion: (operation: TabCloseOperation) => void,
   onPending: () => void,
+  onDeletion?: (sandboxID: string) => void,
 ) {
   const requests = useRef(new Map<string, AbortController>());
   useEffect(() => () => {
@@ -32,6 +33,7 @@ export function useTabClose(
         onTerminal(result.terminal);
         if (result.close.state !== CloseState.Closing) {
           if (result.close.state === CloseState.Question) onQuestion(result.close);
+          else if (isDeletion(result.close)) onDeletion?.(result.close.session_id);
           return;
         }
         if (attempt + 1 < maxCloseRequests) {
@@ -46,7 +48,11 @@ export function useTabClose(
       if (requests.current.get(terminal.id) === controller) requests.current.delete(terminal.id);
       if (expired) onPending();
     }
-  }, [onTerminal, onQuestion, onPending]);
+  }, [onTerminal, onQuestion, onPending, onDeletion]);
+}
+
+function isDeletion({ state }: TabCloseOperation) {
+  return state === CloseState.Deleting || state === CloseState.Deleted;
 }
 
 function closePollDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -62,7 +68,8 @@ function closePollDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export function useCloseQuestion(onConflict: () => void, onError: (reason: unknown) => void) {
+export function useCloseQuestion(onConflict: () => void, onError: (reason: unknown) => void,
+  onDeletion?: (sandboxID: string) => void) {
   const [question, setQuestion] = useState<TabCloseOperation | null>(null);
   const current = useRef<TabCloseOperation | null>(null);
   const showQuestion = useCallback((value: TabCloseOperation | null) => {
@@ -80,6 +87,7 @@ export function useCloseQuestion(onConflict: () => void, onError: (reason: unkno
     try {
       const result = await api.answerTabClose(question, value);
       if (result.close.state !== CloseState.Question) complete(question);
+      if (isDeletion(result.close)) onDeletion?.(question.session_id);
     } catch (error) {
       if (error instanceof APIError && [404, 409].includes(error.status)) {
         if (complete(question)) onConflict();
@@ -89,6 +97,6 @@ export function useCloseQuestion(onConflict: () => void, onError: (reason: unkno
         throw error;
       }
     }
-  }, [question, complete, onConflict, onError]);
+  }, [question, complete, onConflict, onError, onDeletion]);
   return { question, showQuestion, dismiss, answer };
 }

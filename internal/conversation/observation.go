@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/execution"
 )
 
@@ -39,6 +40,8 @@ const (
 	// obsControl: a Claude control response (the answer to a cancel's
 	// interrupt).
 	obsControl
+	// obsLimits: usage of the subscription the process runs on.
+	obsLimits
 	obsReasoning
 	obsPlan
 )
@@ -70,6 +73,7 @@ type observation struct {
 	rpc        *rpcMessage
 	context    *execution.ClaudeContext
 	compact    *compactObservation
+	limits     []agents.SubscriptionWindow
 	turn       *turnObservation
 	background *backgroundObservation
 	usage      *usageObservation
@@ -235,11 +239,16 @@ const eventLargeTextLimit = 256 << 10
 
 // largeEventText bounds text stored in a single newly exposed output field.
 func largeEventText(text string) (string, bool) {
-	if len(text) <= eventLargeTextLimit {
+	return cutText(text, eventLargeTextLimit)
+}
+
+// cutText cuts text to limit bytes at the start of a character.
+func cutText(text string, limit int) (string, bool) {
+	if len(text) <= limit {
 		return text, false
 	}
-	cut := eventLargeTextLimit
-	for !utf8.RuneStart(text[cut]) {
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--
 	}
 	return text[:cut], true

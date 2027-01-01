@@ -76,16 +76,21 @@ func partnerPostHeader(address, status string) string {
 
 const partnerReasonLimit = 96
 
-func (s *eventSender) updatePartnerDelivery(ctx context.Context, event conversation.Event) eventResult {
-	if s.partnerPosts == nil {
-		return nil
+func (s *eventSender) partnerPostForOutcome(event conversation.Event) (partnerPost, bool) {
+	if s.partnerPosts != nil {
+		if value, ok := s.partnerPosts.posts.Load(eventText(event, "message_id")); ok {
+			return value.(partnerPost), true
+		}
 	}
-	messageID := eventText(event, "message_id")
-	value, ok := s.partnerPosts.posts.Load(messageID)
+	return partnerPost{}, false
+}
+
+func (s *eventSender) updatePartnerDelivery(ctx context.Context, event conversation.Event, editOnly bool) eventResult {
+	entry, ok := s.partnerPostForOutcome(event)
 	if !ok {
 		return nil
 	}
-	entry := value.(partnerPost)
+	messageID := eventText(event, "message_id")
 	var status string
 	switch event.Type {
 	case conversation.EventMessageDelivered:
@@ -95,7 +100,7 @@ func (s *eventSender) updatePartnerDelivery(ctx context.Context, event conversat
 		}
 	case conversation.EventMessageDropped:
 		status = "not delivered"
-		if reason := deliveryReason(event); reason != "" {
+		if reason := deliveryReason(event); !editOnly && reason != "" {
 			status += ": " + reason
 		}
 	case conversation.EventMessageUnknown:
@@ -105,6 +110,10 @@ func (s *eventSender) updatePartnerDelivery(ctx context.Context, event conversat
 	}
 	inline := cutCardText(status, s.postLimit-utf8.RuneCountInString(partnerPostHeader(entry.address, "")+entry.body))
 	p := post{Message: partnerPostHeader(entry.address, inline) + entry.body, Props: entry.post.Props}
+	if editOnly {
+		s.partnerPosts.posts.Delete(messageID)
+		return eventResult{s.editVisiblePostOnce(ctx, entry.post.ID, p)}
+	}
 	result := s.editReplayPost(ctx, entry.post.ID, p, func(ctx context.Context, update post) error {
 		return s.worker.client.editPost(ctx, entry.post.ID, update.Message, update.Props)
 	})

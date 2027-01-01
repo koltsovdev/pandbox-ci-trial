@@ -28,8 +28,10 @@ type pairServiceFixture struct {
 	createErr error
 	getErr    error
 	created   conversation.CreateRequest
-	settings  conversation.Settings
 	released  atomic.Int32
+	// reads are the places MarkRead got; readErr fails it.
+	reads   []uint64
+	readErr error
 	// message commands: the requests seen, and the answer each gets.
 	sends      []conversation.SendRequest
 	edits      []string
@@ -47,16 +49,18 @@ type pairServiceFixture struct {
 	messengerResult   conversation.MessengerChangeResult
 	messengerErr      error
 	// recent answers RecentConfigurations for recentOwner, recentErr fails it.
-	recent      []conversation.RecentConfiguration
-	recentOwner string
-	recentErr   error
+	recent           []conversation.RecentConfiguration
+	recentOwner      string
+	recentErr        error
+	recentModels     []session.RecentAgentModel
+	recentModelOwner string
 }
 
 func newPairServiceFixture() *pairServiceFixture {
 	return &pairServiceFixture{pair: conversation.Conversation{ID: "p1", OwnerID: "owner", Status: conversation.StatusActive, Participants: []conversation.Participant{
 		{Role: conversation.Primary, Spec: conversation.AgentSpec{Kind: "claude", Model: "claude-opus-5-5", Effort: "high"}, State: conversation.AgentReady},
 		{Role: conversation.Peer, Spec: conversation.AgentSpec{Kind: "codex", Model: "gpt-6.1-sol", Effort: "high"}, State: conversation.AgentReady},
-	}}, wake: make(chan struct{}), settings: conversation.DefaultSettings()}
+	}}, wake: make(chan struct{})}
 }
 
 func (f *pairServiceFixture) Create(_ context.Context, request conversation.CreateRequest) (conversation.Conversation, error) {
@@ -138,19 +142,9 @@ func (f *pairServiceFixture) RecentConfigurations(_ context.Context, owner strin
 	f.recentOwner = owner
 	return f.recent, f.recentErr
 }
-func (f *pairServiceFixture) Settings(context.Context, string) (conversation.Settings, error) {
-	return f.settings, nil
-}
-func (f *pairServiceFixture) SaveSettings(_ context.Context, _ string, value conversation.Settings, expected int64) (conversation.Settings, error) {
-	if !value.Valid() {
-		return conversation.Settings{}, conversation.ErrInvalidInput
-	}
-	if expected != f.settings.Revision {
-		return conversation.Settings{}, conversation.ErrSettingsConflict
-	}
-	value.Revision = expected + 1
-	f.settings = value
-	return value, nil
+func (f *pairServiceFixture) RecentAgentModels(_ context.Context, owner string) ([]session.RecentAgentModel, error) {
+	f.recentModelOwner = owner
+	return f.recentModels, nil
 }
 
 // publish appends an event and wakes waiting streams, like conversation.Service.
@@ -224,7 +218,7 @@ func TestConversationEventsStreamResumesWakesAndEnds(t *testing.T) {
 		done := make(chan struct{})
 		go func() { defer close(done); mux.ServeHTTP(w, r) }()
 		synctest.Wait()
-		fixture.publish(conversation.Event{Seq: 4, Type: conversation.EventMessage, Role: conversation.Primary, Data: map[string]any{"from": "primary", "to": "peer", "text": "Сообщение"}}, false)
+		fixture.publish(conversation.Event{Seq: 4, Type: conversation.EventMessage, Role: conversation.Primary, Data: map[string]any{"from": "primary", "to": "peer", "text": "Message ø"}}, false)
 		synctest.Wait()
 		time.Sleep(4 * time.Second)
 		fixture.publish(conversation.Event{Seq: 5, Type: conversation.EventConversationStatus, Data: map[string]any{"status": "stopped"}}, true)
@@ -245,7 +239,7 @@ func TestConversationEventsStreamResumesWakesAndEnds(t *testing.T) {
 			Data map[string]any `json:"data"`
 		}
 		line := body[strings.Index(body, "id: 4\nevent: conversation\ndata: ")+len("id: 4\nevent: conversation\ndata: "):]
-		if err := json.Unmarshal([]byte(line[:strings.Index(line, "\n")]), &frame); err != nil || frame.Seq != 4 || frame.Data["text"] != "Сообщение" {
+		if err := json.Unmarshal([]byte(line[:strings.Index(line, "\n")]), &frame); err != nil || frame.Seq != 4 || frame.Data["text"] != "Message ø" {
 			t.Fatalf("frame = %+v %v", frame, err)
 		}
 	})
@@ -322,50 +316,6 @@ func TestConversationEventsBacklogStopsWhenTokenIsRevoked(t *testing.T) {
 			t.Fatalf("a revoked stream kept replaying %d frames", strings.Count(body, "event: conversation"))
 		}
 	})
-}
-
-func TestPairSettingsAreBrowserOwnerOnly(t *testing.T) {
-	now := time.Now().UTC()
-	factorAt := now.Add(-time.Minute)
-	store := &tokenActionStore{owner: auth.Owner{ID: auth.OwnerID, Username: "alice", SetupState: auth.SetupActive, SessionVersion: 1, Revision: 1, MFA: &auth.ActiveMFA{Generation: 1}}, session: auth.WebSession{ID: "browser", OwnerID: auth.OwnerID, TokenHash: tokenTestHash("web-session", "browser-secret"), SessionVersion: 1, FactorGeneration: 1, FullLoginAt: factorAt, PasswordVerifiedAt: factorAt, MFAVerifiedAt: &factorAt, ExpiresAt: now.Add(time.Hour)}}
-	service, err := auth.NewService(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture := newPairServiceFixture()
-	mux := http.NewServeMux()
-	conversationAPI{service: fixture, sessions: sessionAPI{auth: authAPI{service: service, publicOrigin: "https://pandbox.example"}}}.register(mux)
-	request := func(method, body, credential string, expected int) string {
-		t.Helper()
-		r := httptest.NewRequest(method, "/v1/settings/pair", strings.NewReader(body))
-		r.Header.Set("Origin", "https://pandbox.example")
-		r.Header.Set("Content-Type", "application/json")
-		if credential == "cookie" {
-			r.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "browser-secret"})
-		} else if credential != "" {
-			r.Header.Set("Authorization", credential)
-		}
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, r)
-		if w.Code != expected {
-			t.Fatalf("%s %s status=%d body=%s", method, body, w.Code, w.Body.String())
-		}
-		return w.Body.String()
-	}
-	request("GET", "", "", 401)
-	request("GET", "", "Bearer token", 403)
-	// There is no per-task message limit to read or set.
-	if body := request("GET", "", "cookie", 200); strings.Contains(body, "message_limit") || !strings.Contains(body, `"messages_per_minute":10`) || !strings.Contains(body, `"max_message_chars":{"min":100,"max":24000}`) {
-		t.Fatalf("settings = %s", body)
-	}
-	valid := `{"expected_revision":0,"idle_seconds":0,"max_message_chars":5000,"queue_limit":10,"messages_per_minute":6}`
-	request("PUT", strings.Replace(valid, `"idle_seconds":0`, `"idle_seconds":86401`, 1), "cookie", 400)
-	request("PUT", strings.Replace(valid, `"idle_seconds":0`, `"idle_minutes":30`, 1), "cookie", 400)
-	request("PUT", valid, "Bearer token", 400)
-	if body := request("PUT", valid, "cookie", 200); !strings.Contains(body, `"revision":1`) || fixture.settings.IdleSeconds != 0 || !strings.Contains(body, `"idle_seconds":{"min":0,"max":86400}`) {
-		t.Fatalf("save = %s", body)
-	}
-	request("PUT", valid, "cookie", 409)
 }
 
 // The stream publishes every step of a delivery as it is stored, an unknown
