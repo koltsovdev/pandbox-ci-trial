@@ -12,12 +12,16 @@ import (
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 const DefaultExecutionOutputStorageLimit int64 = 1 << 30
 const OutputAllocationUnit int64 = 4 << 20
 const OutputSegmentCharge int64 = (256 << 10) + (16 << 10)
 const outputJournalCharge int64 = 16 << 10
+
+// minimumOutputGrant admits an execution: its journal and one segment.
+const minimumOutputGrant = OutputSegmentCharge + outputJournalCharge
 const MinimumExecutionOutputStorageLimit int64 = OutputAllocationUnit
 const MaximumExecutionOutputStorageLimit int64 = (1 << 53) - 1
 
@@ -94,7 +98,12 @@ type OutputBudget struct {
 	runtime    appRuntime.AgentRuntime
 	initial    int64
 	scanAfter  map[string]string
+	applied    func(ownerID string)
 }
+
+// OnApplied sets who is told that a limit saved before is applied, or why it
+// is not. Set it before the first reconciliation.
+func (b *OutputBudget) OnApplied(applied func(ownerID string)) { b.applied = applied }
 
 func (m *Manager) OutputBudget(repository OutputPolicyRepository, sessions OutputSandboxSource, runtime appRuntime.AgentRuntime, initial int64) (*OutputBudget, error) {
 	if err := ValidateOutputStorageLimit(initial); err != nil {
@@ -179,7 +188,9 @@ func (b *OutputBudget) View(ctx context.Context, owner string) (OutputPolicy, er
 	defer b.unlock()
 	return b.load(ctx, owner)
 }
-func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit int64) (OutputPolicy, error) {
+
+// Update asks mayWrite right before the write, and returns its error as it is.
+func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit int64, mayWrite func(context.Context) error) (OutputPolicy, error) {
 	if err := ValidateOutputStorageLimit(limit); err != nil {
 		return OutputPolicy{}, err
 	}
@@ -193,6 +204,9 @@ func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit
 	}
 	if p.Revision != revision {
 		return p, ErrOutputPolicyConflict
+	}
+	if err := mayWrite(ctx); err != nil {
+		return p, err
 	}
 	p.Revision++
 	p.Requested = limit
@@ -415,7 +429,7 @@ func (b *OutputBudget) reconcile(ctx context.Context, p *OutputPolicy, target st
 	for _, id := range ids {
 		if target != "" && id != target {
 			u, known := usage[target]
-			if !known || p.Grants[target].Bytes-u.Retained >= OutputSegmentCharge+outputJournalCharge || p.Requested-charged(*p) >= OutputSegmentCharge {
+			if !known || p.Grants[target].Bytes-u.Retained >= minimumOutputGrant || p.Requested-charged(*p) >= smallestOutputGrowth(p.Grants[target].Bytes) {
 				break
 			}
 		}
@@ -495,7 +509,13 @@ func (b *OutputBudget) reconcile(ctx context.Context, p *OutputPolicy, target st
 		u, ok := usage[target]
 		if ok && (g.Bytes == 0 || g.Bytes-u.Retained < OutputAllocationUnit/2) {
 			available := max(int64(0), p.Requested-charged(*p))
-			if available < OutputSegmentCharge && g.Bytes-u.Retained < OutputSegmentCharge+outputJournalCharge {
+			wanted := smallestOutputGrowth(g.Bytes)
+			if g.Bytes < minimumOutputGrant {
+				if err := b.releaseFor(ctx, p, usage, target, wanted); err != nil {
+					blocked = err
+				}
+				available = max(int64(0), p.Requested-charged(*p))
+			} else if available < wanted && g.Bytes-u.Retained < minimumOutputGrant {
 				victim := oldestOutputGrant(usage, p.Grants, target)
 				if u.Oldest > 0 && (victim == "" || (usage[victim].Oldest > 0 && u.Oldest <= usage[victim].Oldest)) {
 					if err := b.allocate(ctx, p, target, g.Bytes, u); err != nil {
@@ -514,13 +534,13 @@ func (b *OutputBudget) reconcile(ctx context.Context, p *OutputPolicy, target st
 				}
 			}
 			growth := min(OutputAllocationUnit, available)
-			if growth >= OutputSegmentCharge {
+			if growth >= wanted {
 				if err := b.allocate(ctx, p, target, g.Bytes+growth); err != nil {
 					blocked = err
 				}
 			}
 		}
-		if p.Grants[target].Bytes < OutputSegmentCharge+outputJournalCharge && blocked == nil {
+		if p.Grants[target].Bytes < minimumOutputGrant && blocked == nil {
 			blocked = errors.New("output allocation unavailable")
 		}
 	}
@@ -540,18 +560,96 @@ func (b *OutputBudget) reconcile(ctx context.Context, p *OutputPolicy, target st
 		p.Status = "blocked"
 		p.Reason = blockedReason
 	}
-	if err := b.save(ctx, p); err != nil {
+	changed := p.Status != previousStatus || p.Reason != previousReason || p.Effective != previousEffective
+	err := b.save(ctx, p)
+	if changed && b.applied != nil && writeoutcome.MayHaveSaved(err) {
+		b.applied(p.OwnerID)
+	}
+	if err != nil {
 		return err
 	}
-	if b.logger != nil && (p.Status != previousStatus || p.Reason != previousReason || p.Effective != previousEffective) {
+	if b.logger != nil && changed {
 		b.logger.InfoContext(ctx, "execution_output_policy_application", "owner_id", p.OwnerID, "policy_revision", p.Revision, "requested_bytes", p.Requested, "effective_bytes", p.Effective, "retained_bytes", p.Retained, "status", p.Status, "reason_code", p.Reason)
 	}
-	_, targetKnown := usage[target]
-	if target != "" && (!targetKnown || p.Grants[target].Bytes < OutputSegmentCharge+outputJournalCharge) {
-		return fmt.Errorf("execution output allocation unavailable: %w", blocked)
+	if target == "" {
+		return nil
 	}
-	return nil
+	_, known := usage[target]
+	g := p.Grants[target]
+	switch {
+	case known && g.Bytes >= minimumOutputGrant:
+		return nil
+	case known && g.Pending == nil:
+		return refuseOutput(ctx, outputSpaceUnavailable, blocked)
+	default:
+		return refuseOutput(ctx, outputStateUnread, blocked)
+	}
 }
+
+// smallestOutputGrowth is the least worth adding to a grant of this size. A
+// grant below the minimum admits nothing, so less than the rest of it would
+// only take the space from others.
+func smallestOutputGrowth(bytes int64) int64 {
+	if bytes < minimumOutputGrant {
+		return minimumOutputGrant - bytes
+	}
+	return OutputSegmentCharge
+}
+
+// releaseFor frees wanted bytes of the limit for target. A step takes at most
+// one segment from one donor, the unused part of its grant before any output;
+// then the donor is read again and the next one is chosen anew. So a donor that
+// writes meanwhile loses one segment at most. A donor that fails is left alone
+// until the next pass.
+func (b *OutputBudget) releaseFor(ctx context.Context, p *OutputPolicy, usage map[string]OutputUsage, target string, wanted int64) error {
+	var failed error
+	for p.Requested-charged(*p) < wanted {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		donor := nextOutputDonor(usage, p.Grants, target, wanted-(p.Requested-charged(*p)))
+		if donor == "" {
+			break
+		}
+		u, held := usage[donor], p.Grants[donor].Bytes
+		var err error
+		if u.Retained < held {
+			err = b.allocate(ctx, p, donor, max(u.Retained, held-OutputSegmentCharge))
+		} else {
+			err = b.allocate(ctx, p, donor, max(u.Minimum, held-OutputSegmentCharge), u)
+		}
+		if err == nil {
+			u, err = b.inspect(ctx, p, donor)
+		}
+		if err != nil {
+			failed = err
+			delete(usage, donor)
+			continue
+		}
+		usage[donor] = u
+	}
+	return failed
+}
+
+// nextOutputDonor is the sandbox with the most unused space, which costs no
+// output, and otherwise the one with the oldest output. Less than half a
+// segment is looked for only when it is all that is missing: many such steps
+// would only delay the execution.
+func nextOutputDonor(usage map[string]OutputUsage, grants map[string]OutputGrant, exclude string, missing int64) string {
+	best, most := "", min(OutputSegmentCharge/2, missing)
+	for id, u := range usage {
+		unused := grants[id].Bytes - u.Retained
+		if id == exclude || unused < most || (unused == most && best != "" && id > best) {
+			continue
+		}
+		best, most = id, unused
+	}
+	if best != "" {
+		return best
+	}
+	return oldestOutputGrant(usage, grants, exclude)
+}
+
 func oldestOutputGrant(usage map[string]OutputUsage, grants map[string]OutputGrant, exclude string) string {
 	best := ""
 	for id, u := range usage {

@@ -18,9 +18,20 @@ export function mergeSessionProjection(existing: Session | undefined, incoming: 
     incoming = { ...incoming, session_integration: existing.session_integration };
   }
   if (incoming.conversation_activity === undefined && existing.conversation_activity !== undefined) {
-    incoming = { ...incoming, conversation_activity: existing.conversation_activity, execution_observation: existing.execution_observation };
+    incoming = {
+      ...incoming, service_controlled: existing.service_controlled,
+      asks_questions: existing.asks_questions, open_questions: existing.open_questions, unread: existing.unread,
+      conversation_activity: existing.conversation_activity, execution_observation: existing.execution_observation,
+    };
   }
-  if ((incoming.agent_selection_revision ?? 0) < (existing.agent_selection_revision ?? 0)) return {...incoming, agent_selection: existing.agent_selection, agent_selection_revision: existing.agent_selection_revision};
+  if ((incoming.agent_selection_revision ?? 0) < (existing.agent_selection_revision ?? 0)) {
+    return {
+      ...incoming,
+      agent_selection: existing.agent_selection,
+      agent_selection_revision: existing.agent_selection_revision,
+      display_title: incoming.title === existing.title ? existing.display_title : incoming.display_title,
+    };
+  }
   return incoming;
 }
 
@@ -36,6 +47,7 @@ export function mergeSessionMetadata(existing: Session, saved: Session): Session
     recap_setting_revision: saved.recap_setting_revision,
     recap_enabled: saved.recap_enabled,
     title: useSavedView ? saved.title : existing.title,
+    display_title: useSavedView ? saved.display_title : existing.display_title,
     recap: useSavedView ? saved.recap : existing.recap,
   };
 }

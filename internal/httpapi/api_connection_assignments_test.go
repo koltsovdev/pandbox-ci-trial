@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/auth"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 type bulkAssignmentFixture struct {
@@ -23,6 +26,7 @@ type bulkAssignmentFixture struct {
 	conflict bool
 	added    string
 	fail     string
+	failure  error
 }
 
 func (s *bulkAssignmentFixture) ListEnvironmentProfiles(context.Context, string) ([]environment.Profile, error) {
@@ -43,7 +47,7 @@ func (s *bulkAssignmentFixture) UpdateProfileAPIConnectionsCAS(_ context.Context
 			continue
 		}
 		if id == s.fail {
-			return environment.Profile{}, errors.New("unavailable")
+			return environment.Profile{}, cmp.Or(s.failure, errors.New("unavailable"))
 		}
 		if s.conflict {
 			s.conflict = false
@@ -68,6 +72,7 @@ func bulkAPI(t *testing.T) (apiConnectionAPI, *bulkAssignmentFixture) {
 	service := apiconnections.NewService(store, cipher, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	return apiConnectionAPI{service: service, profiles: store}, store
 }
+func browserMayWrite(context.Context) error                   { return nil }
 func connectionID(ch string) string                           { return "api-" + strings.Repeat(ch, 32) }
 func profileChoice(id string, selected bool) profileSelection { return profileSelection{id, &selected} }
 func TestConnectionBulkAssignmentsRetryPreservesOtherIDsAndPrunesDeleted(t *testing.T) {
@@ -86,7 +91,7 @@ func TestConnectionBulkAssignmentsRetryPreservesOtherIDsAndPrunesDeleted(t *test
 	store.added = concurrent
 	// A profile created after preflight receives no implicit assignment.
 	store.profiles = append(store.profiles, environment.Profile{ID: "later", Name: "Later"})
-	if err := api.applyAssignments(t.Context(), "owner", id, plan); err != nil {
+	if err := api.applyAssignments(t.Context(), "owner", id, plan, browserMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(store.profiles[0].APIConnectionIDs, []string{other, concurrent, id}) || len(store.profiles[1].APIConnectionIDs) != 0 || len(store.profiles[2].APIConnectionIDs) != 0 {
@@ -134,7 +139,7 @@ func TestConnectionBulkPartialFailureNamesProfileAndInvalidates(t *testing.T) {
 	store.fail = "two"
 	invalidated := false
 	api.invalidate = func(string) { invalidated = true }
-	err = api.applyAssignments(t.Context(), "owner", id, plan)
+	err = api.applyAssignments(t.Context(), "owner", id, plan, browserMayWrite)
 	if err == nil || !strings.Contains(err.Error(), `"Two"`) || !invalidated || store.assignments != 1 {
 		t.Fatal("partial failure was hidden", err)
 	}
@@ -152,7 +157,7 @@ func TestConnectionUnchangedMembershipPreservesOrderAndRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.applyAssignments(t.Context(), "owner", id, plan); err != nil {
+	if err := a.applyAssignments(t.Context(), "owner", id, plan, browserMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if store.assignments != 0 || store.listReads != 1 || store.profiles[0].APIConnectionsRevision != 3 || store.profiles[1].APIConnectionsRevision != 4 || !slices.Equal(store.profiles[0].APIConnectionIDs, []string{id, other}) {
@@ -173,7 +178,7 @@ func TestConnectionMembershipChangesLeaveUnmentionedProfilesAlone(t *testing.T) 
 	// Another tab assigns the unmentioned profile after the editor snapshot.
 	store.profiles[0].APIConnectionIDs = []string{id}
 	store.profiles[0].APIConnectionsRevision = 4
-	if err := a.applyAssignments(t.Context(), "owner", id, plan); err != nil {
+	if err := a.applyAssignments(t.Context(), "owner", id, plan, browserMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if store.assignments != 1 || store.profiles[0].APIConnectionsRevision != 4 || !slices.Equal(store.profiles[0].APIConnectionIDs, []string{id}) || !slices.Equal(store.profiles[1].APIConnectionIDs, []string{id}) {
@@ -193,7 +198,7 @@ func TestConnectionRetryPreservesNewlyCreatedConcurrentConnection(t *testing.T) 
 	}
 	store.records[concurrent] = apiconnections.Connection{ID: concurrent}
 	store.conflict, store.added = true, concurrent
-	if err := a.applyAssignments(t.Context(), "owner", id, plan); err != nil {
+	if err := a.applyAssignments(t.Context(), "owner", id, plan, browserMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if store.listReads != 1 || !slices.Equal(store.profiles[0].APIConnectionIDs, []string{concurrent, id}) {
@@ -271,5 +276,36 @@ func TestConnectionMembershipChangeWireContract(t *testing.T) {
 				t.Fatal("invalid request wrote settings")
 			}
 		})
+	}
+}
+
+// An assignment whose result is unknown asks every page to read again; a
+// refused one does not.
+func TestConnectionAssignmentTellsOfAnUnconfirmedWrite(t *testing.T) {
+	api, store := bulkAPI(t)
+	id := connectionID("1")
+	store.records[id] = apiconnections.Connection{ID: id}
+	store.profiles = []environment.Profile{{ID: "custom", Name: "Custom"}}
+	told := 0
+	api.invalidate = func(string) { told++ }
+	store.fail = "custom"
+	for name, test := range map[string]struct {
+		err    error
+		status int
+		told   int
+	}{
+		"unconfirmed": {&writeoutcome.UnconfirmedError{Err: errors.New("the answer never came")}, http.StatusServiceUnavailable, 1},
+		"conflict":    {environment.ErrProfileConflict, http.StatusConflict, 0},
+		"failed":      {errors.New("unavailable"), http.StatusServiceUnavailable, 0},
+	} {
+		told, store.failure = 0, test.err
+		request := httptest.NewRequest(http.MethodPut, "/api/v1/environment-profiles/custom/api-connections", strings.NewReader(`{"expected_revision":0,"api_connection_ids":["`+id+`"]}`))
+		request.SetPathValue("id", "custom")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		api.assign(response, request, auth.Principal{Owner: auth.Owner{ID: auth.OwnerID}})
+		if response.Code != test.status || told != test.told {
+			t.Errorf("%s = %d %s, told %d times", name, response.Code, response.Body.String(), told)
+		}
 	}
 }

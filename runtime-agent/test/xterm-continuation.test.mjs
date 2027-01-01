@@ -107,7 +107,7 @@ test('patched xterm continuation preserves margins, modes, buffers, unicode and 
   const scenarios = [
     ['scroll margins and origin mode', '\x1b[5;15r\x1b[?6h\x1b[3;4H\x1b7\x1b[1;1H', '\x1b8Z'],
     ['alternate buffer and insert mode', 'NORMAL\x1b[?1049hALT\x1b[4h\x1b[H', 'Z'],
-    ['unicode cells', 'Привет 👩‍💻 e\u0301\r\n', '世界 🌍\r\n'],
+    ['unicode cells', 'øøøøøø 👩‍💻 e\u0301\r\n', '界界 🌍\r\n'],
   ];
   for (const [name, prefix, tail] of scenarios) await t.test(name, async () => {
     const { authority, replica } = await continued(prefix, tail);

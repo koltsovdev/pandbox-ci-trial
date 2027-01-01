@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	mr "github.com/koltsovdev/pandbox/internal/mergerequest"
 )
 
 type fixedToken string
@@ -144,5 +148,107 @@ func TestTokenNeverAppearsInErrors(t *testing.T) {
 	_, err := client.ValidateToken(context.Background(), "ghp_secretvalue")
 	if err == nil || strings.Contains(err.Error(), "secretvalue") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTokenLoginNamesTheAccountOfTheGivenToken(t *testing.T) {
+	var authorization string
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
+		userHandler(nil)(w, r)
+	})
+	if login, err := client.TokenLogin(context.Background(), "ghp_materialized"); err != nil || login != "octo" || authorization != "Bearer ghp_materialized" {
+		t.Fatalf("login = %q, %v (authorization %q)", login, err, authorization)
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_materialized"); err == nil {
+		t.Fatal("a response without a login was accepted")
+	}
+	client = testClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+	if _, err := client.TokenLogin(context.Background(), "ghp_revoked"); !errors.Is(err, ErrAuthorizationRejected) {
+		t.Fatalf("revoked token err = %v", err)
+	}
+}
+
+func TestRepositoryListIgnoresPullRequestPauses(t *testing.T) {
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/repos" {
+			_, _ = w.Write([]byte(`[{"id":7}]`))
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	if err := client.Close(t.Context(), "owner", pullRef); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+	if _, err := client.graphQL(t.Context(), "token", graphQuery{}); !errors.Is(err, ErrRateLimited) {
+		t.Fatal(err)
+	}
+	repos, _, err := client.ListRepositories(t.Context(), "owner", 1)
+	if err != nil || len(repos) != 1 || repos[0].ID != 7 {
+		t.Fatal(repos, err)
+	}
+}
+
+func TestReadRetriesAfterGatewayErrorAndBrokenBody(t *testing.T) {
+	var calls atomic.Int32
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusBadGateway)
+		case 2:
+			w.Header().Set("Content-Length", "50")
+			_, _ = w.Write([]byte(`{"login":`))
+		default:
+			userHandler(nil)(w, r)
+		}
+	})
+	login, err := client.TokenLogin(t.Context(), "secret")
+	if err != nil || login != "octo" || calls.Load() != 3 {
+		t.Fatalf("login=%q calls=%d err=%v", login, calls.Load(), err)
+	}
+}
+
+func TestGraphQLReadRetriesButUpdateRefsDoesNot(t *testing.T) {
+	var reads, writes atomic.Int32
+	client := pullClient(t, func(w http.ResponseWriter, r *http.Request, body string) {
+		if strings.Contains(body, "updateRefs") {
+			writes.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if !strings.Contains(body, "pullRequest(") || strings.Contains(body, "readOnly") {
+			t.Errorf("unexpected request: %s", body)
+		}
+		if reads.Add(1) == 1 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		_, _ = w.Write([]byte(`{"errors":[{"type":"NOT_FOUND","path":["q0"]}]}`))
+	})
+	answers, err := client.ReadMergeRequests(t.Context(), "owner", []mr.MergeRequestQuery{{MergeRequestRef: pullRef}})
+	if err != nil || len(answers) != 1 || answers[0].Err != nil || reads.Load() != 2 {
+		t.Fatalf("reads=%d answers=%+v err=%v", reads.Load(), answers, err)
+	}
+	if err := client.deleteHead(t.Context(), "ghp_owner", "R_api", "topic", "head"); err == nil || writes.Load() != 1 {
+		t.Fatalf("writes=%d err=%v", writes.Load(), err)
+	}
+}
+
+func TestGraphQLRetryRespectsConcurrentPause(t *testing.T) {
+	now := time.Now()
+	var calls atomic.Int32
+	pause := make(chan *ratePause, 1)
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			(<-pause).set(now, http.Header{"Retry-After": {"10"}})
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	pause <- &client.graphPause
+	client.now = func() time.Time { return now }
+	_, err := client.ReadMergeRequests(t.Context(), "owner", []mr.MergeRequestQuery{{MergeRequestRef: pullRef}})
+	if !errors.Is(err, ErrRateLimited) || calls.Load() != 1 || client.graphPause.active(now.Add(10*time.Second)) {
+		t.Fatalf("calls=%d err=%v", calls.Load(), err)
 	}
 }

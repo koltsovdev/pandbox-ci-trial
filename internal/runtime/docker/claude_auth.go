@@ -43,8 +43,10 @@ func (r *Runtime) ensureClaudeAuthVolume(ctx context.Context, owner string) erro
 // generation contains no token but retains its revision, fencing delayed writes.
 const claudePublishScript = `
 const fs = require('node:fs');
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-if (!Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.token !== 'string' || input.token.length > 16384 || !input.settings || typeof input.settings !== 'object') process.exit(2);
+// A parse error would print the input, and with it the token.
+let input;
+try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { process.exit(2); }
+if (!input || !Number.isSafeInteger(input.revision) || input.revision < 1 || typeof input.token !== 'string' || input.token.length > 16384 || !input.settings || typeof input.settings !== 'object') process.exit(2);
 const root='/projection';
 fs.chmodSync(root+'/.lock',0o644);
 function currentDirectory() {

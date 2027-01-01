@@ -1,0 +1,22 @@
+{
+  "set": "space",
+  "revision": 1,
+  "sets": [
+    {
+      "key": "space",
+      "label": "Space",
+      "examples": [
+        "Orion",
+        "Vega"
+      ]
+    },
+    {
+      "key": "cities",
+      "label": "Cities",
+      "examples": [
+        "Oslo",
+        "Lima"
+      ]
+    }
+  ]
+}

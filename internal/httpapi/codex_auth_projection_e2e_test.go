@@ -155,6 +155,7 @@ func TestProductionCodexOwnerRotatesReadOnlyProjectionAcrossTwoSandboxes(t *test
 	if status := checkCodexAuthOwner(t, ctx, ownerBridge); status.State != "connected" {
 		t.Fatalf("initial owner status = %+v provider=%+v", status, provider.state(t, ctx))
 	}
+	t.Run("limits_poll", func(t *testing.T) { runCodexLimitsPollE2E(t, ctx, runtime, owner, provider) })
 
 	consumers := make([]appRuntime.Sandbox, 0, 2)
 	for index := range 2 {
@@ -265,6 +266,66 @@ wait "$launcher_pid"`
 		runSavedCodexOwnerRecoveryE2E(t, ctx, store, runtime, owner, consumers, provider, baseImage, codexImage, installationID)
 	})
 
+}
+
+// runCodexLimitsPollE2E runs the command of the limits poll as the Manager does:
+// a bare docker exec into the login container.
+func runCodexLimitsPollE2E(t *testing.T, ctx context.Context, runtime *dockerRuntime.Runtime, owner appRuntime.Sandbox, provider *codexAuthProviderFixture) {
+	shell := func(script string) string {
+		t.Helper()
+		result, err := appRuntime.RunManaged(ctx, runtime, owner, appRuntime.RunRequest{
+			ContainerID: owner.ContainerID, Argv: []string{"/bin/sh", "-ceu", script}, WorkingDir: "/home/sandbox", Timeout: 10 * time.Second,
+		})
+		if err != nil || result.ExitCode != 0 {
+			t.Fatalf("inspect the login container: result=%+v err=%v", result, err)
+		}
+		return strings.TrimSpace(string(result.Stdout))
+	}
+	request := func(providerURL string) appRuntime.RunRequest {
+		t.Helper()
+		request, err := integrations.CodexLimitsRequest("e2e-owner-generation", owner.RuntimeIncarnation, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Argv = append(request.Argv, "-c", fmt.Sprintf("chatgpt_base_url=%q", providerURL))
+		request.Environment = append(request.Environment, "NO_PROXY="+provider.host, "no_proxy="+provider.host,
+			"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy=")
+		return request
+	}
+	const homes = "find /tmp -maxdepth 1 -name 'pandbox-codex-limits-*'"
+	const login = "cd /home/sandbox/.codex-owner && sha256sum auth.json /var/lib/pandbox-auth-projection/auth.json"
+	before := shell(login)
+
+	// The outer timeout kills everything the command has started.
+	silent := request(provider.url + "/silent")
+	silent.Argv[2] = "4s" // before the script gives up on its own
+	result, err := runtime.RunReadOnly(ctx, owner, silent)
+	if err != nil || result.ExitCode != 137 {
+		t.Fatalf("a silent provider: result=%+v err=%v", result, err)
+	}
+	if left := shell(homes); left == "" {
+		t.Fatal("the command was killed before Codex started")
+	}
+	if left := shell("sleep 1; grep -lsa '/[s]ilent' /proc/[0-9]*/cmdline || true"); left != "" {
+		t.Fatalf("processes outlived the timeout: %s", left)
+	}
+
+	measured := time.Now()
+	result, err = runtime.RunReadOnly(ctx, owner, request(provider.url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage, err := integrations.ParseCodexLimits(result, measured)
+	if err != nil || usage.Plan != "pro" || len(usage.Windows) != 1 || usage.Windows[0].Scope != "" || usage.Windows[0].DurationMinutes != 60 ||
+		usage.Windows[0].UsedPercent != 0 || usage.Windows[0].ResetsAt.Unix() != 2000000000 {
+		t.Fatalf("usage=%+v err=%v stderr=%s", usage, err, result.Stderr)
+	}
+	if left := shell(homes); left != "" {
+		t.Fatalf("temporary homes are left: %s", left)
+	}
+	if after := shell(login); after != before {
+		t.Fatalf("the poll changed the login:\n%s\n%s", before, after)
+	}
 }
 
 func readCodexConsumerIdentity(t *testing.T, ctx context.Context, runtime *dockerRuntime.Runtime, sandbox appRuntime.Sandbox) string {
@@ -515,6 +576,7 @@ http.createServer(async(req,res)=>{const chunks=[];for await(const chunk of req)
  requests.push(req.url);
  const bearer=req.headers.authorization||'';
  if(req.url==='/oauth/token'){refreshCalls++;if(rejectAll)return reply(res,400,{error:'invalid_grant'});if(transient-->0)return reply(res,503,{error:'temporarily_unavailable'});const index=rejectAfterRefresh?3:(rejectCurrent?2:1);return reply(res,200,{access_token:access[index],id_token:access[index],refresh_token:'owner-refresh-'+index,token_type:'Bearer',expires_in:3600})}
+ if(req.url.startsWith('/silent/'))return;
  if(req.url.endsWith('/usage')){if(rejectAll||rejectAfterRefresh||(rejectOld&&bearer==='Bearer '+access[0])||(rejectCurrent&&bearer==='Bearer '+access[1]))return reply(res,401,{error:{message:'expired',type:'authentication_error'}});return reply(res,200,{account_id:'account',plan_type:'pro',rate_limit:{allowed:true,limit_reached:false,primary_window:{used_percent:0,limit_window_seconds:3600,reset_after_seconds:3600,reset_at:2000000000}},rate_limit_reset_credits:{available_count:0}})}
  if(req.url.endsWith('/rate-limit-reset-credits'))return reply(res,200,{credits:[],available_count:0,total_earned_count:0});
  if(req.url.endsWith('/responses')){const generation=access.findIndex(value=>bearer==='Bearer '+value);const marker=(body.match(/consumer-[01]/)||['unknown'])[0];(observed[marker]??=[]).push(generation);if(generation===0){while(!releaseOld)await new Promise(r=>setTimeout(r,10));return reply(res,401,{error:{message:'expired',type:'authentication_error',code:'invalid_api_key'}})}if(generation<1||rejectAll)return reply(res,401,{error:{message:'missing authorization'}});while(!releaseNew)await new Promise(r=>setTimeout(r,10));const message={id:'msg',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:'projection-ok',annotations:[]}]};const complete={id:'resp',object:'response',status:'completed',output:[message],usage:{input_tokens:1,output_tokens:1,total_tokens:2}};const events=[{type:'response.created',response:{id:'resp',status:'in_progress'}},{type:'response.output_item.added',output_index:0,item:{...message,status:'in_progress',content:[]}},{type:'response.output_text.delta',item_id:'msg',output_index:0,content_index:0,delta:'projection-ok'},{type:'response.output_item.done',output_index:0,item:message},{type:'response.completed',response:complete}];const stream=events.map(value=>'data: '+JSON.stringify(value)+'\n\n').join('');res.writeHead(200,{'content-type':'text/event-stream','content-length':Buffer.byteLength(stream)});return res.end(stream)}
@@ -724,10 +786,11 @@ func runSavedCodexOwnerRecoveryE2E(t *testing.T, ctx context.Context, store *mon
 	var service *integrations.Service
 	var workspace *workspaceDomain.Manager
 	var apiService atomic.Pointer[integrations.Service]
+	loginCatalog := seedMountedCodexE2E(t, ctx, installation, baseImage, codexImage)
 	start := func(generation int64) {
 		t.Helper()
 		var e error
-		service, e = integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, boundary, e2eLocalToolCatalog{Base: e2eLocalImage(t, ctx, baseImage), Bundle: e2eLocalImage(t, ctx, codexImage)}, slog.Default())
+		service, e = integrations.NewServiceWithCatalog(ctx, ctx, credentialService, e2eGitProvider{}, authService, boundary, loginCatalog, slog.Default())
 		if e != nil {
 			t.Fatal(e)
 		}

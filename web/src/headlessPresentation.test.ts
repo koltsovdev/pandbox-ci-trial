@@ -4,7 +4,7 @@ import {mergeSessionProjection} from './sessionProjection';
 import {apiSessionActivity} from './headlessPresentation';
 import type {Session} from './api';
 const now = Date.parse('2026-10-07T12:00:00Z');
-const sandbox:Session = {id:'headless',launch_mode:'headless',status:'ready',ready_for_work:true,runtime_reachable:true,active_executions:1,capabilities:[],created_at:'2026-10-07',view_revision:8,agent_selection_revision:3,agent_selection:{kind:'codex',model:'gpt-6-sol',effort:'high'}};
+const sandbox:Session = {id:'headless',display_title:'Sandbox',launch_mode:'headless',status:'ready',ready_for_work:true,runtime_reachable:true,active_executions:1,capabilities:[],created_at:'2026-10-07',view_revision:8,agent_selection_revision:3,agent_selection:{kind:'codex',model:'gpt-6-sol',effort:'high'}};
 it('preserves runtime freshness at disconnect without hiding other unavailable causes',()=>{
  const disconnectedAt={wall:now,monotonic:performance.now()};
  const source={connected:false,health:'healthy',observedAt:new Date(now).toISOString(),disconnectedAt};
@@ -28,8 +28,8 @@ it('expires headless activity without heartbeat extending runtime evidence',()=>
 });
 it('orders headless lifecycle and selection revisions without undoing deletion',()=>{
  expect(mergeSessionProjection(sandbox,{...sandbox,view_revision:7,active_executions:0})).toBe(sandbox);
- const current={...sandbox,view_revision:9,agent_selection_revision:2,agent_selection:{kind:'codex' as const,model:'old',effort:'low'}};
- expect(mergeSessionProjection(sandbox,current).agent_selection).toEqual(sandbox.agent_selection);
+ const current={...sandbox,view_revision:9,display_title:"Old label",agent_selection_revision:2,agent_selection:{kind:'codex' as const,model:'old',effort:'low'}};
+ expect(mergeSessionProjection(sandbox,current)).toMatchObject({agent_selection:sandbox.agent_selection,display_title:sandbox.display_title});
  expect(mergeSessionProjection({...sandbox,status:'deleting'},sandbox).status).toBe('deleting');
 });
 
@@ -67,6 +67,21 @@ it('shows the last confirmed activity and how long it has lasted',()=>{
  expect(observed({...tool,observation_state:'termination_unconfirmed'})).toBe('Termination unconfirmed');
  expect(observed({...tool,observation_state:'stopping'})).toBe('Stopping');
  expect(headlessPresentation({...sandbox,active_executions:0,execution_observation:tool},source,now,'UTC').label).toBe('Idle');
+});
+
+it('tells background work from a turn, after what matters more',()=>{
+ const source={connected:true,health:'healthy',observedAt:new Date(now).toISOString()};
+ const view=(conversation_activity:Session['conversation_activity'],more:Partial<Session>={})=>apiSessionActivity({...sandbox,active_executions:1,conversation_activity,...more},source,now,'UTC');
+ const background={kind:'background',label:'Background work',hint:'Background work'};
+ expect(view({working:true,background:true})).toMatchObject(background);
+ expect(view({working:false,background:true})).toMatchObject(background);
+ expect(view({working:true,uncertain:true})).toMatchObject({kind:'working',label:'Working',hint:'Activity uncertain'});
+ expect(view({working:false})).toMatchObject({kind:'idle',label:'Idle'});
+ const observation={observation_state:'stopping'};
+ expect(view({working:true,background:true},{execution_observation:observation})).toMatchObject({kind:'working',label:'Stopping'});
+ expect(view({working:true,background:true},{status:'failed'})).toMatchObject({kind:'error'});
+ expect(view({working:true,background:true},{status:'deleting'})).toMatchObject({label:'Closing'});
+ expect(apiSessionActivity({...sandbox,conversation_activity:{working:true,background:true}},{...source,connected:false},now,'UTC')).toMatchObject({...background,stale:true});
 });
 
 it('uses the three workspace activity cases and preserves an explicit clear',()=>{

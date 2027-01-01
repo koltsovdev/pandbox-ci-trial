@@ -42,11 +42,11 @@ func runAPIConnectionsDurableAtomicCASAndProfileMetadata(t *testing.T) {
 	service := apiconnections.NewService(store, cipher, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	token := "mongo-canary"
 	input := apiconnections.Input{Name: "Same name", BaseURL: "https://api.example/api/", Documentation: "full documentation", Token: &token}
-	first, err := service.Save(ctx, "", input)
+	first, err := service.Save(ctx, apiconnections.Browser(), "", input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := service.Save(ctx, "", input)
+	second, err := service.Save(ctx, apiconnections.Browser(), "", input)
 	if err != nil || first.ID == second.ID {
 		t.Fatal("non-unique ID", err)
 	}
@@ -90,7 +90,7 @@ func runAPIConnectionsDurableAtomicCASAndProfileMetadata(t *testing.T) {
 	for _, name := range []string{"A", "B"} {
 		wg.Go(func() {
 			value := name + "-token"
-			_, e := service.Save(ctx, first.ID, apiconnections.Input{Name: name, BaseURL: "https://api.example/" + name + "/", Documentation: name, Token: &value, ExpectedRevision: 1})
+			_, e := service.Save(ctx, apiconnections.Browser(), first.ID, apiconnections.Input{Name: name, BaseURL: "https://api.example/" + name + "/", Documentation: name, Token: &value, ExpectedRevision: 1})
 			results <- e
 		})
 	}
@@ -139,7 +139,7 @@ func runAPIConnectionsDurableAtomicCASAndProfileMetadata(t *testing.T) {
 		t.Fatal("legacy record did not load as connected", err)
 	}
 
-	disconnected, err := service.Disconnect(ctx, first.ID, current.Revision)
+	disconnected, err := service.Disconnect(ctx, apiconnections.Browser(), first.ID, current.Revision)
 	if err != nil || disconnected.State != apiconnections.Disconnected || disconnected.ID != current.ID ||
 		disconnected.Name != current.Name || disconnected.BaseURL != current.BaseURL || disconnected.Documentation != current.Documentation {
 		t.Fatalf("disconnection changed metadata or failed: %v", err)
@@ -170,14 +170,14 @@ func runAPIConnectionsDurableAtomicCASAndProfileMetadata(t *testing.T) {
 			t.Fatal("disconnect changed profile assignments", err)
 		}
 	}
-	restored, err := service.Save(ctx, first.ID, apiconnections.Input{
+	restored, err := service.Save(ctx, apiconnections.Browser(), first.ID, apiconnections.Input{
 		Name: disconnected.Name, BaseURL: disconnected.BaseURL, Documentation: disconnected.Documentation,
 		Token: new("replacement-mongo-canary"), ExpectedRevision: disconnected.Revision,
 	})
 	if err != nil || restored.ID != first.ID || restored.State != apiconnections.Connected {
 		t.Fatalf("reconnection did not restore the original ID: %v", err)
 	}
-	if err = service.Delete(ctx, first.ID, restored.Revision); err != nil {
+	if err = service.Delete(ctx, apiconnections.Browser(), first.ID, restored.Revision); err != nil {
 		t.Fatal(err)
 	}
 	descriptions, err = service.Describe(ctx, durable.APIConnectionIDs)
