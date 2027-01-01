@@ -164,3 +164,34 @@ func TestClaudeRestorePublisherCanReadTheSandboxOwnedToken(t *testing.T) {
 		}
 	}
 }
+
+// Node prints the input of a failed parse. A token whose transfer was cut must
+// not reach the helper's output, which outlives the container in its log.
+func TestClaudePublicationNeverPrintsACutToken(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node required")
+	}
+	const secret = "sk-ant-cut-secret"
+	whole, _ := json.Marshal(map[string]any{"revision": 1, "token": secret, "settings": appRuntime.DefaultClaudeContextSettings()})
+	for cut := range len(whole) {
+		// Every place around and inside the token, and a few others.
+		if cut%16 != 0 && !bytes.Contains(whole[:cut], []byte("sk-")) {
+			continue
+		}
+		cmd := exec.Command(node, "-e", claudePublishScript)
+		cmd.Stdin = bytes.NewReader(whole[:cut])
+		output, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 || len(output) != 0 {
+			t.Fatalf("cut at %d: %v, output %q", cut, err, output)
+		}
+	}
+	for _, input := range []string{"null", "[]", secret} {
+		cmd := exec.Command(node, "-e", claudePublishScript)
+		cmd.Stdin = strings.NewReader(input)
+		if output, err := cmd.CombinedOutput(); err == nil || len(output) != 0 {
+			t.Fatalf("%q: %v, output %q", input, err, output)
+		}
+	}
+}

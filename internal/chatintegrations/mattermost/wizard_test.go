@@ -653,7 +653,7 @@ func TestWizardOnlyRetriesAProvenPreWriteCreateFailure(t *testing.T) {
 			}
 			f.createError = errors.New("transport disconnected")
 			if safe {
-				f.createError = &session.CreateNotStartedError{Err: f.createError}
+				f.createError = &session.CreateNotStartedError{Err: &session.SandboxLimitError{Limit: session.MaxSandboxLimit}}
 			}
 			pressRoomButton(t, w, r, "Low")
 			if len(f.creates) != 1 {
@@ -666,7 +666,7 @@ func TestWizardOnlyRetriesAProvenPreWriteCreateFailure(t *testing.T) {
 				return
 			}
 			roomButton(t, w, r, "Low")
-			if groups := f.currentGroups(); len(groups) != 2 || !strings.Contains(groups[1].Text, "Nothing was created.") {
+			if groups := f.currentGroups(); len(groups) != 2 || !strings.Contains(groups[1].Text, "(the sandbox maximum of 100 is reached; delete a sandbox to create another)") || !strings.Contains(groups[1].Text, "Nothing was created.") {
 				t.Fatalf("the confirmed pre-write refusal lost the working step: %+v", groups)
 			}
 			pressRoomButton(t, w, r, "Retry")

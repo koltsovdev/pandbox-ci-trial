@@ -57,7 +57,7 @@ func (r *runner) startKey(role Role) string {
 // attempt's insert may still commit (resolveStart).
 func definiteRefusal(err error) bool {
 	return errors.Is(err, execution.ErrInvalidInput) || errors.Is(err, execution.ErrNotFound) ||
-		errors.Is(err, execution.ErrCapacity) || errors.Is(err, execution.ErrUnsupportedRuntime)
+		errors.Is(err, execution.ErrCapacity) || errors.Is(err, execution.ErrOutputNotAdmitted) || errors.Is(err, execution.ErrUnsupportedRuntime)
 }
 
 // finishHalfStart resolves a start whose outcome is not known: one the

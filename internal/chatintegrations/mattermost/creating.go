@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 )
@@ -114,6 +115,9 @@ func (w *worker) recoverCreatedRoom(ctx context.Context, r *room, store CreatedR
 		return false, nil
 	}
 	if err := w.attachCreatedRoom(ctx, r, store, created); err != nil {
+		if errors.Is(err, chatintegrations.ErrConversationLinked) {
+			return false, nil
+		}
 		return false, err
 	}
 	w.finishRoomPresentation(ctx, r, created)
@@ -134,7 +138,18 @@ func (w *worker) attachCreatedRoom(ctx context.Context, r *room, store CreatedRo
 		return err
 	}
 	link := Link{Instance: w.server, ChannelID: r.id, ConversationID: created.ID}
-	err := store.InsertMattermostCreatedLink(ctx, link, origin.DeliveredSeq, InputPosition(origin.ReadPosition))
+	insert := func(ctx context.Context, current conversation.Conversation) error {
+		if current.MattermostOrigin == nil || *current.MattermostOrigin != *origin || !w.authorized(binding.UserID) {
+			return conversation.ErrMattermostAttachRefused
+		}
+		return store.InsertMattermostCreatedLink(ctx, link, origin.DeliveredSeq, InputPosition(origin.ReadPosition))
+	}
+	var err error
+	if connections := w.service.deps.Connections; connections != nil {
+		err = connections.UnderUnlinkedSandbox(ctx, w.owner, created, insert)
+	} else {
+		err = insert(ctx, created)
+	}
 	if err == nil {
 		return nil
 	}
@@ -151,6 +166,12 @@ func (w *worker) attachCreatedRoom(ctx context.Context, r *room, store CreatedRo
 			return err
 		}
 		return conversation.ErrMattermostAttachRefused
+	}
+	if errors.Is(lookupErr, ErrNoLink) && errors.Is(err, chatintegrations.ErrConversationLinked) && w.authorized(binding.UserID) {
+		if _, retireErr := w.service.deps.Connections.ConfirmOriginRetired(lookup, w.owner, created.ID); retireErr != nil {
+			return retireErr
+		}
+		return errors.Join(conversation.ErrMattermostAttachRefused, err)
 	}
 	return err
 }
@@ -205,6 +226,21 @@ func (w *worker) unlinkClosedRoom(ctx context.Context, r *room, link Link, gener
 	if err := w.verifyClosedRoomGeneration(ctx, r, link, generation); err != nil {
 		return err
 	}
+	if err := w.retireCompetingCreations(ctx, r, link); err != nil {
+		return err
+	}
+	w.clearLinkPresence(ctx, r, link, generation)
+	if err := w.verifyClosedRoomGeneration(ctx, r, link, generation); err != nil {
+		return err
+	}
+	if err := w.service.deps.Links.DeleteMattermostLink(ctx, link, generation); err != nil {
+		return err
+	}
+	r.writtenHeader.Store(nil)
+	return nil
+}
+
+func (w *worker) retireCompetingCreations(ctx context.Context, r *room, link Link) error {
 	if store, ok := w.service.deps.Links.(CreatedRooms); ok {
 		binding := w.creationBinding()
 		if binding.UserID == "" {
@@ -223,18 +259,14 @@ func (w *worker) unlinkClosedRoom(ctx context.Context, r *room, link Link, gener
 			}
 		}
 	}
+	return nil
+}
+
+func (w *worker) clearLinkPresence(ctx context.Context, r *room, link Link, generation string) {
 	observer := r.presence
 	r.stopPresence()
 	w.clearClosedChannelHeader(ctx, r, link, generation)
 	w.clearClosedRoomIndicator(ctx, r, link, generation, observer)
-	if err := w.verifyClosedRoomGeneration(ctx, r, link, generation); err != nil {
-		return err
-	}
-	if err := w.service.deps.Links.DeleteMattermostLink(ctx, link, generation); err != nil {
-		return err
-	}
-	r.writtenHeader.Store(nil)
-	return nil
 }
 
 func (w *worker) verifyClosedRoomGeneration(ctx context.Context, r *room, link Link, generation string) error {

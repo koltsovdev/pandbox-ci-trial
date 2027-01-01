@@ -27,6 +27,9 @@ func (s *statisticsStreamSource) Saved() <-chan struct{} { return s.saved }
 func (*statisticsStreamSource) DiskVersion(context.Context) ([2]time.Time, error) {
 	return [2]time.Time{}, nil
 }
+func (*statisticsStreamSource) Readings(context.Context, string) (resources.Readings, error) {
+	return resources.Readings{}, nil
+}
 func (s *statisticsStreamSource) Statistics(ctx context.Context, owner, sandbox string, period resources.Range) (resources.Statistics, error) {
 	s.calls.Add(1)
 	if sandbox == "slow" {

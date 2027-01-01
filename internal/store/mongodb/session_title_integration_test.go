@@ -4,10 +4,12 @@ package mongodb
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/installation"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -37,6 +39,37 @@ func TestSessionTitlePersistsAndPreviousReaderIgnoresIt(t *testing.T) {
 	insert("deleting", session.LaunchHeadless, session.StateDeleting, false)
 	insert("deleted", session.LaunchHeadless, session.StateDeleted, false)
 	insert("pending", session.LaunchHeadless, session.StateReady, true)
+	t.Run("session groups retain closing sessions until deletion", func(t *testing.T) {
+		ids, err := store.GroupableSessionIDs(ctx, owner)
+		slices.Sort(ids)
+		if err != nil || !slices.Equal(ids, []string{"api-session", "deleting", "pending", "terminal"}) {
+			t.Fatalf("group members = %v: %v", ids, err)
+		}
+		if other, err := store.GroupableSessionIDs(ctx, "another-owner"); err != nil || len(other) != 0 {
+			t.Fatalf("another owner's sessions = %v: %v", other, err)
+		}
+		if _, err := store.InstallationID(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if initial, err := store.LoadSessionGroups(ctx, owner); err != nil || initial.Revision != 0 || initial.Groups == nil || len(initial.Groups) != 0 {
+			t.Fatalf("initial groups = %+v: %v", initial, err)
+		}
+		groups := []installation.SessionGroup{{ID: "0b8f6c1e-5a57-4d0c-9d0e-0f5f3d1c2a11", Name: "Work", SessionIDs: ids}}
+		if _, err := store.SaveSessionGroups(ctx, owner, 0, groups); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.SaveSessionGroups(ctx, owner, 0, []installation.SessionGroup{}); !errors.Is(err, installation.ErrSessionGroupsConflict) {
+			t.Fatalf("stale group save = %v", err)
+		}
+		saved, err := store.LoadSessionGroups(ctx, owner)
+		if err != nil || saved.Revision != 1 || len(saved.Groups) != 1 || !slices.Equal(saved.Groups[0].SessionIDs, ids) {
+			t.Fatalf("saved groups = %+v: %v", saved, err)
+		}
+	})
+	insert("cleanup", session.LaunchHeadless, session.StateFailed, false)
+	if _, err := collection.UpdateOne(ctx, bson.M{"_id": "cleanup"}, bson.M{"$set": bson.M{"cleanup_pending": true}}); err != nil {
+		t.Fatal(err)
+	}
 	for _, target := range []struct {
 		owner, id string
 		want      error
@@ -50,6 +83,10 @@ func TestSessionTitlePersistsAndPreviousReaderIgnoresIt(t *testing.T) {
 		if _, err := store.UpdateSessionTitle(ctx, target.owner, target.id, "Rejected"); !errors.Is(err, target.want) {
 			t.Fatalf("%s: got %v, want %v", target.id, err, target.want)
 		}
+	}
+	// A lost runtime can require cleanup without an active deletion.
+	if saved, err := store.UpdateSessionTitle(ctx, owner, "cleanup", "Recovery"); err != nil || saved.Title != "Recovery" || !saved.CanRename() {
+		t.Fatalf("rename before deletion: title=%q, err=%v", saved.Title, err)
 	}
 	saved, err := store.UpdateSessionTitle(ctx, owner, original.ID, "Release checks")
 	if err != nil || saved.Title != "Release checks" || saved.ViewRevision != original.ViewRevision+1 ||

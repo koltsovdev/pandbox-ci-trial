@@ -12,7 +12,7 @@ import (
 // Why a participant's start waits.
 const (
 	waitSandbox    = "sandbox_not_ready" // the sandbox cannot take work now
-	waitCapacity   = "capacity"          // no execution slot is free now
+	waitCapacity   = "capacity"          // no execution slot or no space for the output is free now
 	waitUnresolved = "start_unresolved"  // whether the last Create was accepted is not known yet
 )
 
@@ -20,7 +20,7 @@ const (
 // repeated: the sandbox or the execution service cannot take it now, and
 // nothing was stored. A sandbox being deleted never will (startFailed).
 func startWaits(err error) bool {
-	return errors.Is(err, execution.ErrCapacity) && !errors.Is(err, execution.ErrSandboxDeleting)
+	return errors.Is(err, execution.ErrOutputNotAdmitted) || errors.Is(err, execution.ErrCapacity) && !errors.Is(err, execution.ErrSandboxDeleting)
 }
 
 func waitCause(err error) string {

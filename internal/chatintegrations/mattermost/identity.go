@@ -39,6 +39,10 @@ func sameBotConfiguration(a, b credentials.MattermostConfig) bool {
 func (s *Service) identitySupport(config credentials.MattermostConfig) IdentitySupport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.identitySupportLocked(config)
+}
+
+func (s *Service) identitySupportLocked(config credentials.MattermostConfig) IdentitySupport {
 	var flags identityFlags
 	var observed IdentitySupport
 	if sameBotConfiguration(config, s.verifiedIdentity.config) {
@@ -74,10 +78,22 @@ func (s *Service) recordVerifiedIdentity(config credentials.MattermostConfig, fl
 }
 
 func (w *worker) recordIdentityFlags(flags identityFlags) {
-	w.service.mu.Lock()
-	defer w.service.mu.Unlock()
-	if w.service.worker == w && w.ctx.Err() == nil {
-		w.identityFlags = &flags
+	w.noteIdentity(func() { w.identityFlags = &flags })
+}
+
+// noteIdentity keeps what the active worker learned and tells of a support
+// that changed by it.
+func (w *worker) noteIdentity(learn func()) {
+	s := w.service
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.worker != w || w.ctx.Err() != nil {
+		return
+	}
+	before := s.identitySupportLocked(w.config)
+	learn()
+	if s.identitySupportLocked(w.config) != before {
+		s.settingsChanged()
 	}
 }
 
@@ -91,11 +107,7 @@ func (w *worker) observeIdentity(input, result post) bool {
 		}
 	}
 	if w.service != nil {
-		w.service.mu.Lock()
-		defer w.service.mu.Unlock()
-		if w.service.worker == w && w.ctx.Err() == nil {
-			w.identityResult = observed
-		}
+		w.noteIdentity(func() { w.identityResult = observed })
 	}
 	return observed == identitySupported
 }
