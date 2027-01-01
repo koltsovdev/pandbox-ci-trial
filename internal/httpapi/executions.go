@@ -19,7 +19,7 @@ type executionAPI struct {
 	sessions sessionAPI
 }
 
-func (api executionAPI) register(mux *http.ServeMux) {
+func (api executionAPI) register(mux routes) {
 	mux.HandleFunc("POST /v1/sessions/{id}/executions", api.sessions.authorize("executions:write", api.create))
 	mux.HandleFunc("GET /v1/sessions/{id}/executions", api.sessions.authorize("executions:read", api.list))
 	mux.HandleFunc("GET /v1/executions/{id}", api.sessions.authorize("executions:read", api.get))

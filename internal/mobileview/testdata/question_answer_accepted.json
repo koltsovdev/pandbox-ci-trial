@@ -1,0 +1,15 @@
+{
+  "body": {
+    "message": {
+      "accepted_at": "2026-12-02T12:02:00Z",
+      "attachments": [],
+      "delivery": "steer",
+      "id": "message-1",
+      "revision": 1,
+      "state": "accepted",
+      "text": "Use CSV.",
+      "to": "primary"
+    }
+  },
+  "status": 202
+}

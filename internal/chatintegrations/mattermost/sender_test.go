@@ -22,7 +22,7 @@ import (
 
 func TestReaderDoesNotAdvancePastAnUnconfirmedSplit(t *testing.T) {
 	for _, code := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
-		t.Run(fmt.Sprintf("502 then %d", code), func(t *testing.T) { checkUnconfirmedSplit(t, code) })
+		t.Run(fmt.Sprintf("502 then %d", code), withVirtualTime(func(t *testing.T) { checkUnconfirmedSplit(t, code) }))
 	}
 }
 
@@ -30,7 +30,7 @@ func checkUnconfirmedSplit(t *testing.T, code int) {
 	t.Helper()
 	posts := make(chan post, 8)
 	retries := 0
-	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		var p post
 		if req.URL.Path != "/api/v4/posts" || json.NewDecoder(req.Body).Decode(&p) != nil {
 			t.Errorf("unexpected request for %s", req.URL.Path)
@@ -57,7 +57,7 @@ func checkUnconfirmedSplit(t *testing.T, code int) {
 	conversations.publish(11, "complete event")
 	conversations.publish(12, "abcd")
 	conversations.publish(13, "next")
-	w := &worker{ctx: t.Context(), client: newClient(server.URL, "bot"),
+	w := &worker{ctx: t.Context(), client: pipeClient(server, "bot"),
 		service: New(Dependencies{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})}
 	sender := &eventSender{worker: w, channelID: "channel", postLimit: 1024, pacer: delivery.NewPacer(0, nil), checkLink: activeOutputContext}
 	store := &replayLinkStore{link: Link{ChannelID: "channel", ConversationID: "room"}, cursor: delivery.Checkpoint{Generation: "link", Seq: 10, Seeded: true}}
@@ -378,10 +378,10 @@ func TestToolCompletionAfterEditWindow(t *testing.T) {
 		}, 1},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withVirtualTime(func(t *testing.T) {
 			writes := append([]toolEditWrite{{create, "Working…", http.StatusCreated}, {create, "🔧 Read", http.StatusCreated}}, tc.writes...)
 			checkToolCompletionFallback(t, writes, tc.cursor)
-		})
+		}))
 	}
 }
 
@@ -392,7 +392,7 @@ func checkToolCompletionFallback(t *testing.T, writes []toolEditWrite, wantCurso
 	links := &replayLinkStore{link: Link{Instance: linkScope(server.URL), ChannelID: "room", ConversationID: "room-conversation"},
 		cursor: delivery.Checkpoint{Generation: "link", Seeded: true}}
 	service := New(Dependencies{Links: links, Conversations: inboundConversations{input: input}})
-	w := connectMembershipTestWorker(t, service, server.URL)
+	w := connectMembershipTestServer(t, service, server)
 	r := w.room("room")
 	current := conversation.Conversation{ID: "room-conversation", Status: conversation.StatusStopped, EventSeq: 3, Participants: []conversation.Participant{
 		{Role: conversation.Primary, Spec: conversation.AgentSpec{Kind: "codex"}},
@@ -440,7 +440,7 @@ func toolEditTestServer(t *testing.T, writes []toolEditWrite) (*httptest.Server,
 	for _, write := range writes {
 		expected <- write
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+	server := pipeServer(http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		reply := json.NewEncoder(out)
 		switch req.URL.Path {
 		case "/api/v4/channels/room":

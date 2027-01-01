@@ -1,0 +1,38 @@
+.unread-count {
+  flex: none;
+  min-width: 1.25rem;
+  margin-inline-start: auto;
+  padding: .08rem .36rem;
+  border-radius: 1rem;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: .72rem;
+  font-weight: 700;
+  line-height: 1.05rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.app-shell .sidebar .sidebar-project .tab-link strong:not(.sandbox-badge) { font-weight: 400; }
+.app-shell .sidebar .sidebar-project .tab-link:has(> .unread-count) strong:not(.sandbox-badge) { font-weight: 700; color: var(--color-text); }
+.app-shell .session-nav button[data-section-key]:has(> .unread-count) { padding-inline-end: .55rem; }
+.session-nav .session-row:has(.unread-count) button[data-list-menu] { bottom: calc(50% - 14px); }
+@media (hover: hover) {
+  .session-nav :is(.session-row, .sidebar-project-title):has(> [data-list-menu]):is(:hover, :has(> :focus-visible, > [data-list-menu][aria-expanded])) .unread-count { visibility: hidden; }
+}
+@media (hover: none) {
+  .session-nav .session-row:has(> [data-list-menu]) .unread-count { margin-inline-end: 34px; }
+  .session-nav .session-row:has(.unread-count) button[data-list-menu] { bottom: calc(50% - 20px); }
+  .app-shell .session-nav button[data-section-key][data-group-heading]:has(> .unread-count) { padding-inline-end: 42px; }
+}
+.menu-unread-dot {
+  position: absolute;
+  inset-block-start: .4rem;
+  inset-inline-end: .5rem;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-page);
+}
+/* The connection badge takes the same corner while it is shown. */
+.menu-unread-dot:has(+ .workspace-connection-badge) { display: none; }

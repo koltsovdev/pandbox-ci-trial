@@ -62,12 +62,10 @@ const (
 	provisioningTimeout = 30 * time.Minute
 	provisioningPoll    = 2 * time.Second
 	// housekeepingPeriod limits idle-stop delay to 5 seconds.
-	// With idle_seconds set to 0, the transition itself also stops the process.
 	housekeepingPeriod = 5 * time.Second
 	restartWindow      = 10 * time.Minute
 	restartBudget      = 3
 	maxUserInputChars  = 100_000
-	settingsRefresh    = 30 * time.Second
 	// saveTimeout bounds one pair state read-back and write.
 	saveTimeout = 10 * time.Second
 	// cancelTimeout bounds one execution cancellation and its check.
@@ -85,6 +83,9 @@ type CreateRequest struct {
 	ReleaseID, RepositoryID string
 	TaskDescription         string
 	AgentFullAccess         bool
+	CreationOrigin          session.CreationOrigin
+	// A response preference is not part of the conversation or its identity.
+	RespondAsync bool `json:"-"`
 	// Primary is required; Peer is set only for a pair (two participants).
 	Primary AgentSpec
 	Peer    *AgentSpec
@@ -99,6 +100,9 @@ type CreateRequest struct {
 	Messenger        bool
 	MessengerScope   string
 	MattermostOrigin *MattermostOrigin `json:"-"`
+	// AskQuestions lets the primary of a new sandbox put questions to the
+	// user. It never changes after the create.
+	AskQuestions bool
 }
 
 // specs lists the requested participants, primary first.
@@ -110,17 +114,20 @@ func (r CreateRequest) specs() []AgentSpec {
 }
 
 type Service struct {
-	repository        Repository
-	settings          SettingsRepository
-	sandboxes         Sandboxes
-	executions        Executions
-	chatFiles         chatFileReader
-	chatFileTarget    ChatFileTarget
-	chatFileAvailable func(ownerID string) bool
-	chatFileSlots     chan struct{}
-	logger            *slog.Logger
-	now               func() time.Time
-	audit             *messengerAudit
+	deletionPauses sync.Map // session ID to deletion operation ID
+	repository     Repository
+	sandboxes      Sandboxes
+	executions     Executions
+	chatFiles      chatFileStore
+	chatFileTarget ChatFileTarget
+	chatFileSlots  chan struct{}
+	checkAnswer    AnswerCheck
+	questions      QuestionStore          // nil: no questions
+	mergeWatches   map[string]*mergeWatch // one independent watch per host
+	mergeDecisions runningDecisions
+	logger         *slog.Logger
+	now            func() time.Time
+	audit          *messengerAudit
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -151,14 +158,16 @@ type Service struct {
 	// conversationActivity reports a stored save that changed only the
 	// conversation's activity.
 	conversationActivity func(ownerID, sessionID string)
+	readMoved            func(ownerID, sessionID string)
+	subscriptionReport   func(SubscriptionReport)
 }
 
-func NewService(repository Repository, settings SettingsRepository, sandboxes Sandboxes, executions Executions, logger *slog.Logger) *Service {
+func NewService(repository Repository, sandboxes Sandboxes, executions Executions, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{repository: repository, settings: settings, sandboxes: sandboxes, executions: executions, chatFileSlots: make(chan struct{}, chatFileReadSlots), logger: logger, now: time.Now, recoveryRetry: recoveryRetryMin,
+	return &Service{repository: repository, sandboxes: sandboxes, executions: executions, chatFileSlots: make(chan struct{}, chatFileReadSlots), logger: logger, now: time.Now, recoveryRetry: recoveryRetryMin,
 		outboxLimit: outboxLimit, documentLimit: documentLimit, stopReserve: stopReserve, links: newLinkCache(linkCacheSize), ctx: ctx, cancel: cancel, runners: map[string]*runner{}, finished: map[string]struct{}{}, waiters: map[string]map[chan struct{}]struct{}{}}
 }
 
@@ -282,7 +291,8 @@ func createFingerprint(r CreateRequest) string {
 		MessengerScope string `json:"messenger_scope,omitempty"`
 
 		ServiceControlled bool `json:"service_controlled,omitempty"`
-	}{r.ProfileID, r.ReleaseID, r.RepositoryID, r.TaskDescription, r.ProfileRevision, r.AgentFullAccess, r.Primary, peer, r.SessionID, r.PrimaryNative, r.PeerNative, r.Messenger, r.MessengerScope, r.ServiceControlled})
+		AskQuestions      bool `json:"ask_questions,omitempty"`
+	}{r.ProfileID, r.ReleaseID, r.RepositoryID, r.TaskDescription, r.ProfileRevision, r.AgentFullAccess, r.Primary, peer, r.SessionID, r.PrimaryNative, r.PeerNative, r.Messenger, r.MessengerScope, r.ServiceControlled, r.AskQuestions})
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
@@ -315,6 +325,18 @@ func (s *Service) SetConversationChangeNotifier(changed func(ownerID, sessionID 
 // recovery. It does not invalidate the conversation list.
 func (s *Service) SetConversationActivityNotifier(changed func(ownerID, sessionID string)) {
 	s.conversationActivity = changed
+}
+
+// SetReadNotifier configures, before recovery, who is told that the owner has
+// read a conversation further. Unlike activity, it is shown at once.
+func (s *Service) SetReadNotifier(moved func(ownerID, sessionID string)) {
+	s.readMoved = moved
+}
+
+// SetSubscriptionReporter configures where the subscription usage reported by
+// live processes goes, before recovery. The reporter must not block.
+func (s *Service) SetSubscriptionReporter(report func(SubscriptionReport)) {
+	s.subscriptionReport = report
 }
 
 func (s *Service) notifyConversationActivity(p Conversation) {
@@ -390,7 +412,7 @@ func (s *Service) Create(ctx context.Context, request CreateRequest) (Conversati
 			Capabilities: sandboxCapabilities(request), IdempotencyKey: "pair:" + request.IdempotencyKey, ProfileID: request.ProfileID,
 			ProfileRevision: request.ProfileRevision, ReleaseID: request.ReleaseID, AgentFullAccess: request.AgentFullAccess,
 			LaunchMode: session.LaunchHeadless, AgentSelection: &selection, Messenger: request.Messenger, MessengerScope: request.MessengerScope,
-			ReportPreWriteFailure: true,
+			ReportPreWriteFailure: true, CreationOrigin: request.CreationOrigin, RespondAsync: request.RespondAsync,
 		})
 		if err != nil {
 			return Conversation{}, err
@@ -500,7 +522,7 @@ func (s *Service) replayCreate(ctx context.Context, request CreateRequest, finge
 	}
 	s.adopt(existing.Clone(), true)
 	if existing.Status == StatusActive {
-		return s.loadConversation(ctx, request.OwnerID, existing.ID, true)
+		return s.loadConversation(ctx, request.OwnerID, existing.ID, true, nil)
 	}
 	return existing, nil
 }
@@ -511,7 +533,7 @@ func (s *Service) replayCreate(ctx context.Context, request CreateRequest, finge
 // process its start time and the CLI version from the sandbox's tools.
 // Those tools are frozen at acceptance and every generation uses that version.
 func (s *Service) Get(ctx context.Context, ownerID, id string) (Conversation, error) {
-	p, err := s.loadConversation(ctx, ownerID, id, true)
+	p, err := s.loadConversation(ctx, ownerID, id, true, nil)
 	if err != nil {
 		return Conversation{}, err
 	}
@@ -553,13 +575,17 @@ func (s *Service) Get(ctx context.Context, ownerID, id string) (Conversation, er
 }
 
 func (s *Service) load(ctx context.Context, ownerID, id string) (Conversation, error) {
-	return s.loadConversation(ctx, ownerID, id, false)
+	return s.loadConversation(ctx, ownerID, id, false, nil)
 }
 
-func (s *Service) loadConversation(ctx context.Context, ownerID, id string, verifyMessenger bool) (Conversation, error) {
+// loadConversation reads the conversation as its runner holds it, or as
+// stored without one. timing, when set, gets the runner's queue wait and
+// the run of that read (an admission's measurement).
+func (s *Service) loadConversation(ctx context.Context, ownerID, id string, verifyMessenger bool, timing *admissionTiming) (Conversation, error) {
 	if r := s.runner(id); r != nil {
 		var snapshot Conversation
-		err := r.call(ctx, func() error {
+		var queue, run time.Duration
+		err := r.timedCall(ctx, &queue, &run, func() error {
 			if r.conv.OwnerID != ownerID {
 				return ErrNotFound
 			}
@@ -578,6 +604,9 @@ func (s *Service) loadConversation(ctx context.Context, ownerID, id string, veri
 			snapshot = r.snapshot()
 			return nil
 		})
+		if timing != nil && commandAnswered(err) {
+			timing.loadQueue, timing.load = queue, run
+		}
 		if err == nil {
 			return snapshot, nil
 		}
@@ -711,17 +740,6 @@ func (s *Service) notify(id string) {
 	for wake := range waiters {
 		close(wake)
 	}
-}
-
-func (s *Service) Settings(ctx context.Context, ownerID string) (Settings, error) {
-	return s.settings.LoadSettings(ctx, ownerID)
-}
-
-func (s *Service) SaveSettings(ctx context.Context, ownerID string, value Settings, expectedRevision int64) (Settings, error) {
-	if !value.Valid() || expectedRevision < 0 {
-		return Settings{}, ErrInvalidInput
-	}
-	return s.settings.SaveSettings(ctx, ownerID, value, expectedRevision)
 }
 
 func (s *Service) runner(id string) *runner {

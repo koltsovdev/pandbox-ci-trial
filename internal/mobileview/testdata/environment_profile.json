@@ -1,0 +1,135 @@
+{
+  "id": "profile-1a2b",
+  "name": "Go and Mongo",
+  "revision": 3,
+  "status": "preparing",
+  "created_at": "2026-12-02T12:00:00Z",
+  "updated_at": "2026-12-02T12:08:00Z",
+  "definition": {
+    "componentOrder": [
+      "tool:go",
+      "service:mongo"
+    ],
+    "tools": [
+      {
+        "id": "go",
+        "selector": {
+          "kind": "latest"
+        }
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "selector": {
+          "kind": "latest"
+        }
+      }
+    ]
+  },
+  "candidate": {
+    "definition": {
+      "componentOrder": [
+        "tool:go",
+        "service:mongo"
+      ],
+      "tools": [
+        {
+          "id": "go",
+          "selector": {
+            "kind": "latest"
+          }
+        }
+      ],
+      "services": [
+        {
+          "id": "mongo",
+          "selector": {
+            "kind": "latest"
+          }
+        }
+      ]
+    },
+    "state": "verifying"
+  },
+  "admission": {
+    "state": "admitted",
+    "next_attempt_at": "2026-12-02T12:09:00Z"
+  },
+  "preparation": {
+    "identity": "prep-9c1d",
+    "profile_revision": 3,
+    "state": "running",
+    "stage": "service_images",
+    "attempt": 1,
+    "max_attempts": 3,
+    "can_retry": false,
+    "percentage": 60,
+    "component": "MongoDB",
+    "selector_kind": "latest",
+    "target_build": "c81e60a7",
+    "rebuilding": false
+  },
+  "ready": {
+    "build": "5b0c97d2",
+    "tools": [
+      {
+        "id": "go",
+        "version": "1.26.1"
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "version": "8.0.4",
+        "mongo_mode": "replica_set"
+      }
+    ],
+    "browser": {
+      "id": "chromium",
+      "version": "140.0.7339.80"
+    },
+    "valid_until": "2026-12-02T12:30:00Z"
+  },
+  "desired": {
+    "build": "c81e60a7",
+    "tools": [
+      {
+        "id": "go",
+        "version": "1.26.1"
+      }
+    ],
+    "services": [
+      {
+        "id": "mongo",
+        "version": "8.0.4",
+        "mongo_mode": "replica_set"
+      }
+    ],
+    "browser": {
+      "id": "chromium",
+      "version": "140.0.7339.80"
+    },
+    "valid_until": "2026-12-02T12:30:00Z"
+  },
+  "api_connection_ids": [
+    "api-0f3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e"
+  ],
+  "api_connections_revision": 2,
+  "service_images": [
+    {
+      "id": "mongo",
+      "version": "8.0.4",
+      "state": "waiting",
+      "reason_code": "service_registry_unavailable",
+      "next_attempt_at": "2026-12-02T12:09:00Z",
+      "last_start": {
+        "outcome": "failed",
+        "stage": "exited",
+        "reason_code": "service_exited",
+        "exit_code": 1,
+        "at": "2026-12-02T12:07:00Z"
+      }
+    }
+  ]
+}

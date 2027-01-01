@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
 type TimeZoneSettingsStore interface {
@@ -16,10 +17,11 @@ type TimeZoneSettingsStore interface {
 type timeZoneAPI struct {
 	store   TimeZoneSettingsStore
 	auth    authAPI
+	changed func(owner string)
 	setting ownerSetting[installation.TimeZoneSettings]
 }
 
-func (api timeZoneAPI) register(mux *http.ServeMux) {
+func (api timeZoneAPI) register(mux routes) {
 	api.setting = ownerSetting[installation.TimeZoneSettings]{
 		path:            "/v1/settings/time-zone",
 		title:           "Time zone settings",
@@ -28,8 +30,10 @@ func (api timeZoneAPI) register(mux *http.ServeMux) {
 		conflictMessage: "Time zone changed in another session.",
 		load:            api.store.LoadTimeZone,
 		describe:        func(saved installation.TimeZoneSettings) string { return saved.TimeZone },
+		device:          func(saved installation.TimeZoneSettings) any { return mobileview.FromTimeZone(saved) },
+		changed:         api.changed,
 	}
-	api.setting.register(mux, api.auth, api.update, api.respond)
+	api.setting.register(mux, api.auth, api.update)
 }
 
 func (api timeZoneAPI) update(w http.ResponseWriter, r *http.Request, owner string) {
@@ -37,7 +41,7 @@ func (api timeZoneAPI) update(w http.ResponseWriter, r *http.Request, owner stri
 		Revision *int64  `json:"expected_revision"`
 		TimeZone *string `json:"time_zone"`
 	}
-	if !decodeJSON(w, r, &input) {
+	if !api.auth.decodeChange(w, r, &input) {
 		return
 	}
 	if input.Revision == nil || *input.Revision < 0 || input.TimeZone == nil {
@@ -45,17 +49,13 @@ func (api timeZoneAPI) update(w http.ResponseWriter, r *http.Request, owner stri
 		return
 	}
 	settings, err := api.store.SaveTimeZone(r.Context(), owner, *input.Revision, *input.TimeZone)
-	if errors.Is(err, installation.ErrTimeZoneConflict) {
+	api.setting.notify(owner, err)
+	switch {
+	case errors.Is(err, installation.ErrTimeZoneConflict):
 		api.setting.conflict(w, r, owner)
-		return
-	}
-	api.respond(w, r, settings, err)
-}
-
-func (api timeZoneAPI) respond(w http.ResponseWriter, r *http.Request, settings installation.TimeZoneSettings, err error) {
-	if errors.Is(err, installation.ErrInvalidTimeZone) {
+	case errors.Is(err, installation.ErrInvalidTimeZone):
 		writeAPIError(w, http.StatusBadRequest, "invalid_time_zone", "Choose an IANA time zone such as Europe/Berlin or UTC")
-		return
+	default:
+		api.setting.respond(w, r, settings, err)
 	}
-	api.setting.respond(w, r, settings, err)
 }

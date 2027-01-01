@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,12 +17,21 @@ import (
 )
 
 type preparationFixture struct {
+	mu     sync.Mutex
 	status tools.PreparationStatus
 	err    error
 }
 
 func (f *preparationFixture) PreparationStatus(context.Context) (tools.PreparationStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.status, f.err
+}
+
+func (f *preparationFixture) set(status tools.PreparationStatus, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status, f.err = status, err
 }
 func TestPreparationQueueRetainsCompatibilityFieldsAndRemovesMutation(t *testing.T) {
 	now := time.Now().UTC()
@@ -71,7 +82,7 @@ func TestPreparationQueueRetainsCompatibilityFieldsAndRemovesMutation(t *testing
 		}
 	}
 	var queue tools.PreparationQueue
-	if err := json.Unmarshal(fields["queue"], &queue); err != nil || queue.Omitted != 0 || len(queue.Items) != 1 || queue.Items[0] != fixture.status.Queue.Items[0] {
+	if err := json.Unmarshal(fields["queue"], &queue); err != nil || queue.Omitted != 0 || len(queue.Items) != 1 || !reflect.DeepEqual(queue.Items[0], fixture.status.Queue.Items[0]) {
 		t.Fatalf("queue display contract: %s (%v)", fields["queue"], err)
 	}
 	request("PUT", `{"expected_revision":9,"concurrent_builds":3}`, origin, "cookie", http.StatusNotFound)

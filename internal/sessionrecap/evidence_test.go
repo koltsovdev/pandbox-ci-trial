@@ -51,8 +51,8 @@ func TestSharedPromptEvidenceForSoloAndPair(t *testing.T) {
 func TestPromptFitsSharedEstimatedAndUTF8ByteBudgets(t *testing.T) {
 	for _, sample := range []struct{ name, text string }{
 		{"English", "Confirm that retrying a timed out database transaction does not produce a duplicate charge. "},
-		{"Russian", "Проверь, что повтор запроса после сбоя не отправляет одно и то же сообщение. "},
-		{"CJK", "確認重試逾時的交易時不會多收款項。支払いの記録を確認してください。"},
+		{"two-byte letters", strings.Repeat("øøøøøøøøø ", 8)},
+		{"CJK", strings.Repeat("界", 17) + strings.Repeat("あ", 17)},
 		{"code", "func(x *T) error { if x == nil { return errors.New(\"missing\") }; return x.check() }\n"},
 	} {
 		t.Run(sample.name, func(t *testing.T) {

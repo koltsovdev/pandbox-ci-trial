@@ -29,6 +29,10 @@ func ConnectionLogAttrs(status CodexConnectionStatus) []slog.Attr {
 	return attrs
 }
 func (s *Service) connectionObservation(ctx context.Context, key, event, signature string, attrs []slog.Attr, err error) {
+	s.observation(ctx, "Codex connection diagnostic", key, event, signature, attrs, err)
+}
+
+func (s *Service) observation(ctx context.Context, message, key, event, signature string, attrs []slog.Attr, err error) {
 	emit, suppressed, previous := s.connectionDiagnostics.Allow(key, signature+"/"+connectionFailureSignature(err))
 	if !emit {
 		return
@@ -39,7 +43,7 @@ func (s *Service) connectionObservation(ctx context.Context, key, event, signatu
 		level = slog.LevelWarn
 		attrs = append(attrs, connectionErrorAttrs(err)...)
 	}
-	s.logger.LogAttrs(ctx, level, "Codex connection diagnostic", attrs...)
+	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 func (s *Service) replaceCodexConnection(ctx context.Context, ownerID string, previous storedCodexConnection, next codexConnectionMetadata) (storedCodexConnection, credentials.WriteOutcome, error) {
 	return s.writeCodexConnection(ctx, ownerID, codexConnectionUpdate{previous: previous, next: next})

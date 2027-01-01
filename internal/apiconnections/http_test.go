@@ -259,7 +259,7 @@ func TestHTTPDisconnectRefusesAndReconnectRestoresTheSameSandboxGrant(t *testing
 		_, _ = fmt.Fprint(w, "ok ", replacement)
 	})
 	input := Input{Name: "API", BaseURL: base, Documentation: "Documentation", Token: new(former)}
-	connected, err := s.Save(t.Context(), "", input)
+	connected, err := s.Save(t.Context(), Browser(), "", input)
 	if err != nil || connected.State != Connected {
 		t.Fatalf("create: state %q, %v", connected.State, err)
 	}
@@ -276,7 +276,7 @@ func TestHTTPDisconnectRefusesAndReconnectRestoresTheSameSandboxGrant(t *testing
 	if err != nil || len(all) != 1 || all[0].State != ConnectedWithError || all[0].Problem != "upstream_authentication_failed" {
 		t.Fatal("upstream rejection did not set the connection health")
 	}
-	disconnected, err := s.Disconnect(t.Context(), id, connected.Revision)
+	disconnected, err := s.Disconnect(t.Context(), Browser(), id, connected.Revision)
 	if err != nil || disconnected.ID != id || disconnected.State != Disconnected || disconnected.TokenConfigured {
 		t.Fatalf("disconnect: state %q, %v", disconnected.State, err)
 	}
@@ -292,7 +292,7 @@ func TestHTTPDisconnectRefusesAndReconnectRestoresTheSameSandboxGrant(t *testing
 	}
 
 	input.ExpectedRevision, input.Token = disconnected.Revision, new(replacement)
-	reconnected, err := s.Save(t.Context(), id, input)
+	reconnected, err := s.Save(t.Context(), Browser(), id, input)
 	if err != nil || reconnected.ID != id || reconnected.State != Connected || reconnected.Problem != "" {
 		t.Fatalf("reconnect: state %q, %v", reconnected.State, err)
 	}

@@ -46,7 +46,7 @@ func (api terminalAPI) pingPolicy() (time.Duration, time.Duration, func(context.
 	return interval, timeout, ping
 }
 
-func (api terminalAPI) register(mux *http.ServeMux) {
+func (api terminalAPI) register(mux routes) {
 	mux.HandleFunc("GET /v1/sessions/{id}/terminals", api.sessions.authorize("terminals:read", api.list))
 	mux.HandleFunc("POST /v1/sessions/{id}/terminals", api.sessions.authorize("terminals:write", api.open))
 	mux.HandleFunc("GET /v1/terminals/{id}", api.sessions.authorize("terminals:read", api.get))
@@ -221,7 +221,7 @@ func (api terminalAPI) rename(w http.ResponseWriter, r *http.Request, ownerID st
 		return
 	}
 	if input.Enabled != nil || input.Revision != nil {
-		if !api.sessions.recapWriteAllowed(w, r) {
+		if !api.sessions.writeOriginAllowed(w, r) {
 			return
 		}
 		if input.Title != nil || !input.valid() {

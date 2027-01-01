@@ -12,6 +12,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/diagnostics"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	"github.com/koltsovdev/pandbox/internal/session"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 const DefaultExecutionOutputStorageLimit int64 = 1 << 30
@@ -94,7 +95,12 @@ type OutputBudget struct {
 	runtime    appRuntime.AgentRuntime
 	initial    int64
 	scanAfter  map[string]string
+	applied    func(ownerID string)
 }
+
+// OnApplied sets who is told that a limit saved before is applied, or why it
+// is not. Set it before the first reconciliation.
+func (b *OutputBudget) OnApplied(applied func(ownerID string)) { b.applied = applied }
 
 func (m *Manager) OutputBudget(repository OutputPolicyRepository, sessions OutputSandboxSource, runtime appRuntime.AgentRuntime, initial int64) (*OutputBudget, error) {
 	if err := ValidateOutputStorageLimit(initial); err != nil {
@@ -179,7 +185,9 @@ func (b *OutputBudget) View(ctx context.Context, owner string) (OutputPolicy, er
 	defer b.unlock()
 	return b.load(ctx, owner)
 }
-func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit int64) (OutputPolicy, error) {
+
+// Update asks mayWrite right before the write, and returns its error as it is.
+func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit int64, mayWrite func(context.Context) error) (OutputPolicy, error) {
 	if err := ValidateOutputStorageLimit(limit); err != nil {
 		return OutputPolicy{}, err
 	}
@@ -193,6 +201,9 @@ func (b *OutputBudget) Update(ctx context.Context, owner string, revision, limit
 	}
 	if p.Revision != revision {
 		return p, ErrOutputPolicyConflict
+	}
+	if err := mayWrite(ctx); err != nil {
+		return p, err
 	}
 	p.Revision++
 	p.Requested = limit
@@ -540,10 +551,15 @@ func (b *OutputBudget) reconcile(ctx context.Context, p *OutputPolicy, target st
 		p.Status = "blocked"
 		p.Reason = blockedReason
 	}
-	if err := b.save(ctx, p); err != nil {
+	changed := p.Status != previousStatus || p.Reason != previousReason || p.Effective != previousEffective
+	err := b.save(ctx, p)
+	if changed && b.applied != nil && writeoutcome.MayHaveSaved(err) {
+		b.applied(p.OwnerID)
+	}
+	if err != nil {
 		return err
 	}
-	if b.logger != nil && (p.Status != previousStatus || p.Reason != previousReason || p.Effective != previousEffective) {
+	if b.logger != nil && changed {
 		b.logger.InfoContext(ctx, "execution_output_policy_application", "owner_id", p.OwnerID, "policy_revision", p.Revision, "requested_bytes", p.Requested, "effective_bytes", p.Effective, "retained_bytes", p.Retained, "status", p.Status, "reason_code", p.Reason)
 	}
 	_, targetKnown := usage[target]

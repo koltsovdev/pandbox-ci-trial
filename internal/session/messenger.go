@@ -35,6 +35,9 @@ func (r Record) MessengerMode() MessengerMode {
 
 func (mode MessengerMode) Enabled() bool { return mode == MessengerAll || mode == MessengerProject }
 
+// Known reports one of the three positions.
+func (mode MessengerMode) Known() bool { return mode == MessengerOff || mode.Enabled() }
+
 // ValidMessengerCreate checks the optional wire scope and its repository
 // before a create can have side effects. The repository ID is canonical.
 func ValidMessengerCreate(all bool, scope, repository string) bool {
@@ -51,9 +54,9 @@ type MessengerRepository interface {
 
 // ChangeMessenger applies one conditional update to the sandbox's fields.
 // A same-mode write advances the CAS revision before recovery can
-// confirm the former mode.
+// confirm the former mode; Off has no such write.
 func (s *Service) ChangeMessenger(ctx context.Context, ownerID, id string, from, to MessengerMode, revision int64) (bool, error) {
-	if !from.Enabled() || !to.Enabled() {
+	if !from.Known() || !to.Known() || !from.Enabled() && !to.Enabled() {
 		return false, ErrInvalidInput
 	}
 	ctx, release := s.guardMutation(ctx)

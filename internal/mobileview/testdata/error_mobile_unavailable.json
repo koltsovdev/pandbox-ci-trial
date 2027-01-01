@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "mobile_unavailable",
+      "message": "Mobile access requires an HTTPS public origin"
+    }
+  },
+  "status": 403
+}

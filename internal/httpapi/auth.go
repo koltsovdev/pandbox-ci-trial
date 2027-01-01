@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/auth"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
+	"github.com/koltsovdev/pandbox/internal/observability/feedopen"
 )
 
 const maxJSONBody = 64 << 10
@@ -22,9 +24,11 @@ type authAPI struct {
 	cookieSecure bool
 	publicOrigin string
 	limiter      *attemptLimiter
+	// feedOpens is nil unless Manager has a sink for feed opening samples.
+	feedOpens feedopen.Sink
 }
 
-func (a authAPI) register(mux *http.ServeMux) {
+func (a authAPI) register(mux routes) {
 	mux.HandleFunc("GET /api/v1/auth/status", a.status)
 	mux.HandleFunc("POST /api/v1/auth/login", a.mutation(a.login))
 	mux.HandleFunc("POST /api/v1/auth/password", a.mutation(a.setPassword))
@@ -34,15 +38,13 @@ func (a authAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/fresh", a.mutation(a.fresh))
 	mux.HandleFunc("POST /api/v1/auth/logout", a.mutation(a.logout))
 	mux.HandleFunc("GET /api/v1/auth/me", a.me)
-	mux.HandleFunc("GET /api/v1/auth/close-preferences", a.requireOwner(a.closePreferences))
-	mux.HandleFunc("PUT /api/v1/auth/close-preferences", a.mutation(a.requireOwner(a.saveClosePreferences)))
+	mux.HandleFunc("GET /api/v1/auth/close-preferences", a.ownerOrDevice(a.requireOwner(a.closePreferences), a.closePreferences))
+	mux.HandleFunc("PUT /api/v1/auth/close-preferences", a.ownerOrDevice(a.mutation(a.requireOwner(a.saveClosePreferences)), a.saveClosePreferences))
 	mux.HandleFunc("POST /api/v1/auth/mfa/setup", a.mutation(a.requireRecent(a.beginMFASetup)))
 	mux.HandleFunc("POST /api/v1/auth/mfa/confirm", a.mutation(a.requireRecent(a.confirmMFASetup)))
 	mux.HandleFunc("DELETE /api/v1/auth/mfa", a.mutation(a.requireRecent(a.disableMFA)))
 	mux.HandleFunc("POST /api/v1/auth/mfa/recovery-codes", a.mutation(a.requireRecent(a.regenerateRecoveryCodes)))
-	mux.HandleFunc("GET /api/v1/service-tokens", a.requireOwner(a.listServiceTokens))
-	mux.HandleFunc("POST /api/v1/service-tokens", a.mutation(a.requireTokenActionFresh(a.createServiceToken)))
-	mux.HandleFunc("DELETE /api/v1/service-tokens/{id}", a.mutation(a.requireOwner(a.revokeServiceToken)))
+	a.registerServiceTokens(mux)
 }
 
 func (a authAPI) status(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +200,12 @@ func (a authAPI) me(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"owner": principal.Owner, "auth": principal})
+	reply := map[string]any{"owner": principal.Owner, "auth": principal}
+	// The browser measures feed openings only while this says so.
+	if a.feedOpens != nil {
+		reply["diagnostics"] = map[string]bool{"feed_open_timing": true}
+	}
+	writeJSON(w, http.StatusOK, reply)
 }
 
 func (a authAPI) beginMFASetup(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
@@ -255,43 +262,6 @@ func (a authAPI) allowAttempt(w http.ResponseWriter, r *http.Request, owner, sco
 	w.Header().Set("Retry-After", "300")
 	writeAPIError(w, http.StatusTooManyRequests, "rate_limited", "Too many authentication attempts")
 	return false
-}
-
-func (a authAPI) listServiceTokens(w http.ResponseWriter, r *http.Request, _ auth.Owner) {
-	tokens, err := a.service.ListServiceTokens(r.Context())
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Could not list service tokens")
-		return
-	}
-	if tokens == nil {
-		tokens = []auth.ServiceToken{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"service_tokens": tokens})
-}
-
-func (a authAPI) createServiceToken(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
-	var input struct {
-		Name   string   `json:"name"`
-		Scopes []string `json:"scopes"`
-	}
-	if !decodeJSON(w, r, &input) {
-		return
-	}
-	record, token, err := a.service.CreateServiceToken(r.Context(), input.Name, input.Scopes)
-	if err != nil {
-		writeAuthError(w, r, err)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusCreated, map[string]any{"service_token": record, "token": token})
-}
-
-func (a authAPI) revokeServiceToken(w http.ResponseWriter, r *http.Request, _ auth.Owner) {
-	if err := a.service.RevokeServiceToken(r.Context(), r.PathValue("id")); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Could not revoke service token")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 type ownerHandler func(http.ResponseWriter, *http.Request, auth.Owner)
@@ -527,25 +497,35 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string) {
 func (a authAPI) closePreferences(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
 	enabled, err := a.service.DeleteOnLastTab(r.Context(), owner.ID)
 	if err != nil {
+		logRequestError(r, "read close preferences", err)
 		writeAPIError(w, 503, "preferences_unavailable", "Close preferences could not be loaded")
 		return
 	}
-	writeJSON(w, 200, map[string]bool{"delete_sandbox_on_last_tab": enabled})
+	writeJSON(w, 200, mobileview.ClosePreferences{DeleteSandboxOnLastTab: enabled})
 }
+
 func (a authAPI) saveClosePreferences(w http.ResponseWriter, r *http.Request, owner auth.Owner) {
 	var input struct {
 		Enabled *bool `json:"delete_sandbox_on_last_tab"`
 	}
-	if !decodeJSON(w, r, &input) {
+	if !a.decodeChange(w, r, &input) {
 		return
 	}
 	if input.Enabled == nil {
 		writeAPIError(w, 400, "invalid_request", "delete_sandbox_on_last_tab is required")
 		return
 	}
-	if err := a.service.SetDeleteOnLastTab(r.Context(), owner.ID, *input.Enabled); err != nil {
+	principal, _ := mobileCaller(r)
+	err := a.service.SetDeleteOnLastTab(r.Context(), owner.ID, principal.Device, *input.Enabled)
+	var rejected *auth.MobileAuthError
+	if errors.As(err, &rejected) {
+		writeMobileUnauthorized(w, rejected.Reason)
+		return
+	}
+	if err != nil {
+		logRequestError(r, "save close preferences", err)
 		writeAPIError(w, 503, "preferences_unavailable", "Close preference could not be saved")
 		return
 	}
-	writeJSON(w, 200, map[string]bool{"delete_sandbox_on_last_tab": *input.Enabled})
+	writeJSON(w, 200, mobileview.ClosePreferences{DeleteSandboxOnLastTab: *input.Enabled})
 }

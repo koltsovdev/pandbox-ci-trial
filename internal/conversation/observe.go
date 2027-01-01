@@ -139,6 +139,8 @@ func (r *runner) observe(role Role, o observation) {
 		r.observeContext(role, o.context)
 	case obsUsage:
 		r.observeUsage(role, o)
+	case obsLimits:
+		r.reportLimits(a, o.limits)
 	case obsCompact:
 		r.observeCompact(role, o.compact)
 	case obsBackground:
