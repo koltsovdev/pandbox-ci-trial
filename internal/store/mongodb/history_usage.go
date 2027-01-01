@@ -45,6 +45,7 @@ type HistoryCategoryUsage struct {
 
 // HistoryEstimate is one pass over the history documents.
 type HistoryEstimate struct {
+	steps       int
 	StartedAt   time.Time                `json:"started_at"`
 	FinishedAt  *time.Time               `json:"finished_at,omitempty"`
 	UsedBytes   int64                    `json:"used_bytes"`
@@ -99,8 +100,17 @@ func (k *HistoryKeeper) estimateUse(ctx context.Context) (*HistoryEstimate, erro
 		var position *stepPosition
 		for done := false; !done; {
 			var err error
+			started := k.now()
 			if position, done, err = k.store.estimateStep(ctx, name, position, k.stepDocs, &usage, byCategory); err != nil {
 				return nil, err
+			}
+			estimate.steps++
+			if name == ConversationEventsCollection && !done {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(min(k.now().Sub(started), 5*time.Second)):
+				}
 			}
 		}
 		estimate.Collections = append(estimate.Collections, usage)
@@ -114,6 +124,7 @@ func (k *HistoryKeeper) estimateUse(ctx context.Context) (*HistoryEstimate, erro
 	k.mu.Lock()
 	k.estimating, k.estimate = nil, estimate
 	k.mu.Unlock()
+	k.tellMeasured()
 	return estimate, nil
 }
 
@@ -216,7 +227,7 @@ func historyCategory(name string) (category, at any) {
 	case ConversationEventsCollection:
 		return bson.M{"$switch": bson.M{"branches": bson.A{
 			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{conversation.EventUserInput, conversation.EventMessage, conversation.EventMessageEdited,
-				conversation.EventAgentNotice, conversation.EventAgentText}}}, "then": categoryMessages},
+				conversation.EventAgentNotice, conversation.EventAgentText, conversation.EventUserQuestion}}}, "then": categoryMessages},
 			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{conversation.EventAgentTool, conversation.EventAgentBackground}}}, "then": categoryTools},
 			bson.M{"case": bson.M{"$and": bson.A{bson.M{"$eq": bson.A{"$type", conversation.EventAgentSubagent}}, bson.M{"$eq": bson.A{"$data.kind", "tool"}}}},
 				"then": categoryTools},
@@ -273,6 +284,23 @@ func (k *HistoryKeeper) Usage() HistoryUsage {
 		k.mu.Lock()
 	}
 	return usage
+}
+
+// OnMeasured sets who is told that Usage has a new estimate or failure. It may
+// be set while the keeper runs.
+func (k *HistoryKeeper) OnMeasured(measured func()) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.measured = measured
+}
+
+func (k *HistoryKeeper) tellMeasured() {
+	k.mu.Lock()
+	measured := k.measured
+	k.mu.Unlock()
+	if measured != nil {
+		measured()
+	}
 }
 
 // forceEstimate asks for a pass that estimates whatever the quick use says.

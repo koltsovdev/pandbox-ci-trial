@@ -133,10 +133,9 @@ func (readings *diskStatisticsReadings) load(ctx context.Context, repo Statistic
 			return err
 		}
 	}
-	latest, failure, err := repo.LatestStatisticsDisk(ctx, stream, window.To.Add(-LongRetention), window.To)
-	readings.latest = latest
+	state, err := readings.loadLatest(ctx, repo, stream, window.To, window.Cadence)
 	readings.series = newSeries(points, window)
-	readings.series.StreamState = streamState(latest.At, failure, window.To, window.Cadence)
+	readings.series.StreamState = state
 	return err
 }
 
