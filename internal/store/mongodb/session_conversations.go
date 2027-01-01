@@ -32,7 +32,8 @@ func (s *Store) SessionConversations(ctx context.Context, ownerID string, ids []
 					{{Key: "$sort", Value: bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}}},
 					{{Key: "$limit", Value: 1}},
 					{{Key: "$project", Value: bson.M{
-						"_id": 0, "activity_at": 1, "participants": bson.M{"$size": "$agents"},
+						"_id": 0, "activity_at": 1, "service_controlled": 1,
+						"participants": bson.M{"$size": "$agents"}, "asks_questions": "$configuration.ask_questions",
 					}}},
 				},
 			}}},
@@ -44,7 +45,9 @@ func (s *Store) SessionConversations(ctx context.Context, ownerID string, ids []
 					{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
 					{{Key: "$limit", Value: 1}},
 					{{Key: "$project", Value: bson.M{"_id": 0, "agents.role": 1, "agents.state": 1, "agents.background": 1,
-						"agents.background_overflow": 1, "agents.spec.kind": 1, "agents.gapped": 1, "agents.execution_id": 1, "agents.process_ended": 1}}},
+						"agents.background_overflow": 1, "agents.spec.kind": 1, "agents.gapped": 1, "agents.execution_id": 1, "agents.process_ended": 1,
+						"agents.turn_id": 1, "agents.active_tools.name": 1,
+						"questions.number": 1, "questions.state": 1, "questions.action.state": 1, "merge_requests.number": 1, "merge_requests.stage": 1, "merge_requests.action.state": 1}}},
 				},
 			}}},
 			{{Key: "$project", Value: bson.M{"_id": 1, "conversation": 1, "open": 1}}},
@@ -56,8 +59,10 @@ func (s *Store) SessionConversations(ctx context.Context, ownerID string, ids []
 		var rows []struct {
 			ID           string `bson:"_id"`
 			Conversation struct {
-				ActivityAt   time.Time `bson:"activity_at"`
-				Participants int       `bson:"participants"`
+				ActivityAt        time.Time `bson:"activity_at"`
+				Participants      int       `bson:"participants"`
+				AsksQuestions     bool      `bson:"asks_questions"`
+				ServiceControlled bool      `bson:"service_controlled"`
 			} `bson:"conversation"`
 			Open []conversation.Conversation `bson:"open"`
 		}
@@ -65,10 +70,11 @@ func (s *Store) SessionConversations(ctx context.Context, ownerID string, ids []
 			return nil, err
 		}
 		for _, row := range rows {
-			metadata := workspace.SessionConversation{ActivityAt: row.Conversation.ActivityAt, Integration: links.Integration("")}
+			metadata := workspace.SessionConversation{ActivityAt: row.Conversation.ActivityAt, Integration: links.Integration(""),
+				AsksQuestions: row.Conversation.AsksQuestions, ServiceControlled: row.Conversation.ServiceControlled}
 			if len(row.Open) != 0 {
 				work := row.Open[0].WorkSummary()
-				metadata.Work = &work
+				metadata.Work, metadata.OpenQuestions = &work, row.Open[0].OpenQuestions()
 			}
 			switch row.Conversation.Participants {
 			case 1:
@@ -83,6 +89,9 @@ func (s *Store) SessionConversations(ctx context.Context, ownerID string, ids []
 		if err := s.applySessionIntegrations(ctx, ownerID, links, result); err != nil {
 			return nil, err
 		}
+	}
+	for batch := range slices.Chunk(ids, sessionConversationBatchSize) {
+		s.applyUnread(ctx, ownerID, batch, result)
 	}
 	return result, nil
 }

@@ -1,0 +1,45 @@
+{
+  "type": "resource.upsert",
+  "sequence": 21,
+  "kind": "session",
+  "id": "session-7f3c",
+  "data": {
+    "id": "session-7f3c",
+    "title": "Fix the build",
+    "display_title": "Fix the build",
+    "can_rename": true,
+    "status": "ready",
+    "launch_mode": "headless",
+    "session_mode": "pair",
+    "view_revision": 42,
+    "created_at": "2026-12-02T12:00:00Z",
+    "updated_at": "2026-12-02T12:05:00Z",
+    "last_activity_at": "2026-12-02T12:09:40Z",
+    "display_identity": {
+      "name": "Amber",
+      "color_key": "amber",
+      "background": "#F5A524",
+      "foreground": "#1A1A1A"
+    },
+    "repository_path": "group/project",
+    "profile_id": "profile-1a2b",
+    "agent_selection": {
+      "kind": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "high"
+    },
+    "recap": {
+      "summary": "Build fixed; tests running.",
+      "updated_at": "2026-12-02T12:04:00Z"
+    },
+    "chat_available": true,
+    "presentation": {
+      "state": "working",
+      "code": "background",
+      "live": true
+    },
+    "provisioning": {
+      "state": "ready"
+    }
+  }
+}

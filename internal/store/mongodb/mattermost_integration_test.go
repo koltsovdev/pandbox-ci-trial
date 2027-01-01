@@ -4,6 +4,7 @@ package mongodb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -12,11 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/delivery"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/mattermost"
+	"github.com/koltsovdev/pandbox/internal/chatintegrations/telegram"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
+	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/execution"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -91,7 +96,7 @@ func TestMattermostLinkUniquenessAndRollback(t *testing.T) {
 		t.Fatalf("link after credential operations = %v, %v", links, err)
 	}
 	integration := mattermost.New(mattermost.Dependencies{Credentials: vault, Links: store})
-	if err := integration.Disconnect(ctx, owner); err != nil {
+	if err := integration.Disconnect(ctx, owner, func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	// The previous release uses the same vault and optional credential
@@ -109,6 +114,46 @@ func TestMattermostLinkUniquenessAndRollback(t *testing.T) {
 	t.Run("checkpoint", func(t *testing.T) { checkMattermostCheckpoint(t, store, link) })
 	t.Run("accepted room and input position", func(t *testing.T) { checkMattermostCreatedRoom(t, store) })
 	t.Run("reserved export reference", func(t *testing.T) { checkFileExportOutbox(t, store) })
+	t.Run("connect projections", func(t *testing.T) { checkConnectProjections(t, store) })
+	t.Run("connect generations", func(t *testing.T) { checkChatConnectionGenerations(t, store) })
+}
+
+func checkChatConnectionGenerations(t *testing.T, store *Store) {
+	t.Helper()
+	ctx := t.Context()
+	const room = "running-conversation"
+	mm := mattermost.Link{Instance: "server", ChannelID: "destination", ConversationID: room}
+	input := mattermost.InputPosition{CreateAt: 10, PostID: "recent-post", After: "recent-post"}
+	mmGen, err := store.InsertMattermostConnectedLink(ctx, mm, 11, input)
+	if err != nil || mmGen == "" {
+		t.Fatalf("insert Mattermost generation = %q, %v", mmGen, err)
+	}
+	if got, err := store.MattermostCheckpoint(ctx, mm); err != nil || got.Generation != mmGen || !got.Seeded || got.Seq != 11 {
+		t.Fatalf("output seed = %+v, %v", got, err)
+	}
+	if got, err := store.MattermostInputPosition(ctx, mm, mmGen); err != nil || got == nil || *got != input {
+		t.Fatalf("input seed = %+v, %v", got, err)
+	}
+	check := func(want chatintegrations.ChatLink) {
+		t.Helper()
+		got, err := store.ChatLinksForConversations(ctx, []string{room, "no-connect-generation"})
+		if err != nil || !slices.Equal(got, []chatintegrations.ChatLink{want}) {
+			t.Fatalf("stored link projection = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationMattermost, Instance: mm.Instance, ChatID: mm.ChannelID, ConversationID: room, Generation: mmGen})
+	if err := store.DeleteMattermostLink(ctx, mm, mmGen); err != nil {
+		t.Fatal(err)
+	}
+	tg := telegram.Link{OwnerID: "owner", BotID: 123, ChatID: -222, ConversationID: room}
+	tgGen, err := store.InsertTelegramConnectedLink(ctx, tg, 14)
+	if err != nil || tgGen == "" || tgGen == mmGen {
+		t.Fatalf("insert Telegram generation = %q, %v", tgGen, err)
+	}
+	if got, err := store.TelegramCheckpoint(ctx, tg); err != nil || got.Generation != tgGen || !got.Seeded || got.Seq != 14 || got.LinkedAt.IsZero() {
+		t.Fatalf("Telegram seed = %+v, %v", got, err)
+	}
+	check(chatintegrations.ChatLink{Provider: chatintegrations.IntegrationTelegram, Instance: "123", ChatID: "-222", ConversationID: room, Generation: tgGen})
 }
 
 func checkMattermostCreatedRoom(t *testing.T, store *Store) {
@@ -358,4 +403,64 @@ func checkFileExportOutbox(t *testing.T, store *Store) {
 	loaded.StopStatus = conversation.StatusStopped
 	save()
 	checkOpen(loaded.OwnerID, loaded.ID, false)
+}
+
+func checkConnectProjections(t *testing.T, s *Store) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const owner = "picker-owner"
+	for _, id := range []string{"private", "archived", "foreign"} {
+		profile := environment.Profile{ID: id, OwnerID: owner, Revision: 1, Name: "Profile " + id, Definition: environment.DefaultDefinition(), CreatedAt: now, UpdatedAt: now}
+		if id == "foreign" {
+			profile.OwnerID = "different-owner"
+		}
+		if err := s.CreateEnvironmentProfile(ctx, profile); err != nil {
+			t.Fatal(err)
+		}
+		if id == "archived" {
+			if err := s.ArchiveEnvironmentProfileCAS(ctx, owner, id, 1, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	names, err := s.ChatProfileNames(ctx, owner, []string{"foreign", "private", "archived", environment.DefaultProfileID})
+	if err != nil || !reflect.DeepEqual(names, map[string]string{"private": "Profile private", environment.DefaultProfileID: "Default"}) {
+		t.Fatalf("profile names=%v err=%v", names, err)
+	}
+
+	model, effort, window := "gpt-6.1-sol", "high", int64(100)
+	agent := conversation.Participant{Role: conversation.Primary, State: conversation.AgentReady, Generation: 2, ExecutionID: "current",
+		Spec:      conversation.AgentSpec{Kind: "codex", Model: "previous", Effort: "low"},
+		Confirmed: conversation.Confirmation{Model: &model, Effort: &effort},
+		Context:   &execution.ClaudeContext{Used: 42, Window: &window, Model: model}}
+	for _, id := range []string{"b", "a", "stopped", "foreign", "other-session"} {
+		room := conversation.Conversation{ID: "picker-" + id, OwnerID: owner, IdempotencyKey: "picker-" + id, Fingerprint: strings.Repeat("c", 64), SessionID: "picker-session", Status: conversation.StatusActive, Revision: 1, CreatedAt: now, UpdatedAt: now, ActivityAt: now, Participants: []conversation.Participant{agent}}
+		switch id {
+		case "foreign":
+			room.OwnerID = "another-owner"
+		case "other-session":
+			room.SessionID = "not-requested"
+		case "stopped":
+			room.Status = conversation.StatusStopped
+		case "b":
+			room.ServiceControlled = true
+			room.StopStatus = conversation.StatusStopped
+			room.Participants[0].ProcessEnded = true
+		}
+		if inserted, err := s.InsertConversation(ctx, room); err != nil || !inserted {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	first, err := s.OpenConversationIDOn(ctx, owner, "picker-session")
+	if err != nil || first != "picker-a" {
+		t.Fatalf("first room: %q, %v", first, err)
+	}
+	rooms, err := s.OpenChatConversations(ctx, owner, []string{"picker-session"})
+	if err != nil || len(rooms) != 2 || rooms[0].ID != first || rooms[1].ID != "picker-b" || !rooms[1].ServiceControlled || rooms[1].StopStatus == "" {
+		t.Fatalf("open projection: %+v, %v", rooms, err)
+	}
+	p := rooms[0].Snapshot().Participants[0]
+	if p.Selection == nil || p.Selection.Model != model || p.Selection.Effort != effort || p.Context == nil || p.Context.Used != 42 || rooms[1].Snapshot().Participants[0].Selection != nil || rooms[0].IdempotencyKey != "" {
+		t.Fatalf("wrong participant projection: %+v", p)
+	}
 }

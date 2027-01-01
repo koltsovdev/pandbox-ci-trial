@@ -6,7 +6,10 @@ import (
 	"github.com/koltsovdev/pandbox/internal/agents"
 )
 
-const selectionChanged = "selection_changed"
+const (
+	selectionChanged       = "selection_changed"
+	checkingBackgroundWork = "checking_background_work"
+)
 
 type ModelEffort struct {
 	Model  string `json:"model"`
@@ -144,6 +147,12 @@ func (r *runner) changeParticipantSelection(in SelectionChangeRequest) (Selectio
 }
 
 func (r *runner) selectionChangeAdmissible(a *Participant) error {
+	return r.checkParticipantIdle(a, true)
+}
+
+// Changing a selection needs an existing thread. Deletion only needs to
+// know that no work or unresolved process remains.
+func (r *runner) checkParticipantIdle(a *Participant, requireThread bool) error {
 	role := a.Role
 	live := r.live[role.index()]
 	refuse := func(code, message string) error {
@@ -172,7 +181,7 @@ func (r *runner) selectionChangeAdmissible(a *Participant) error {
 		}
 		// hasProcess excludes unavailable by state alone. A retained
 		// execution ID is safe only after its terminal evidence was applied.
-		if !a.ConversationStarted || a.ConversationID == "" || (a.ExecutionID != "" && !a.ProcessEnded) {
+		if (requireThread && (!a.ConversationStarted || a.ConversationID == "")) || (a.ExecutionID != "" && !a.ProcessEnded) {
 			return refuse("participant_not_ready", "The participant must have a known thread and a settled process")
 		}
 		// Like an idle selection change, this saves only the Spec. The
@@ -192,10 +201,10 @@ func (r *runner) selectionChangeAdmissible(a *Participant) error {
 	}
 	r.requestTerminalInspection(role, true)
 	if live.terminals.rpc != 0 {
-		return refuse("checking_background_work", "V1 is checking the participant's background work")
+		return refuse(checkingBackgroundWork, "V1 is checking the participant's background work")
 	}
 	if live.terminals.busy || live.terminals.unsupported {
 		return refuse("participant_work_pending", "The participant has background work or V1 cannot rule it out")
 	}
-	return refuse("checking_background_work", "V1 is checking the participant's background work")
+	return refuse(checkingBackgroundWork, "V1 is checking the participant's background work")
 }

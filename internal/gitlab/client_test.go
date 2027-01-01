@@ -3,12 +3,15 @@ package gitlab
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -395,4 +398,103 @@ func TestTransportErrorsRedactSearchAndURL(t *testing.T) {
 			t.Fatalf("error leaked %q: %v", secret, err)
 		}
 	}
+}
+
+func TestGraphQLRetriesShareRepositoryObservationAndCooldown(t *testing.T) {
+	var calls atomic.Int32
+	client := mergeRequestClient(t, func(w http.ResponseWriter, r *http.Request, body string) {
+		if !strings.Contains(body, "mergeRequest(") {
+			t.Errorf("missing query: %s", body)
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	var starts, completions int
+	ctx := WithRepositoryRequestObserver(t.Context(), func(event RepositoryRequestEvent) {
+		switch event.Stage {
+		case "start":
+			starts++
+		case "complete":
+			completions++
+			if event.Status != 429 || event.Outcome != "rate_limited" {
+				t.Errorf("complete: %+v", event)
+			}
+		}
+	})
+	query := MergeRequestQuery{MergeRequestRef: MergeRequestRef{Project: "team/api", IID: 7}}
+	for range 2 {
+		if _, err := client.ReadMergeRequests(ctx, "owner", []MergeRequestQuery{query}); !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("err=%v", err)
+		}
+	}
+	if calls.Load() != 2 || starts != 1 || completions != 1 {
+		t.Fatalf("calls=%d starts=%d completions=%d", calls.Load(), starts, completions)
+	}
+}
+
+func TestRecoveryProbeRetries500WithFreshTimings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := NewClient("https://gitlab.example", fixedToken("secret"))
+		client.cooldown.retryAt = time.Now().Add(-time.Second)
+		var first *httptrace.ClientTrace
+		calls := 0
+		client.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			trace := httptrace.ContextClientTrace(r.Context())
+			if calls == 1 {
+				first = trace
+				first.DNSStart(httptrace.DNSStartInfo{})
+				return &http.Response{StatusCode: 500, Body: http.NoBody}, nil
+			}
+			trace.GotConn(httptrace.GotConnInfo{Reused: true})
+			trace.WroteRequest(httptrace.WroteRequestInfo{})
+			first.DNSDone(httptrace.DNSDoneInfo{})
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+		})
+		var complete RepositoryRequestEvent
+		ctx := WithRepositoryRequestObserver(t.Context(), func(event RepositoryRequestEvent) {
+			if event.Stage == "complete" {
+				complete = event
+			}
+		})
+		_, err := client.ListProjects(ctx, "owner")
+		if err != nil || calls != 2 || complete.Status != 200 || !complete.Reused || complete.DNS != nil ||
+			complete.Write == nil || *complete.Write != 0 || complete.Duration == 0 || client.cooldown.probing {
+			t.Fatalf("calls=%d err=%v event=%+v", calls, err, complete)
+		}
+	})
+}
+
+func TestRetryDuringAnotherProbeReturnsRetryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := repositoryCooldown{probing: true}
+		var limited *RateLimitError
+		if err := gate.checkRetry(false); !errors.As(err, &limited) || limited.RetryAfter(time.Now()) != time.Second {
+			t.Fatalf("retry during probe: %v", err)
+		}
+	})
+}
+
+func TestRetryRespectsConcurrentCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := NewClient("https://gitlab.example", fixedToken("secret"))
+		until := time.Now().Add(time.Minute)
+		calls := 0
+		client.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			time.AfterFunc(time.Millisecond, func() {
+				client.cooldown.finish(false, &RateLimitError{RetryAt: until}, 429, time.Now())
+			})
+			return nil, io.ErrUnexpectedEOF
+		})
+		_, err := client.ListProjects(t.Context(), "owner")
+		var limited *RateLimitError
+		if !errors.As(err, &limited) || limited.RetryAt != until || calls != 1 {
+			t.Fatalf("calls=%d err=%v", calls, err)
+		}
+	})
 }
