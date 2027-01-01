@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/koltsovdev/pandbox/internal/integrationicons"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 const (
@@ -19,8 +20,11 @@ const (
 )
 
 type integrationIconAPI struct {
+	auth    authAPI
 	icons   *integrationicons.Library
 	uploads chan struct{}
+	// changed hears of every icon that was or may have been saved.
+	changed func(owner string)
 }
 
 type integrationIconMetadata struct {
@@ -30,15 +34,19 @@ type integrationIconMetadata struct {
 	Version string `json:"version"`
 }
 
-func (api integrationIconAPI) register(mux *http.ServeMux, auth authAPI) {
-	browser := func(next sessionHandler) http.HandlerFunc {
-		return auth.authorizeOwnerBrowser("Integration icons", next)
+func (api integrationIconAPI) register(mux routes, auth authAPI) {
+	api.auth = auth
+	edit := func(next sessionHandler) http.HandlerFunc {
+		return ownerOrMobile(auth.mutation(auth.authorizeOwnerBrowser("Integration icons", next)), next)
 	}
-	mux.HandleFunc("GET "+integrationIconsPath, browser(api.list))
-	mux.HandleFunc("GET "+ownerAvatarPath, browser(api.ownerAvatar))
-	mux.HandleFunc("GET "+integrationIconsPath+"/{service}/image", browser(api.privateImage))
-	mux.HandleFunc("PUT "+integrationIconsPath+"/{service}", auth.mutation(browser(api.upload)))
-	mux.HandleFunc("DELETE "+integrationIconsPath+"/{service}", auth.mutation(browser(api.reset)))
+	read := func(next sessionHandler) http.HandlerFunc {
+		return auth.authorizeOwnerBrowserOrMobile("Integration icons", next)
+	}
+	mux.HandleFunc("GET "+integrationIconsPath, read(api.list))
+	mux.HandleFunc("GET "+ownerAvatarPath, read(api.ownerAvatar))
+	mux.HandleFunc("GET "+integrationIconsPath+"/{service}/image", read(api.privateImage))
+	mux.HandleFunc("PUT "+integrationIconsPath+"/{service}", edit(api.upload))
+	mux.HandleFunc("DELETE "+integrationIconsPath+"/{service}", edit(api.reset))
 }
 
 func (api integrationIconAPI) metadata(service, version string) integrationIconMetadata {
@@ -115,11 +123,26 @@ func (api integrationIconAPI) upload(w http.ResponseWriter, r *http.Request, own
 		writeIconInputError(w, err)
 		return
 	}
-	if err := api.icons.Save(r.Context(), owner, service, icon); err != nil {
-		iconUnavailable(w, r, err)
+	if !api.change(w, r, owner, func() error { return api.icons.Save(r.Context(), owner, service, icon) }) {
 		return
 	}
 	writeJSON(w, http.StatusOK, api.metadata(service, icon.Version))
+}
+
+// change makes a write of a device that is still signed in, or of a browser,
+// and tells the owner's devices of it.
+func (api integrationIconAPI) change(w http.ResponseWriter, r *http.Request, owner string, write func() error) bool {
+	if writeDeviceRefusal(w, api.auth.deviceMayWrite(r)(r.Context())) {
+		return false
+	}
+	err := write()
+	if api.changed != nil && writeoutcome.MayHaveSaved(err) {
+		api.changed(owner)
+	}
+	if err != nil {
+		iconUnavailable(w, r, err)
+	}
+	return err == nil
 }
 
 func writeIconInputError(w http.ResponseWriter, err error) {
@@ -141,8 +164,7 @@ func (api integrationIconAPI) reset(w http.ResponseWriter, r *http.Request, owne
 		apiNotFound(w, r)
 		return
 	}
-	if err := api.icons.Reset(r.Context(), owner, service); err != nil {
-		iconUnavailable(w, r, err)
+	if !api.change(w, r, owner, func() error { return api.icons.Reset(r.Context(), owner, service) }) {
 		return
 	}
 	writeJSON(w, http.StatusOK, api.metadata(service, ""))

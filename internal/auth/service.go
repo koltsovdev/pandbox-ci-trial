@@ -42,12 +42,19 @@ const (
 var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$`)
 
 type Service struct {
-	repository    Repository
-	durable       DurableRepository
-	cipher        *cryptoutil.AEAD
-	now           func() time.Time
-	passwordSlots chan struct{}
-	audit         func(AuditEvent)
+	repository     Repository
+	durable        DurableRepository
+	mobile         MobileDeviceRepository
+	cipher         *cryptoutil.AEAD
+	now            func() time.Time
+	passwordSlots  chan struct{}
+	audit          func(AuditEvent)
+	accountChanged func(ownerID string)
+	// Keep all password operations together so tests can substitute them
+	// on one service and count both browser and mobile verifications.
+	hashPassword       func(password string) (string, error)
+	dummyHash          func() (string, error)
+	verifyPasswordHash func(encoded, password string) bool
 }
 
 // AuditEvent contains metadata only. Authentication values, hashes, cookies,
@@ -102,10 +109,43 @@ func NewServiceWithCipher(repository Repository, cipher *cryptoutil.AEAD) (*Serv
 		return nil, errors.New("auth repository is required")
 	}
 	durable, _ := repository.(DurableRepository)
-	return &Service{repository: repository, durable: durable, cipher: cipher, now: time.Now, passwordSlots: make(chan struct{}, 2)}, nil
+	mobile, _ := repository.(MobileDeviceRepository)
+	return &Service{
+		repository: repository, durable: durable, mobile: mobile, cipher: cipher,
+		now: time.Now, passwordSlots: make(chan struct{}, 2),
+		hashPassword: HashPassword, verifyPasswordHash: VerifyPassword, dummyHash: cachedDummyHash,
+	}, nil
 }
 
 func (s *Service) SetAuditRecorder(recorder func(AuditEvent)) { s.audit = recorder }
+
+// SetAccountNotifier installs what hears that something a device shows of the
+// account changed here: the saved recovery codes (one was used or all were
+// replaced) or the choice to delete a sandbox with its last tab. Call it
+// before serving requests.
+func (s *Service) SetAccountNotifier(notify func(ownerID string)) { s.accountChanged = notify }
+
+func (s *Service) notifyAccount(ownerID string) {
+	if s.accountChanged != nil {
+		s.accountChanged(ownerID)
+	}
+}
+
+// recordRecoveryCodes follows the saved owner at once: issuing the session or
+// the device may still fail, and the codes stay as saved.
+func (s *Service) recordRecoveryCodes(action, ownerID string) {
+	s.record(AuditEvent{Action: action, ActorID: ownerID, Outcome: "completed"})
+	s.notifyAccount(ownerID)
+}
+
+func (s *Service) recordFactor(ownerID string, recoveryUsed bool) {
+	if recoveryUsed {
+		s.recordRecoveryCodes("recovery_code_used", ownerID)
+		return
+	}
+	s.record(AuditEvent{Action: "second_factor_verified", ActorID: ownerID, Outcome: "completed"})
+}
+
 func (s *Service) record(event AuditEvent) {
 	if s.audit != nil {
 		s.audit(event)
@@ -255,7 +295,7 @@ func (s *Service) SetInitialPassword(ctx context.Context, grantToken, password, 
 	if err := s.acquirePasswordSlot(ctx); err != nil {
 		return LoginResult{}, err
 	}
-	passwordHash, err := HashPassword(password)
+	passwordHash, err := s.hashPassword(password)
 	s.releasePasswordSlot()
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("%w: password: %v", ErrInvalidInput, err)
@@ -575,7 +615,7 @@ func (s *Service) RegenerateRecoveryCodes(ctx context.Context, principal Princip
 	if err := s.durable.ReplaceOwnerCAS(ctx, expected, owner); err != nil {
 		return MFAActivationResult{}, ErrConflict
 	}
-	s.record(AuditEvent{Action: "recovery_codes_regenerated", ActorID: owner.ID, Outcome: "completed"})
+	s.recordRecoveryCodes("recovery_codes_regenerated", owner.ID)
 	return MFAActivationResult{RecoveryCodes: codes, LoginResult: LoginResult{Owner: owner}}, nil
 }
 
@@ -608,7 +648,7 @@ func (s *Service) ChangePassword(ctx context.Context, principal Principal, passw
 	if err := s.acquirePasswordSlot(ctx); err != nil {
 		return LoginResult{}, err
 	}
-	passwordHash, err := HashPassword(password)
+	passwordHash, err := s.hashPassword(password)
 	s.releasePasswordSlot()
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("%w: password: %v", ErrInvalidInput, err)
@@ -642,26 +682,7 @@ func (s *Service) consumeFactor(ctx context.Context, owner *Owner, value string,
 		return time.Time{}, ErrRateLimited
 	}
 	expected := owner.Revision
-	accepted := false
-	recoveryUsed := false
-	secret, err := s.cipher.Open(owner.MFA.Ciphertext, mfaAAD(owner.ID, "active", owner.MFA.Generation))
-	if err == nil {
-		if step, ok := validTOTPStep(string(secret), value, now); ok && step > owner.MFA.LastAcceptedStep {
-			owner.MFA.LastAcceptedStep = step
-			accepted = true
-		}
-	}
-	if !accepted {
-		candidate := hashPurpose("recovery", normalizeRecovery(value))
-		for index, hash := range owner.MFA.RecoveryHashes {
-			if equalHash(hash, candidate) {
-				owner.MFA.RecoveryHashes = append(owner.MFA.RecoveryHashes[:index:index], owner.MFA.RecoveryHashes[index+1:]...)
-				accepted = true
-				recoveryUsed = true
-				break
-			}
-		}
-	}
+	accepted, recoveryUsed := s.matchFactor(owner, value, factorAny, now)
 	if !accepted {
 		s.recordFactorFailure(ctx, *owner)
 		return time.Time{}, ErrInvalidCredentials
@@ -676,12 +697,41 @@ func (s *Service) consumeFactor(ctx context.Context, owner *Owner, value string,
 	if err := s.durable.ReplaceOwnerCAS(ctx, expected, *owner); err != nil {
 		return time.Time{}, ErrInvalidCredentials
 	}
-	action := "second_factor_verified"
-	if recoveryUsed {
-		action = "recovery_code_used"
-	}
-	s.record(AuditEvent{Action: action, ActorID: owner.ID, Outcome: "completed"})
+	s.recordFactor(owner.ID, recoveryUsed)
 	return now, nil
+}
+
+type factorKind int
+
+const (
+	factorAny factorKind = iota
+	factorTOTP
+	factorRecovery
+)
+
+// matchFactor accepts value as the given kind of second factor and applies
+// its single use to owner.MFA in memory: a newer TOTP step or the removal of
+// one recovery code. The caller persists that with one owner CAS.
+func (s *Service) matchFactor(owner *Owner, value string, kind factorKind, now time.Time) (accepted, recoveryUsed bool) {
+	if kind != factorRecovery {
+		secret, err := s.cipher.Open(owner.MFA.Ciphertext, mfaAAD(owner.ID, "active", owner.MFA.Generation))
+		if err == nil {
+			if step, ok := validTOTPStep(string(secret), value, now); ok && step > owner.MFA.LastAcceptedStep {
+				owner.MFA.LastAcceptedStep = step
+				return true, false
+			}
+		}
+	}
+	if kind != factorTOTP {
+		candidate := hashPurpose("recovery", normalizeRecovery(value))
+		for index, hash := range owner.MFA.RecoveryHashes {
+			if equalHash(hash, candidate) {
+				owner.MFA.RecoveryHashes = append(owner.MFA.RecoveryHashes[:index:index], owner.MFA.RecoveryHashes[index+1:]...)
+				return true, true
+			}
+		}
+	}
+	return false, false
 }
 
 func (s *Service) recordFactorFailure(ctx context.Context, owner Owner) {
@@ -784,7 +834,7 @@ func (s *Service) ResetPassword(ctx context.Context, password string) error {
 	if err := s.acquirePasswordSlot(ctx); err != nil {
 		return err
 	}
-	passwordHash, err := HashPassword(password)
+	passwordHash, err := s.hashPassword(password)
 	s.releasePasswordSlot()
 	if err != nil {
 		return fmt.Errorf("%w: password: %v", ErrInvalidInput, err)
@@ -870,7 +920,7 @@ func (s *Service) verifyPassword(ctx context.Context, hash, password string) boo
 	if hash == "" || s.acquirePasswordSlot(ctx) != nil {
 		return false
 	}
-	valid := VerifyPassword(hash, password)
+	valid := s.verifyPasswordHash(hash, password)
 	s.releasePasswordSlot()
 	return valid
 }

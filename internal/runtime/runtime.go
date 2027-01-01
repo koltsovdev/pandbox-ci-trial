@@ -3,11 +3,12 @@ package runtime
 import (
 	"context"
 	"errors"
-	"github.com/koltsovdev/pandbox/internal/artifact"
 	"io"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/koltsovdev/pandbox/internal/artifact"
 )
 
 // ErrTerminationUnconfirmed means a process may still be able to mutate its
@@ -22,6 +23,24 @@ var ErrFileTooLarge = errors.New("sandbox file exceeds the size limit")
 var ErrUnsupportedRuntime = errors.New("sandbox runtime protocol is unsupported")
 var ErrRuntimeUpgradeRequired = errors.New("sandbox requires a newer runtime image before starting a new process")
 
+type ToolUnitUnavailable struct {
+	Unit artifact.ToolUnit
+}
+
+func (*ToolUnitUnavailable) Error() string {
+	return "the frozen tool installation is missing or was replaced"
+}
+
+// RejectedToolUnit decodes the trusted initializer's exit before any user
+// command or agent socket was exposed. The caller supplies the frozen order.
+func RejectedToolUnit(sandbox Sandbox, units []artifact.ToolUnit) *ToolUnitUnavailable {
+	index := sandbox.ExitCode - 80
+	if sandbox.Running || !sandbox.EverStarted || index < 0 || index >= len(units) {
+		return nil
+	}
+	return &ToolUnitUnavailable{Unit: units[index]}
+}
+
 type SandboxSpec struct {
 	OutputOwnerID      string
 	DownloadCacheOwner string
@@ -30,13 +49,11 @@ type SandboxSpec struct {
 	LocalImage         artifact.LocalImage
 	NetworkName        string
 	ToolBundles        []ToolBundle
+	ToolUnits          []artifact.ToolUnit
 	Environment        []string
 	NestedSandbox      bool
 	Role               string
 	AgentRuntime       bool
-	// EnvironmentConfirmation is derived from the Manager's internal probe
-	// Session identity, never from a request, profile or container name.
-	EnvironmentConfirmation bool
 	// CodexAuthProjection mounts the installation-wide access-only credential
 	// directory read-only and asks the trusted runtime agent to bind it into the
 	// sandbox user's otherwise private CODEX_HOME.
@@ -74,9 +91,6 @@ func (s SandboxSpec) Validate() error {
 	if s.Role != "" && s.Role != RoleWorkspace && s.Role != RoleLogin {
 		return errors.New("sandbox role is invalid")
 	}
-	if s.EnvironmentConfirmation && (s.Role != RoleWorkspace || !s.AgentRuntime) {
-		return errors.New("environment confirmation requires a persistent workspace runtime")
-	}
 	if s.NetworkName != "" && (s.Role != RoleWorkspace || s.NetworkName != "pandbox-"+s.SessionID+"-services") {
 		return errors.New("sandbox service network identity is invalid")
 	}
@@ -86,6 +100,14 @@ func (s SandboxSpec) Validate() error {
 			return errors.New("tool bundles must have unique safe names and images")
 		}
 		seen[tool.Name] = true
+	}
+	if len(s.ToolUnits) != 0 {
+		if !s.AgentRuntime || len(s.ToolBundles) != 0 || s.LocalImage.ImageID != s.Image {
+			return errors.New("tool units require the exact runtime base and a persistent runtime")
+		}
+		if _, err := artifact.ComposeToolLaunch(s.ToolUnits); err != nil {
+			return err
+		}
 	}
 	if len(s.AgentEnvironment) > 0 && !s.AgentRuntime {
 		return errors.New("agent environment requires the persistent runtime")

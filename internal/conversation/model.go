@@ -380,8 +380,7 @@ type Conversation struct {
 	// a running conversation is read. Zero: every event up to EventSeq is
 	// served.
 	Unpublished uint64 `bson:"-" json:"-"`
-	// IdleSeconds is the idle stop in force (the owner's idle_seconds), set
-	// when a running conversation is read.
+	// IdleSeconds describes the idle timeout in an open runner's snapshot.
 	IdleSeconds *int `bson:"-" json:"-"`
 
 	// The messenger projection follows the sandbox's position and runtime
@@ -394,6 +393,13 @@ type Conversation struct {
 	// outsideSendsLimit: a Manager restart hands each over again, to the
 	// stored destination (messenger.go).
 	OutsideSends []OutsideSend `bson:"outside_sends,omitempty" json:"-"`
+	// Questions are the primary's open questions to the user and the
+	// newest closed ones (questions.go). The history limit removes them with
+	// the message set.
+	Questions []Question `bson:"questions,omitempty" json:"-"`
+	// MergeRequests are those the primary asked the user to accept and V1
+	// still watches (merge_requests.go).
+	MergeRequests []MergeRequest `bson:"merge_requests,omitempty" json:"-"`
 	// OutsideRate holds, per outside source (the sending sandbox's session
 	// ID), the times its messages were handed to a process within the rate
 	// window: messages_per_minute counts each source on its own.
@@ -436,6 +442,22 @@ type FileExportRef struct {
 	SHA256             string `bson:"sha256"`
 }
 
+// HasDestination reports a reference that names one exact chat.
+func (r FileExportRef) HasDestination() bool {
+	return r.Provider != "" && r.Instance != "" && r.ChannelID != "" && r.LinkGeneration != ""
+}
+
+// WebOnly reports an export admitted without a chat: it names the source
+// file and no part of a destination. Only the web conversation offers it,
+// from a copy that later changes of the source do not affect.
+func (r FileExportRef) WebOnly() bool {
+	return r.SessionID != "" && r.Provider == "" && r.Instance == "" && r.ChannelID == "" && r.LinkGeneration == ""
+}
+
+// copyName names the copy of a web-only export among the sandbox's
+// attachments. Equal content shares one copy.
+func (r FileExportRef) copyName() string { return "export-" + r.SHA256 }
+
 // Event is one client-neutral conversation observation. Seq is dense per
 // conversation and is the SSE event ID. At is when V1 recorded it; operation
 // times are in Data. A participant event also names the process generation
@@ -462,7 +484,7 @@ type Event struct {
 // Event types. Every message between the agents and every user input is
 // published with its full text.
 const (
-	EventConversationStatus   = "conversation.status"    // data: status, reason
+	EventConversationStatus   = "conversation.status"    // data: status, reason; sandbox_ready, for the history: instructions_follow, asks_questions, environment_guide
 	EventAgentFileExport      = "agent.file.export"      // reserved for a required outgoing file export
 	EventAgentOutputGap       = "agent.output_gap"       // data: from_cursor, through_cursor, reason: output V1 could not read
 	EventAgentBackground      = "agent.background"       // data: task_id, phase (started|completed), description
@@ -484,15 +506,18 @@ const (
 	EventMessageUnknown       = "message.unknown"        // data: message_id, to, reason: it may have reached the process that ended
 	EventMessageRequeued      = "message.requeued"       // data: message_id, to, reason: definitely not written; accepted again
 	EventMessageEdited        = "message.edited"         // data: message_id, revision, text
-	EventUserInput            = "user.input"             // data: message_id, to, text, delivery
+	EventUserInput            = "user.input"             // data: message_id, to, text, delivery, client_ref (when the send had one)
 	EventAgentNotice          = "agent.notice"           // data: message_id, to, reason, text: a V1 system notice owed to the agent
 	EventAgentNoticeDelivered = "agent.notice.delivered" // data: message_id, to: the provider confirmed the notice
 	EventOperationState       = "operation.state"        // data: operation_id, kind, state, state_reason, target_turn_id (step 3)
-	EventAgentProcess         = "agent.process"          // data: reason, instructions, settings: one confirmed process start
+	EventAgentProcess         = "agent.process"          // data: reason, instructions, settings: one confirmed process start; the stream serves reason, the history also instructions
+	EventAgentMessenger       = "agent.messenger"        // data: state (on|off): a resumed Codex thread took the notice of the messenger's new position; for the history also its text
 	EventAgentSubagent        = "agent.subagent"         // data: kind, the subagent's identifiers and content
 	// a message between two sandboxes, in both conversations.
 	EventSandboxMessage        = "sandbox.message"         // data: message_id, direction (sent|received), from, to, text; sent: admission (admitted|unconfirmed)
 	EventSandboxMessageRefused = "sandbox.message.refused" // data: sandbox, code, reason, message_id; to once the destination was bound
+	// a question of the primary to the user (questions.go).
+	EventUserQuestion = "user.question" // data: question_id, phase (asked|answered|withdrawn|room_closed), question; asked: the form; answered: choice, choice_label, answer, message_id; withdrawn: close_reason; of a merge request: phase (checks|open|merged|closed|returned|failed|draft|lost|withdrawn|room_closed), merge_url; open: done, checked, attention; a decision: answer
 )
 
 var (
@@ -512,6 +537,7 @@ var (
 
 type Repository interface {
 	HistoryRepository
+	ReadRepository
 	MessageRepository
 	OperationRepository
 	ConfigurationRepository
@@ -725,6 +751,8 @@ func (c Conversation) Clone() Conversation {
 	c.MessagesRemovedAt = cloneTime(c.MessagesRemovedAt)
 	c.Configuration, c.SucceededAt = c.Configuration.clone(), cloneTime(c.SucceededAt)
 	c.OutsideSends = slices.Clone(c.OutsideSends)
+	c.Questions = slices.Clone(c.Questions)
+	c.MergeRequests = slices.Clone(c.MergeRequests) // their pipelines are replaced, never changed
 	if c.OutsideRate != nil {
 		rate := make(map[string][]time.Time, len(c.OutsideRate))
 		for source, times := range c.OutsideRate {

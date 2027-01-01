@@ -1,0 +1,9 @@
+{
+  "type": "resource.upsert",
+  "sequence": 22,
+  "kind": "settings",
+  "id": "integrations",
+  "data": {
+    "revision": 3
+  }
+}

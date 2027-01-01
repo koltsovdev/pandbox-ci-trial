@@ -13,6 +13,7 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 type Record struct {
@@ -32,10 +33,15 @@ type Record struct {
 // ImageBinding names the artifact generation a credential lifecycle holds and
 // the holder generation that stored it. It contains no secret.
 type ImageBinding struct {
-	Artifact artifact.Ref `bson:"artifact" json:"-"`
-	Holder   string       `bson:"holder" json:"-"`
+	Artifact artifact.Ref         `bson:"artifact" json:"-"`
+	Holder   string               `bson:"holder" json:"-"`
+	Unit     *artifact.ToolUnit   `bson:"unit,omitempty" json:"-"`
+	Base     *artifact.LocalImage `bson:"base,omitempty" json:"-"`
 }
 
+// Repository stores the encrypted records. A write whose result is unknown
+// returns a *writeoutcome.UnconfirmedError; any other error of a write means
+// that nothing was saved.
 type Repository interface {
 	UpsertCredential(context.Context, Record) error
 	InsertCredential(context.Context, Record) (bool, error)
@@ -108,6 +114,7 @@ func (s *Service) Put(ctx context.Context, ownerID, kind, name string, value []b
 		return Record{}, err
 	}
 	if err := s.repository.UpsertCredential(ctx, record); err != nil {
+		s.notifyUnconfirmed(ownerID, err)
 		return Record{}, fmt.Errorf("store credential: %w", err)
 	}
 	s.notifyChange(ownerID)
@@ -171,6 +178,7 @@ func (s *Service) CreateWithBinding(ctx context.Context, ownerID, kind, name str
 	}
 	applied, err := s.repository.InsertCredential(ctx, record)
 	if err != nil {
+		s.notifyUnconfirmed(ownerID, err)
 		return Record{}, WriteConflict, fmt.Errorf("create credential: %w", err)
 	}
 	if !applied {
@@ -200,6 +208,7 @@ func (s *Service) ReplaceIfCurrentWithBinding(ctx context.Context, ownerID strin
 	}
 	applied, err := s.repository.ReplaceCredentialVersion(ctx, record, previous.Ciphertext)
 	if err != nil {
+		s.notifyUnconfirmed(ownerID, err)
 		return Record{}, WriteConflict, fmt.Errorf("replace credential: %w", err)
 	}
 	if !applied {
@@ -260,11 +269,12 @@ func (s *Service) Delete(ctx context.Context, ownerID, id string) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
-	err := s.repository.DeleteCredential(ctx, ownerID, id)
-	if err == nil {
-		s.notifyChange(ownerID)
+	if err := s.repository.DeleteCredential(ctx, ownerID, id); err != nil {
+		s.notifyUnconfirmed(ownerID, err)
+		return err
 	}
-	return err
+	s.notifyChange(ownerID)
+	return nil
 }
 
 func (s *Service) DeleteIfCurrent(ctx context.Context, ownerID string, record Record) (bool, error) {
@@ -272,7 +282,9 @@ func (s *Service) DeleteIfCurrent(ctx context.Context, ownerID string, record Re
 		return false, err
 	}
 	deleted, err := s.repository.DeleteCredentialVersion(ctx, ownerID, record.ID, record.Ciphertext)
-	if err == nil && deleted {
+	if err != nil {
+		s.notifyUnconfirmed(ownerID, err)
+	} else if deleted {
 		s.notifyChange(ownerID)
 	}
 	return deleted, err
@@ -282,6 +294,14 @@ func (s *Service) SetChangeNotifier(notify func(string)) {
 	s.notifyMu.Lock()
 	defer s.notifyMu.Unlock()
 	s.onChange = notify
+}
+
+// notifyUnconfirmed follows a failed write. It may have been saved, and then
+// whoever shows it reads again.
+func (s *Service) notifyUnconfirmed(ownerID string, err error) {
+	if writeoutcome.MayHaveSaved(err) {
+		s.notifyChange(ownerID)
+	}
 }
 
 func (s *Service) notifyChange(ownerID string) {
