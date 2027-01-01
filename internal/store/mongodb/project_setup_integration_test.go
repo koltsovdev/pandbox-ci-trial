@@ -4,10 +4,12 @@ package mongodb
 
 import (
 	"context"
+	"errors"
 	"github.com/koltsovdev/pandbox/internal/projectsetup"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -62,4 +64,79 @@ func TestAutomaticProjectPreparationDurableAttemptAndDeletionCAS(t *testing.T) {
 		t.Fatal("late setup result crossed deletion CAS", outcome, e)
 	}
 	t.Log("PANDBOX_PROJECT_SETUP_MONGO_RECEIPT automatic_root=confirmed durable_attempt=preserved late_success=fenced")
+}
+
+func TestCancelCreationCompetesWithFirstWorkReady(t *testing.T) {
+	store, ctx, _ := catalogIntegrationStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	insert := func(id string, tracked bool) session.Record {
+		t.Helper()
+		record := session.Record{ID: id, OwnerID: "owner", Capabilities: []string{}, IdempotencyKey: id,
+			RequestFingerprint: strings.Repeat("a", 64), Status: session.StateReady, SandboxImage: "sha256:base",
+			RuntimeReachable: true, Lifecycle: session.NewLifecycle(id, now), CreatedAt: now, UpdatedAt: now}
+		if tracked {
+			record.Lifecycle.ProjectPreparation = &projectsetup.Preparation{Spec: projectsetup.Spec{Mode: "auto"}, State: "pending", Generation: 1}
+		}
+		if out, err := store.InsertSessionIntent(ctx, record, 0); out != session.LifecycleApplied || err != nil {
+			t.Fatal(out, err)
+		}
+		claimed, out, err := store.ClaimSessionLifecycle(ctx, id, record.Lifecycle.Revision, 7, now)
+		if err != nil || out != session.LifecycleApplied {
+			t.Fatal(out, err)
+		}
+		return claimed
+	}
+	cancel := func(id string) (session.LifecycleWriteOutcome, error) {
+		return store.RequestSessionDeletion(ctx, id, "delete", session.DeleteOptions{CancelCreation: true}, now)
+	}
+	legacy := insert("legacy", false)
+	if _, err := cancel(legacy.ID); !errors.Is(err, session.ErrCreationAlreadyReady) {
+		t.Fatal(err)
+	}
+
+	r := insert("race", true)
+	l := r.Lifecycle.Clone()
+	l.ProjectPreparation.State = "succeeded"
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var ready, canceled session.LifecycleWriteOutcome
+	var readyErr, cancelErr error
+	wg.Go(func() {
+		<-start
+		_, ready, readyErr = store.CommitSessionLifecycle(ctx, r.ID, r.Lifecycle.Revision, 7, "", session.LifecyclePatch{Lifecycle: l, FirstWorkReadyAt: &now}, now)
+	})
+	wg.Go(func() { <-start; canceled, cancelErr = cancel(r.ID) })
+	close(start)
+	wg.Wait()
+	current, err := store.SessionByID(ctx, r.ID)
+	if err != nil || readyErr != nil {
+		t.Fatal(err, readyErr)
+	}
+	switch {
+	case ready == session.LifecycleApplied && errors.Is(cancelErr, session.ErrCreationAlreadyReady):
+		if current.FirstWorkReadyAt == nil || current.Lifecycle.PendingDelete != nil {
+			t.Fatal("ready sandbox marked for deletion")
+		}
+	case ready == session.LifecycleConflict && canceled == session.LifecycleApplied && cancelErr == nil:
+		if current.FirstWorkReadyAt != nil || current.Lifecycle.PendingDelete == nil || !current.Lifecycle.PendingDelete.Force {
+			t.Fatal("cancellation did not fence readiness")
+		}
+	default:
+		t.Fatalf("ready %s, cancel %s %v", ready, canceled, cancelErr)
+	}
+
+	// A stale cancellation must not strengthen a normal close, either.
+	r = insert("closing", true)
+	l = r.Lifecycle.Clone()
+	l.Delete = &session.DeleteLifecycle{OperationID: "delete", Step: session.StepInspectClose}
+	_, out, err := store.CommitSessionLifecycle(ctx, r.ID, r.Lifecycle.Revision, 7, "", session.LifecyclePatch{Lifecycle: l, FirstWorkReadyAt: &now}, now)
+	if out != session.LifecycleApplied || err != nil {
+		t.Fatal(out, err)
+	}
+	if _, err := cancel(r.ID); !errors.Is(err, session.ErrCreationAlreadyReady) {
+		t.Fatal(err)
+	}
+	if current, err = store.SessionByID(ctx, r.ID); err != nil || current.Lifecycle.Delete == nil || current.Lifecycle.Delete.Force {
+		t.Fatalf("close was upgraded: %v %v", current.Lifecycle.Delete, err)
+	}
 }

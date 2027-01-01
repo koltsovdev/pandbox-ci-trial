@@ -1,0 +1,42 @@
+.history-bubble:has(> .answer-cell) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-tint);
+}
+.answer-cell { display: grid; grid-template-columns: minmax(0, 1fr); gap: .12rem; font-size: .9rem; }
+.answer-question, .answer-update, .answer-original {
+  padding: 0;
+  background: transparent;
+  color: var(--color-secondary);
+  font-weight: 400;
+  text-align: start;
+}
+.answer-question, .answer-update {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: .38rem;
+  line-height: 1.45;
+}
+.answer-question { max-width: 34rem; font-size: .8rem; }
+.answer-question > svg { flex: none; color: var(--color-accent); }
+.answer-question > b { flex: none; white-space: nowrap; }
+.answer-question > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.answer-decision { display: flex; align-items: center; gap: .5rem; font-weight: 600; }
+.answer-mark { display: grid; flex: none; place-items: center; }
+.answer-decision .answer-mark {
+  width: 1.45rem;
+  height: 1.45rem;
+  border-radius: .35rem;
+  font-size: .84rem;
+  font-variant-numeric: tabular-nums;
+  background: var(--mark-color, var(--color-accent));
+  color: var(--color-on-accent);
+}
+.answer-mark[data-tone="success"] { --mark-color: var(--color-success); }
+.answer-mark[data-tone="danger"] { --mark-color: var(--color-danger); }
+.answer-update .answer-mark { color: var(--mark-color); }
+.answer-detail, .answer-update { color: var(--color-secondary); font-size: .84rem; }
+.answer-original-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.answer-original { opacity: 0; pointer-events: none; }
+.history-row-content:is(:hover, :focus-within) .answer-original { opacity: 1; pointer-events: auto; }
+button.answer-question:hover, button.answer-update:hover, .answer-original:hover { text-decoration: underline; }

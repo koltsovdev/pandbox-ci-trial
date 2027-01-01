@@ -8,8 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/recap"
 	"github.com/koltsovdev/pandbox/internal/session"
 	"github.com/koltsovdev/pandbox/internal/terminal"
@@ -29,7 +29,7 @@ func (p recapPatch) valid() bool {
 	return p.Enabled != nil && p.Revision != nil && *p.Revision >= 0
 }
 
-func registerRecapDefaults(mux *http.ServeMux, auth authAPI, store RecapDefaultsStore) {
+func registerRecapDefaults(mux routes, auth authAPI, store RecapDefaultsStore, changed func(owner string)) {
 	setting := ownerSetting[recap.Setting]{
 		path: "/v1/settings/session-recap", title: "Session summary defaults", savedName: "default",
 		unavailableCode: "session_recap_defaults_unavailable", conflictMessage: "The session summary default changed.",
@@ -39,10 +39,12 @@ func registerRecapDefaults(mux *http.ServeMux, auth authAPI, store RecapDefaults
 			}
 			return "Off"
 		},
+		device:  func(saved recap.Setting) any { return mobileview.FromRecapDefault(saved) },
+		changed: changed,
 	}
 	setting.register(mux, auth, func(w http.ResponseWriter, r *http.Request, owner string) {
 		var input recapPatch
-		if !decodeJSON(w, r, &input) {
+		if !auth.decodeChange(w, r, &input) {
 			return
 		}
 		if !input.valid() {
@@ -50,12 +52,21 @@ func registerRecapDefaults(mux *http.ServeMux, auth authAPI, store RecapDefaults
 			return
 		}
 		saved, err := store.SaveRecapDefault(r.Context(), owner, *input.Revision, *input.Enabled)
+		setting.notify(owner, err)
 		if errors.Is(err, recap.ErrRevisionConflict) {
 			setting.conflict(w, r, owner)
 			return
 		}
 		setting.respond(w, r, saved, err)
-	}, setting.respond)
+	})
+}
+
+func (api sessionAPI) patchSession(w http.ResponseWriter, r *http.Request, owner string) {
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		api.renameSession(w, r, owner)
+		return
+	}
+	api.updateSession(w, r, owner)
 }
 
 // updateSession routes a session PATCH to its one operation: a body with a
@@ -100,7 +111,7 @@ func sessionAudit(r *http.Request, message, event string, outcome *string) func(
 func (api sessionAPI) updateSessionRecap(w http.ResponseWriter, r *http.Request, owner string) {
 	outcome := "origin_forbidden"
 	defer sessionAudit(r, "Session recap setting", "session_recap_setting", &outcome)()
-	if !api.recapWriteAllowed(w, r) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
 	var patch struct {
@@ -148,24 +159,32 @@ func (api sessionAPI) updateSessionRecap(w http.ResponseWriter, r *http.Request,
 func (api sessionAPI) renameSession(w http.ResponseWriter, r *http.Request, owner string) {
 	outcome := "origin_forbidden"
 	defer sessionAudit(r, "Session rename", "session_rename", &outcome)()
-	if !api.recapWriteAllowed(w, r) {
+	if !api.writeOriginAllowed(w, r) {
 		return
 	}
-	var patch struct {
-		Title    json.RawMessage `json:"title"`
-		Enabled  json.RawMessage `json:"recap_enabled"`
-		Revision json.RawMessage `json:"expected_revision"`
-	}
+	var patch map[string]json.RawMessage
 	outcome = "invalid_patch"
 	if !decodeJSON(w, r, &patch) {
 		return
 	}
 	var title string
-	if patch.Enabled != nil || patch.Revision != nil || json.Unmarshal(patch.Title, &title) != nil {
+	if len(patch) != 1 || json.Unmarshal(patch["title"], &title) != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "A rename requires only a session title")
 		return
 	}
+	principal, call := mobileCaller(r)
+	if call == mobileCallVerified {
+		if refusal := api.auth.recheckDevice(r, principal); refusal != nil {
+			outcome = "device_refused"
+			refusal.write(w)
+			return
+		}
+	}
 	record, err := api.service.Rename(r.Context(), owner, r.PathValue("id"), title)
+	var result any = record
+	if call == mobileCallVerified {
+		result = mobileview.FromSession(record, false)
+	}
 	switch {
 	case errors.Is(err, session.ErrInvalidTitle):
 		outcome = "invalid_title"
@@ -179,7 +198,7 @@ func (api sessionAPI) renameSession(w http.ResponseWriter, r *http.Request, owne
 	case errors.Is(err, session.ErrRenameSuperseded):
 		outcome = "superseded"
 		api.invalidateWorkspace(owner)
-		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "session_rename_superseded", "message": "A newer rename replaced this name"}, "session": record})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "session_rename_superseded", "message": "A newer rename replaced this name"}, "session": result})
 	case err != nil:
 		outcome = "unavailable"
 		logRequestError(r, "rename session", err)
@@ -191,7 +210,7 @@ func (api sessionAPI) renameSession(w http.ResponseWriter, r *http.Request, owne
 	default:
 		outcome = "renamed"
 		api.invalidateWorkspace(owner)
-		writeJSON(w, http.StatusOK, map[string]any{"session": record})
+		writeJSON(w, http.StatusOK, map[string]any{"session": result})
 	}
 }
 
@@ -199,14 +218,6 @@ func (api sessionAPI) invalidateWorkspace(owner string) {
 	if api.workspace != nil {
 		api.workspace.Invalidate(owner)
 	}
-}
-
-func (api sessionAPI) recapWriteAllowed(w http.ResponseWriter, r *http.Request) bool {
-	if strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") || api.auth.validOrigin(r) {
-		return true
-	}
-	writeAPIError(w, http.StatusForbidden, "origin_forbidden", "Request origin is not trusted")
-	return false
 }
 
 func writeInvalidRecapPatch(w http.ResponseWriter) {

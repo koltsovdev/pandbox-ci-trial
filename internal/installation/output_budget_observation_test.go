@@ -119,7 +119,7 @@ func TestOutputBudgetRejectsInvalidObservationsAtEachInspect(t *testing.T) {
 					}
 				}
 				if site == "contraction" {
-					if _, err := b.Update(t.Context(), "owner", 1, OutputAllocationUnit); err != nil {
+					if _, err := b.Update(t.Context(), "owner", 1, OutputAllocationUnit, anyoneMayWrite); err != nil {
 						t.Fatal(err)
 					}
 				}

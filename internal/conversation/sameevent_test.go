@@ -3,6 +3,7 @@ package conversation
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -38,6 +39,31 @@ func TestSameEventIgnoresNestedFieldOrder(t *testing.T) {
 		if sameEvent(forward, other) {
 			t.Fatalf("a different event matched: %+v", other)
 		}
+	}
+}
+
+func TestFieldsOfAMessageArePersistedAndCompared(t *testing.T) {
+	event := Event{ConversationID: "room", Seq: 1, Type: EventUserInput, Data: map[string]any{"text": "Update"},
+		About: &MessageAbout{Card: MessageCard{Kind: cardMergeRequest, Text: "Retry once", Host: gitlabHost, Reference: 12, URL: "https://gitlab.example/12"},
+			Update: &MessageUpdate{Type: updateFailed, Status: "failed", FailedJobs: []string{"unit"}, FailedJobsCount: 10, OptionalFailedCount: 1, FailedJobsMore: true}}}
+	raw, err := bson.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored Event
+	if err := bson.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(stored.About, event.About) || !sameEvent(event, stored) {
+		t.Fatalf("stored fields = %+v", stored.About)
+	}
+	stored.About.Update.FailedJobsMore = false
+	if sameEvent(event, stored) {
+		t.Fatal("event insert readback accepted other fields")
+	}
+	stored.About = nil
+	if sameEvent(event, stored) {
+		t.Fatal("event insert readback accepted missing fields")
 	}
 }
 

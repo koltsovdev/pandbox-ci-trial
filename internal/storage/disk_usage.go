@@ -9,6 +9,18 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+// DiskUsage part identifiers. These partition the observed total independently
+// of the categories used for attribution.
+const (
+	UsageSandboxData    = "sandbox_data"
+	UsageToolUnits      = "tool_units"
+	UsageBuildCache     = "build_cache"
+	UsagePreparedImages = "prepared_images"
+	UsageImages         = "images"
+	UsageDatabase       = "database"
+	UsageOther          = "other"
+)
+
 // DiskUsage partitions the observed Engine objects for display. Filesystem
 // capacity comes from statfs and has its own timestamp and denominator.
 type DiskUsage struct {
@@ -32,12 +44,12 @@ func measuredDiskUsage(o *observation, a *attribution, store string) *DiskUsage 
 	prepared := preparedImageUsage(o, a, store)
 	imageTotal := o.disk.Images.TotalSize
 	if prepared != nil && prepared.ExclusiveBytes != nil {
-		totals["prepared_images"] = *prepared.ExclusiveBytes
+		totals[UsagePreparedImages] = *prepared.ExclusiveBytes
 		imageTotal -= *prepared.ExclusiveBytes
 	}
-	totals["images"] = imageTotal
+	totals[UsageImages] = imageTotal
 	usage := &DiskUsage{Parts: []DiskUsagePart{}, PreparedImages: prepared}
-	for _, id := range []string{"sandbox_data", "build_cache", "prepared_images", "images", "database", "other"} {
+	for _, id := range []string{UsageSandboxData, UsageToolUnits, UsageBuildCache, UsagePreparedImages, UsageImages, UsageDatabase, UsageOther} {
 		if size := totals[id]; size > 0 {
 			usage.Parts = append(usage.Parts, DiskUsagePart{ID: id, Bytes: size})
 		}
@@ -46,7 +58,7 @@ func measuredDiskUsage(o *observation, a *attribution, store string) *DiskUsage 
 }
 
 func dockerObjectSizes(o *observation, a *attribution) map[string]int64 {
-	result := map[string]int64{"build_cache": max(0, o.disk.BuildCache.TotalSize)}
+	result := map[string]int64{UsageBuildCache: max(0, o.disk.BuildCache.TotalSize)}
 	for _, c := range o.disk.Containers.Items {
 		category := a.category[c.ID]
 		if category == "" {
@@ -66,11 +78,15 @@ func dockerObjectSizes(o *observation, a *attribution) map[string]int64 {
 func diskUsageCategory(category string) string {
 	switch category {
 	case CategorySandboxes:
-		return "sandbox_data"
-	case CategoryBuildCache, CategoryDatabase:
-		return category
+		return UsageSandboxData
+	case CategoryToolUnits:
+		return UsageToolUnits
+	case CategoryBuildCache:
+		return UsageBuildCache
+	case CategoryDatabase:
+		return UsageDatabase
 	default:
-		return "other"
+		return UsageOther
 	}
 }
 
@@ -80,7 +96,7 @@ func preparedImageUsage(o *observation, a *attribution, store string) *PreparedI
 	allExclusive := int64(len(o.disk.Images.Items)) == o.disk.Images.TotalCount
 	var exclusive int64
 	for _, img := range o.disk.Images.Items {
-		if _, kind := a.image(img); kind != "prepared_images" || seen[img.ID] {
+		if _, kind := a.image(img); kind != ItemPreparedImages || seen[img.ID] {
 			continue
 		}
 		seen[img.ID] = true

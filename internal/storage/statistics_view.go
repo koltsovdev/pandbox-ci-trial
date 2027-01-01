@@ -39,18 +39,18 @@ func measurementRefresh(state State, now time.Time) Refresh {
 	if state.Requested <= state.Completed {
 		return refresh
 	}
-	refresh.Pending, refresh.State, refresh.Reason = true, "queued", "waiting_for_worker"
+	refresh.Pending, refresh.State, refresh.Reason = true, "queued", ReasonWaitingForWorker
 	if !state.RequestedAt.IsZero() {
 		refresh.RequestedAt = &state.RequestedAt
 	}
 	if schedule := state.Schedule; schedule != nil && schedule.Until.After(now) {
 		refresh.Reason = schedule.Reason
 		switch schedule.Reason {
-		case "measurement_in_progress":
+		case ReasonMeasurementInProgress:
 			if schedule.Revision == state.Requested {
 				refresh.State = "measuring"
 			}
-		case "stabilizing", "cooldown":
+		case ReasonStabilizing, ReasonCooldown:
 			refresh.NotBefore = &schedule.Until
 		}
 	}

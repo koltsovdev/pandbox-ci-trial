@@ -226,7 +226,7 @@ func (c Collector) Collect(ctx context.Context) (Snapshot, error) {
 		_ = o.step(ctx, SourceDatabase, 15*time.Second, func(ctx context.Context) error {
 			stats, err := c.Database.DatabaseStatistics(ctx)
 			if err != nil {
-				o.databaseReason = "database_unavailable"
+				o.databaseReason = ReasonDatabaseUnavailable
 				return err
 			}
 			o.database = &stats
@@ -281,7 +281,7 @@ func (o *observation) step(ctx context.Context, id string, limit time.Duration, 
 	err := run(stepCtx)
 	state := SourceState{ID: id, State: Measured, DurationMS: o.now().Sub(started).Milliseconds(), ObservedAt: o.now().UTC()}
 	if err != nil {
-		state.State, state.Reason = NotMeasured, "failed"
+		state.State, state.Reason = NotMeasured, ReasonFailed
 		if stepCtx.Err() != nil {
 			state.Reason = ReasonTimeBudget
 		}
@@ -391,11 +391,11 @@ func (o *observation) observeBuilder(ctx context.Context, api BuilderAPI) *Build
 	binding, err := api.BuilderBinding(ctx)
 	switch {
 	case err != nil:
-		return &BuilderState{Reason: "builder_binding_invalid"}
+		return &BuilderState{Reason: ReasonBuilderBindingInvalid}
 	case !binding.Bound:
 		return &BuilderState{EngineBuilder: true}
 	case binding.EngineID != o.info.ID:
-		return &BuilderState{Reason: "builder_bound_to_another_engine"}
+		return &BuilderState{Reason: ReasonBuilderOnOtherEngine}
 	}
 	state := &BuilderState{ContainerID: binding.ContainerID, RegistryContainerID: binding.RegistryContainerID}
 	i := slices.IndexFunc(o.containers, func(c container.Summary) bool { return c.ID == binding.ContainerID })
@@ -404,7 +404,7 @@ func (o *observation) observeBuilder(ctx context.Context, api BuilderAPI) *Build
 		state.Reason = ReasonContainersUnavailable
 		return state
 	case i < 0:
-		state.Reason = "builder_container_absent"
+		state.Reason = ReasonBuilderContainerAbsent
 		return state
 	}
 	bound := o.containers[i]
@@ -415,15 +415,15 @@ func (o *observation) observeBuilder(ctx context.Context, api BuilderAPI) *Build
 		}
 	}
 	if !state.Running {
-		state.RecordsReason = "builder_stopped"
+		state.RecordsReason = ReasonBuilderStopped
 		return state
 	}
 	state.RecordsBytes, state.ReclaimableBytes, err = api.BuilderRecords(ctx, binding.Name)
 	switch {
 	case err != nil:
-		state.RecordsBytes, state.ReclaimableBytes, state.RecordsReason = nil, nil, "builder_did_not_answer"
+		state.RecordsBytes, state.ReclaimableBytes, state.RecordsReason = nil, nil, ReasonBuilderDidNotAnswer
 	case state.RecordsBytes == nil:
-		state.RecordsReason = "builder_totals_unreadable"
+		state.RecordsReason = ReasonBuilderTotalsUnreadable
 	}
 	return state
 }

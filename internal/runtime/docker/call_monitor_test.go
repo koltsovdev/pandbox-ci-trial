@@ -24,10 +24,7 @@ func TestDockerCallMonitorLogsSlowAndTransportFailuresAndExcludesStreams(t *test
 			connection, _, _ := w.(http.Hijacker).Hijack()
 			_ = connection.Close()
 			return
-		case path == "/containers/{identity}/json", path == "/containers/{identity}/logs":
-			time.Sleep(80 * time.Millisecond)
 		case path == "/containers/{identity}/wait":
-			time.Sleep(80 * time.Millisecond)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"StatusCode":0}`))
 			return
@@ -40,8 +37,16 @@ func TestDockerCallMonitorLogsSlowAndTransportFailuresAndExcludesStreams(t *test
 
 	var events bytes.Buffer
 	monitor := newDockerCallMonitor(slog.New(slog.NewJSONHandler(&events, nil)), "test-installation")
-	monitor.slow = 50 * time.Millisecond
-	options := append([]client.Opt{client.WithHost("tcp://" + strings.TrimPrefix(server.URL, "http://")), client.WithResponseHook(monitor.responded)}, monitor.options()...)
+	// Keep the threshold well beyond the request deadline and simulate slow
+	// container responses by backdating their start before the response hook.
+	monitor.slow = time.Hour
+	responded := func(response *http.Response) {
+		if call, ok := response.Request.Context().Value(dockerCallKey{}).(*dockerCall); ok && call.endpoint != "/_ping" {
+			call.started = call.started.Add(-monitor.slow)
+		}
+		monitor.responded(response)
+	}
+	options := append([]client.Opt{client.WithHost("tcp://" + strings.TrimPrefix(server.URL, "http://")), client.WithResponseHook(responded)}, monitor.options()...)
 	engine, err := client.New(options...)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +85,11 @@ func TestDockerCallMonitorLogsSlowAndTransportFailuresAndExcludesStreams(t *test
 		t.Fatalf("resource identity reached the log: %s", events.String())
 	}
 	var slow, failed map[string]any
-	for _, record := range jsonLines(t, events.Bytes()) {
+	records := jsonLines(t, events.Bytes())
+	if len(records) != 2 {
+		t.Fatalf("expected one slow call and one failure, got %v", records)
+	}
+	for _, record := range records {
 		if record["event"] != "docker_api_call" {
 			t.Fatalf("unexpected record %v", record)
 		}
@@ -93,7 +102,8 @@ func TestDockerCallMonitorLogsSlowAndTransportFailuresAndExcludesStreams(t *test
 			t.Fatalf("unexpected docker_api_call %v", record)
 		}
 	}
-	if slow == nil || slow["outcome"] != "slow" || slow["method"] != "GET" || slow["http_status"] != float64(200) || slow["duration_ms"].(float64) < 50 || slow["level"] != "WARN" {
+	slowMS := float64(monitor.slow.Milliseconds())
+	if slow == nil || slow["outcome"] != "slow" || slow["method"] != "GET" || slow["http_status"] != float64(200) || slow["duration_ms"].(float64) < slowMS || slow["level"] != "WARN" {
 		t.Fatalf("slow record = %v", slow)
 	}
 	if failed == nil || failed["outcome"] != "failed" || failed["method"] != "POST" || failed["http_status"] != nil || failed["docker_error_class"] != "connection_closed" {
@@ -107,7 +117,7 @@ func TestDockerCallMonitorLogsSlowAndTransportFailuresAndExcludesStreams(t *test
 	}
 	// Version negotiation and Ping (two HEAD /_ping), inspect and start are
 	// measured; the log and wait streams are not.
-	if stats == nil || stats["docker_calls"] != float64(4) || stats["docker_call_failures"] != float64(1) || stats["docker_calls_slow"] != float64(1) || stats["docker_call_max_ms"].(float64) < 50 || stats["docker_call_ms_total"].(float64) < 50 {
+	if stats == nil || stats["docker_calls"] != float64(4) || stats["docker_call_failures"] != float64(1) || stats["docker_calls_slow"] != float64(1) || stats["docker_call_max_ms"].(float64) < slowMS || stats["docker_call_ms_total"].(float64) < slowMS {
 		t.Fatalf("runtime_bridge_stats = %v", stats)
 	}
 }

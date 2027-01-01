@@ -1,3 +1,4 @@
+import { streamDisconnected } from "./browserPerformance";
 import {
   receivedWorkspaceFrame,
   browserTraffic,
@@ -174,6 +175,8 @@ export class WorkspaceCoordinator {
   constructor(
     private ownerID: string,
     private publish: (value: WorkspaceProjection) => void,
+    private refreshOwnerView?: (revision?: number) => void,
+    private refreshSessionGroups?: (revision?: number) => void,
   ) {}
 
   start() {
@@ -433,6 +436,7 @@ export class WorkspaceCoordinator {
       this.livenessTimer = 0;
       this.socket = null;
       if (this.stopped) return;
+      streamDisconnected("workspace");
       if (event.code === 1008) {
         this.setState("auth_required");
         void this.confirmAccess(generation);
@@ -626,6 +630,9 @@ export class WorkspaceCoordinator {
       this.snapshotID = "";
       this.reconnectAttempt = 0;
       this.commit(next, true);
+      // A save can land between the initial settings read and subscription.
+      this.refreshOwnerView?.();
+      this.refreshSessionGroups?.();
       return;
     }
     if (message.type === "heartbeat") {
@@ -774,6 +781,14 @@ export class WorkspaceCoordinator {
         value.configured_revision >= previous.configured_revision
       )
         target.preparation = value;
+      return true;
+    }
+    if (message.kind === "owner_view" || message.kind === "session_groups") {
+      const revision = (message.data as { revision?: number } | undefined)?.revision;
+      if (snapshot || message.id !== "owner" || !Number.isSafeInteger(message.sequence) ||
+        revision === undefined || !Number.isSafeInteger(revision) || revision < 1) return false;
+      if (message.kind === "session_groups") this.refreshSessionGroups?.(revision);
+      else this.refreshOwnerView?.(revision);
       return true;
     }
     if (message.kind === "conversation_list") {
