@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,36 +97,36 @@ func TestProcessShutdownKeepsLeaseAndMutationGuardUntilClose(t *testing.T) {
 }
 
 func TestShutdownCleanupRetainsShortLeaseAgainstSecondManager(t *testing.T) {
-	repository := &expiringManagerRepository{}
-	parent, stop := context.WithCancel(context.Background())
-	// Keep the lease short enough to exercise renewal beyond its original
-	// validity, but long enough that race instrumentation cannot starve the
-	// renewal goroutine for an entire lease under package-wide CI load.
-	const testTTL = time.Second
-	const testRenewal = 50 * time.Millisecond
-	manager, err := acquireWithTiming(parent, repository, discardLogger(), testTTL, testRenewal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop()
-	time.Sleep(testTTL + 200*time.Millisecond)
-	if manager.MutationContext().Err() != nil {
-		t.Fatal("mutation guard ended during cleanup")
-	}
-	contender, err := acquireWithTiming(context.Background(), repository, discardLogger(), testTTL, testRenewal)
-	if contender != nil || !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatalf("second manager during cleanup = %#v, %v", contender, err)
-	}
-	if err := manager.Close(); err != nil {
-		t.Fatal(err)
-	}
-	contender, err = acquireWithTiming(context.Background(), repository, discardLogger(), testTTL, testRenewal)
-	if err != nil {
-		t.Fatalf("manager after completed cleanup: %v", err)
-	}
-	if err := contender.Close(); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		repository := &expiringManagerRepository{}
+		parent, stop := context.WithCancel(context.Background())
+		const testTTL = time.Second
+		const testRenewal = 50 * time.Millisecond
+		manager, err := acquireWithTiming(parent, repository, discardLogger(), testTTL, testRenewal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		// Cross the original expiry and check between renewal ticks.
+		time.Sleep(testTTL + testRenewal/2)
+		if manager.MutationContext().Err() != nil {
+			t.Fatal("mutation guard ended during cleanup")
+		}
+		contender, err := acquireWithTiming(context.Background(), repository, discardLogger(), testTTL, testRenewal)
+		if contender != nil || !errors.Is(err, ErrAlreadyRunning) {
+			t.Fatalf("second manager during cleanup = %#v, %v", contender, err)
+		}
+		if err := manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		contender, err = acquireWithTiming(context.Background(), repository, discardLogger(), testTTL, testRenewal)
+		if err != nil {
+			t.Fatalf("manager after completed cleanup: %v", err)
+		}
+		if err := contender.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestRenewRejectsLeaseExpiredOnRepositoryClock(t *testing.T) {
@@ -146,35 +147,64 @@ func TestRenewRejectsLeaseExpiredOnRepositoryClock(t *testing.T) {
 }
 
 func TestExpiredManagerIsFencedBeforeDelayedRenewalCompletes(t *testing.T) {
-	repository := &expiringManagerRepository{renewStarted: make(chan struct{}), renewRelease: make(chan struct{})}
-	manager, err := acquireWithTiming(context.Background(), repository, discardLogger(), 80*time.Millisecond, 20*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-repository.renewStarted:
-	case <-time.After(time.Second):
-		t.Fatal("renewal did not start")
-	}
-	select {
-	case <-manager.MutationContext().Done():
-	case <-time.After(time.Second):
-		t.Fatal("expired manager retained mutation rights while renewal RPC was delayed")
-	}
-	contender, err := acquireWithTiming(context.Background(), repository, discardLogger(), 80*time.Millisecond, 20*time.Millisecond)
-	if err != nil {
-		t.Fatalf("contender could not acquire expired lease: %v", err)
-	}
-	if err := manager.MutationContext().Err(); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expired manager mutation error = %v, want DeadlineExceeded", err)
-	}
-	close(repository.renewRelease)
-	if err := manager.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := contender.Close(); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 80 * time.Millisecond
+		const renewal = 20 * time.Millisecond
+		// The local guard starts before the repository grants the lease.
+		// Make the gap observable even with a virtual clock.
+		const grantDelay = time.Millisecond
+		delayFirstGrant := sync.OnceFunc(func() { time.Sleep(grantDelay) })
+		repository := &expiringManagerRepository{
+			now: func() time.Time {
+				delayFirstGrant()
+				return time.Now()
+			},
+			renewStarted: make(chan struct{}),
+			renewRelease: make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(repository.renewRelease) })
+		defer release()
+		acquire := func() (*Manager, error) {
+			return acquireWithTiming(context.Background(), repository, discardLogger(), ttl, renewal)
+		}
+		start := time.Now()
+		manager, err := acquire()
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-repository.renewStarted
+		<-manager.MutationContext().Done()
+		if elapsed := time.Since(start); elapsed != ttl {
+			t.Fatalf("local guard expired after %v, want %v", elapsed, ttl)
+		}
+		if err := manager.MutationContext().Err(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired manager mutation error = %v, want DeadlineExceeded", err)
+		}
+		if contender, err := acquire(); contender != nil || !errors.Is(err, ErrAlreadyRunning) {
+			t.Fatalf("contender before repository expiry = %#v, %v", contender, err)
+		}
+		time.Sleep(grantDelay)
+		contender, err := acquire()
+		if err != nil {
+			t.Fatalf("contender could not acquire expired lease: %v", err)
+		}
+
+		// Let the delayed RPC finish before Close can cancel either manager.
+		release()
+		<-manager.done
+		if manager.Err() == nil || !errors.Is(manager.MutationContext().Err(), context.DeadlineExceeded) {
+			t.Fatal("delayed renewal did not leave the expired manager fenced")
+		}
+		if err := manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !contender.renewOnce() {
+			t.Fatal("new holder lost its lease after the old manager closed")
+		}
+		if err := contender.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func discardLogger() *slog.Logger {

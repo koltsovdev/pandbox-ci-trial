@@ -16,10 +16,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// DiagnosticCollectionInterval is the Manager's periodic runtime diagnostics cadence.
+const DiagnosticCollectionInterval = 30 * time.Second
+
 const (
-	defaultInventoryTimeout = 5 * time.Second
-	defaultRuntimeTimeout   = 5 * time.Second
-	defaultCollectorWorkers = 4
+	defaultInventoryTimeout  = 5 * time.Second
+	defaultRuntimeTimeout    = 5 * time.Second
+	defaultCollectorWorkers  = 4
+	diagnosticBudgetInterval = 30 * time.Second
+	diagnosticFreshness      = 90 * time.Second
+	periodicPerInterval      = 15
+	retentionGapsPerInterval = 10
 )
 
 type Runtime interface {
@@ -29,6 +36,10 @@ type Runtime interface {
 
 type Collector struct {
 	inventoryWindow diagnostics.Window
+	budgetMu        sync.Mutex
+	budgetUntil     time.Time
+	periodicUsed    int
+	gapsUsed        int
 	failureMu       sync.Mutex
 	failures        map[string]collectorFailure
 	sessions        interface {
@@ -42,6 +53,7 @@ type Collector struct {
 	workers          int
 	collectMu        sync.Mutex
 	knownRuntimes    map[string]knownRuntime
+	cursors          cursorFile
 	pidHistory       *PIDHistory
 	now              func() time.Time
 }
@@ -59,7 +71,8 @@ type knownRuntime struct {
 type collectionResult struct {
 	sandbox     appRuntime.Sandbox
 	incarnation string
-	err         error
+	confirmed   uint64
+	oldEvents   int64
 }
 
 type diagnosticsResponse struct {
@@ -106,6 +119,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 	// and incorrectly retire a runtime observed by the other pass.
 	c.collectMu.Lock()
 	defer c.collectMu.Unlock()
+	defer func() { c.recorder.reportTelemetryLoss(c.now()) }()
 
 	inventoryStarted := time.Now()
 	inventoryCtx, cancelInventory := context.WithTimeout(ctx, c.inventoryTimeout)
@@ -157,19 +171,25 @@ func (c *Collector) Collect(ctx context.Context) error {
 		}
 	}
 
+	for container := range c.cursors.byContainer {
+		if _, present := inventory[container]; !present {
+			c.cursors.update(container, auditCursor{})
+		}
+	}
 	results := make(chan collectionResult, len(candidates))
 	var group errgroup.Group
 	group.SetLimit(c.workers)
 	for _, sandbox := range candidates {
 		sandbox := sandbox
 		group.Go(func() error {
-			incarnation, collectErr := c.collectRuntime(ctx, sandbox)
-			results <- collectionResult{sandbox: sandbox, incarnation: incarnation, err: collectErr}
+			collected, collectErr := c.collectRuntime(ctx, sandbox)
+			results <- collected
 			return collectErr
 		})
 	}
 	result := group.Wait()
 	close(results)
+	var oldEvents int64
 	for collected := range results {
 		// A successful authenticated handshake confirms the incarnation even
 		// when the following diagnostics request fails. Retaining that mapping
@@ -177,6 +197,8 @@ func (c *Collector) Collect(ctx context.Context) error {
 		if collected.incarnation == "" {
 			continue
 		}
+		oldEvents += collected.oldEvents
+		c.cursors.update(collected.sandbox.ContainerID, auditCursor{collected.incarnation, collected.confirmed})
 		previous, hadPrevious := c.knownRuntimes[collected.sandbox.ContainerID]
 		if hadPrevious && previous.incarnation != collected.incarnation {
 			delete(seen, previous.incarnation)
@@ -186,6 +208,13 @@ func (c *Collector) Collect(ctx context.Context) error {
 		}
 		c.knownRuntimes[collected.sandbox.ContainerID] = knownRuntime{sessionID: collected.sandbox.SessionID, incarnation: collected.incarnation}
 		seen[collected.incarnation] = struct{}{}
+	}
+	diagnostics.CountTraffic("runtime_bridge_stats", "diagnostic_passes", 1)
+	diagnostics.CountTraffic("runtime_bridge_stats", "diagnostic_events_over_5m", oldEvents)
+	if ctx.Err() == nil {
+		if err := c.cursors.save(c.recorder.installationID); err != nil {
+			c.logger.Warn("Cannot save diagnostic cursors", "error", err)
+		}
 	}
 	for _, incarnation := range c.recorder.RetainRuntimes(seen) {
 		c.recorder.Record(Event{Action: "runtime_unavailable", ResourceType: "runtime", ResourceID: incarnation, RuntimeIncarnation: incarnation, Reason: "container_missing", Outcome: "lost"})
@@ -206,15 +235,74 @@ func (c *Collector) removeKnownRuntime(sandbox appRuntime.Sandbox, known knownRu
 	}
 }
 
-func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sandbox) (incarnationResult string, resultErr error) {
+type telemetryAdmission uint8
+
+const (
+	telemetryAdmit telemetryAdmission = iota
+	telemetrySkip
+	telemetryBudgetShed
+)
+
+// Periodic samples and periodic-only retention notices are best-effort. An old
+// Manager cursor must not replay the journal's sample history at drain speed.
+func (c *Collector) admitTelemetry(event *Event) telemetryAdmission {
+	periodic := event.Action == "diagnostic_snapshot_part" && event.Reason == "periodic"
+	// Missing legacy counts are ambiguous. Preserve them along with mixed
+	// and critical loss evidence, regardless of age or remaining budget.
+	retentionGap := event.periodicRetentionGap()
+	if !periodic && !retentionGap {
+		return telemetryAdmit
+	}
+	now := c.now()
+	at := event.OccurredAt
+	if periodic {
+		if !event.Liveness.validSnapshotPart() {
+			return telemetrySkip
+		}
+		if event.Liveness.PartIndex != 0 {
+			return telemetrySkip
+		}
+		if event.Liveness.CapturedAt != nil {
+			at = *event.Liveness.CapturedAt
+		}
+		// Existing agents can still write multipart snapshots. Keep their
+		// searchable projection without publishing an incomplete attachment.
+		if event.Liveness.PartCount != 1 || len(event.Liveness.SnapshotData) > snapshotBase64Bytes {
+			event.Liveness.PartCount = 0
+			event.Liveness.SnapshotData = ""
+			event.Liveness.Checksum = ""
+		}
+	}
+	if at.IsZero() || at.Before(now.Add(-diagnosticFreshness)) {
+		return telemetrySkip
+	}
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	if !now.Before(c.budgetUntil) {
+		c.budgetUntil = now.Add(diagnosticBudgetInterval)
+		c.periodicUsed, c.gapsUsed = 0, 0
+	}
+	used, limit := &c.periodicUsed, periodicPerInterval
+	if retentionGap {
+		used, limit = &c.gapsUsed, retentionGapsPerInterval
+	}
+	if *used >= limit {
+		return telemetryBudgetShed
+	}
+	(*used)++
+	return telemetryAdmit
+}
+
+func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sandbox) (result collectionResult, resultErr error) {
+	result.sandbox = sandbox
 	started := time.Now()
 	stage := "agent_connect"
 	defer func() {
 		if resultErr != nil {
 			resultErr = diagnostics.At(stage, stage+"_failed", started, resultErr, slog.String("sandbox_id", sandbox.SessionID), slog.String("container_id", sandbox.ContainerID), slog.String("collection_type", "runtime_diagnostics"), slog.Int64("budget_ms", c.runtimeTimeout.Milliseconds()))
 		}
-		if incarnationResult != "" {
-			sandbox.RuntimeIncarnation = incarnationResult
+		if result.incarnation != "" {
+			sandbox.RuntimeIncarnation = result.incarnation
 		}
 		c.observeCollection(parent, sandbox, started, resultErr)
 	}()
@@ -223,7 +311,7 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 	bridge, err := c.runtime.OpenAgent(ctx, sandbox)
 	if err != nil {
 		c.recorder.ObserveCollectionFailure()
-		return "", err
+		return result, err
 	}
 	defer bridge.Close()
 	stage = "agent_identity"
@@ -231,7 +319,7 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 	if appRuntime.ObserveRuntimeCompatibility(identity.Role, identity.Protocol, identity.Contract, nil).State != appRuntime.CompatibilityCompatible ||
 		identity.SessionID != sandbox.SessionID || identity.Role != sandbox.Role || identity.Incarnation == "" {
 		c.recorder.ObserveCollectionFailure()
-		return "", fmt.Errorf("runtime agent identity mismatch: %+v", identity)
+		return result, fmt.Errorf("runtime agent identity mismatch: %+v", identity)
 	}
 	var frozen session.Record
 	if c.sessions != nil && sandbox.Role == appRuntime.RoleWorkspace {
@@ -239,7 +327,13 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 	}
 	stage = "diagnostics_request"
 	incarnation := identity.Incarnation
+	result.incarnation = incarnation
+	if saved := c.cursors.byContainer[sandbox.ContainerID]; saved.Incarnation == incarnation {
+		result.confirmed = saved.Sequence
+		c.recorder.AdvanceSequence(incarnation, saved.Sequence)
+	}
 	cursor := c.recorder.LastSequence(incarnation)
+	cutoff := c.now().Add(-5 * time.Minute)
 	var through uint64
 	var latestMetrics RuntimeMetrics
 	for {
@@ -252,9 +346,19 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 			request["through_sequence"] = through
 		}
 		var response diagnosticsResponse
-		if collectErr := callDiagnostics(ctx, bridge, request, requestID, &response); collectErr != nil {
+		collectErr := callDiagnostics(ctx, bridge, request, requestID, &response)
+		// A replacement journal can start over even under the same identity.
+		// Retry only the initial request, never an unrelated transport failure.
+		var agentErr *appRuntime.AgentError
+		if through == 0 && cursor > 0 && ((errors.As(collectErr, &agentErr) && agentErr.Code == "invalid_cursor") ||
+			(collectErr == nil && response.Audit.LatestSequence < cursor)) {
+			c.recorder.resetSequence(incarnation)
+			cursor, result.confirmed = 0, 0
+			continue
+		}
+		if collectErr != nil {
 			c.recorder.ObserveCollectionFailure()
-			return incarnation, collectErr
+			return result, collectErr
 		}
 		if through == 0 {
 			through = response.Audit.ThroughSequence
@@ -267,11 +371,17 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 			c.recorder.Record(Event{Action: "audit_replay_gap", SandboxID: sandbox.SessionID, ResourceType: "runtime", ResourceID: incarnation, RuntimeIncarnation: incarnation, Reason: "retention_exhausted", Outcome: "detected"})
 		}
 		for _, event := range response.Audit.Events {
-			event.InstallationID = ""
-			event.SandboxID = sandbox.SessionID
 			if event.RuntimeIncarnation == "" {
 				event.RuntimeIncarnation = incarnation
 			}
+			if event.Sequence > c.recorder.LastSequence(event.RuntimeIncarnation) {
+				if admission := c.admitTelemetry(&event); admission != telemetryAdmit {
+					c.recorder.skipTelemetry(event, admission)
+					continue
+				}
+			}
+			event.InstallationID = ""
+			event.SandboxID = sandbox.SessionID
 			event.ImageID = sandbox.ImageID
 			event.RuntimeContract = sandbox.RuntimeContract
 			event.ArtifactKey, event.Platform, event.CodexVersion = "", "", ""
@@ -289,8 +399,10 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 					event.CapabilityEvidence = tool.CapabilityEvidence
 				}
 			}
-			if _, err := c.recorder.RecordAgentDurable(event); err != nil {
-				return incarnation, fmt.Errorf("durable diagnostic acceptance: %w", err)
+			if accepted, err := c.recorder.RecordAgentDurable(event); err != nil {
+				return result, fmt.Errorf("durable diagnostic acceptance: %w", err)
+			} else if accepted && !event.OccurredAt.IsZero() && event.OccurredAt.Before(cutoff) {
+				result.oldEvents++
 			}
 		}
 		c.recorder.ReplaceRuntime(incarnation, response.Metrics)
@@ -304,18 +416,20 @@ func (c *Collector) collectRuntime(parent context.Context, sandbox appRuntime.Sa
 		}
 		if next < cursor {
 			c.recorder.ObserveCollectionFailure()
-			return incarnation, errors.New("runtime diagnostics cursor moved backwards")
+			return result, errors.New("runtime diagnostics cursor moved backwards")
 		}
+		// Never persist the recorder's per-event progress on a partial page.
+		result.confirmed = next
 		c.recorder.AdvanceSequence(incarnation, next)
 		if !response.Audit.HasMore {
 			if c.pidHistory != nil {
 				c.pidHistory.Observe(sandbox, incarnation, latestMetrics, c.now().UTC())
 			}
-			return incarnation, nil
+			return result, nil
 		}
 		if next == cursor {
 			c.recorder.ObserveCollectionFailure()
-			return incarnation, errors.New("runtime diagnostics page made no progress")
+			return result, errors.New("runtime diagnostics page made no progress")
 		}
 		cursor = next
 	}

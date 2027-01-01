@@ -39,6 +39,10 @@ export function readingAt(points: PlotPoint[], time: number, step: number) {
 export const bytesToGiB = (bytes: number) => bytes / 1024 ** 3;
 export const gib = (bytes: number) => `${bytesToGiB(bytes).toFixed(1)} GiB`;
 export const vcpu = (value: number) => `${value.toFixed(2)} vCPU`;
+// CPU in the Resources summary and its sandbox table: one unit and precision.
+const vcpuNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+export const formatVCPU = (value: number) => vcpuNumber.format(value);
+export const vcpuAmount = (value: number) => `${formatVCPU(value)} vCPU`;
 
 export function coverageText(coverage?: MetricCoverage) {
   if (!coverage || coverage.expected === 0) return undefined;

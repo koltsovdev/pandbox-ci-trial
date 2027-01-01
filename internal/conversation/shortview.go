@@ -14,14 +14,16 @@ import (
 // fullOnlyFields are fields only the stored event has, of any type.
 var fullOnlyFields = []string{
 	"arguments_json", "result_json", "content_json", "changes_json", "content_items_json", "namespace_json",
-	"command_actions_json", "cwd", "input_recovered",
+	"command_actions_json", "cwd", "input_recovered", "instructions_follow", "asks_questions", "environment_guide",
 }
 
-// processViewFields and subagentViewFields are what a client sees of the
-// new types: identity, never instructions, settings or a subagent's content.
+// processViewFields, messengerViewFields and subagentViewFields are what a
+// client sees of the new types: identity and state, never instructions,
+// settings, the text of a notice or a subagent's content.
 var (
-	processViewFields  = []string{"reason"}
-	subagentViewFields = []string{"kind", "phase", "tool_id", "name", "status", "tool", "parent_tool_use_id", "agent_id", "task_id", "thread_id", "reason"}
+	processViewFields   = []string{"reason"}
+	messengerViewFields = []string{"state"}
+	subagentViewFields  = []string{"kind", "phase", "tool_id", "name", "status", "tool", "parent_tool_use_id", "agent_id", "task_id", "thread_id", "reason"}
 )
 
 // ShortView is the event as the stream serves it. An event without the
@@ -80,6 +82,8 @@ func (e Event) ShortView() Event {
 		cut("description", limit(descriptionLimit))
 	case EventAgentProcess:
 		data = only(data, processViewFields)
+	case EventAgentMessenger:
+		data = only(data, messengerViewFields)
 	case EventAgentSubagent:
 		// Every served field is an identity or a label: each one is cut
 		// like the provider IDs and names of the other types.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"time"
 )
 
 // save writes the full conversation state, then stores the events it
@@ -18,10 +19,25 @@ func (r *runner) save() error {
 		r.dirty = true
 		return nil
 	}
-	if err := r.writeState(); err != nil {
+	timing := r.admission
+	if !timing.timeSave() {
+		timing = nil
+	} else {
+		defer timing.endSave()
+	}
+	step := time.Now()
+	err := r.writeState()
+	if timing != nil {
+		timing.stateWrite += since(step)
+		step = time.Now()
+	}
+	if err != nil {
 		return err
 	}
 	r.publish()
+	if timing != nil {
+		timing.publish += since(step)
+	}
 	if r.fenced {
 		return ErrConflict
 	}
@@ -36,7 +52,11 @@ func (r *runner) save() error {
 		// write empties its outbox, so the runner can end.
 		r.writeState()
 	}
+	step = time.Now()
 	r.runSaved()
+	if timing != nil {
+		timing.wake += since(step)
+	}
 	return nil
 }
 
@@ -141,11 +161,15 @@ func (r *runner) publish() {
 	if len(r.unsent) == 0 {
 		return
 	}
-	stored, size := 0, 0
+	stored, size, unread := 0, 0, false
 	for _, event := range r.unsent {
 		if err := r.insertEvent(event); err != nil {
 			if errors.Is(err, ErrConflict) {
-				// Another owner numbers this conversation's events.
+				// Another owner numbers this conversation's events. The ones
+				// stored before are in the session list's count.
+				if unread {
+					r.service.notifyConversationActivity(r.conv)
+				}
 				r.fence(r.conv.Revision)
 				return
 			}
@@ -153,6 +177,7 @@ func (r *runner) publish() {
 			break
 		}
 		stored++
+		unread = unread || event.CountsAsUnread()
 		size += eventSize(event)
 		r.storedSeq = max(r.storedSeq, event.Seq)
 		r.auditSandboxMessageOutcome(event)
@@ -164,6 +189,9 @@ func (r *runner) publish() {
 	r.sizeOutbox(-size)
 	r.outboxStale = true
 	r.service.notify(r.conv.ID)
+	if unread {
+		r.service.notifyConversationActivity(r.conv)
+	}
 	r.service.requestRetention(false)
 }
 
@@ -284,6 +312,7 @@ func (r *runner) setStatus(status Status, reason string) {
 		// Its message keys and outcomes are kept until the history limit
 		// removes its whole message set (it is settled by then).
 		r.settleInbox()
+		r.closeRoomQuestions()
 		r.settleAllOperations()
 		r.afterSave(r.archive)
 	}

@@ -82,11 +82,11 @@ func TestMattermostFileDeliveryRequiresTheExactAssociation(t *testing.T) {
 		{"authority changed after read", "closed", delivery.Refused, false, 0, 0, 0},
 		{"room stopped after read", "stop", delivery.Skipped, false, 0, 0, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, withVirtualTime(func(t *testing.T) {
 			var mu sync.Mutex
 			uploads, posts, infos := 0, 0, 0
 			var pendingID string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := pipeServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				switch r.Method + " " + r.URL.Path {
@@ -197,7 +197,7 @@ func TestMattermostFileDeliveryRequiresTheExactAssociation(t *testing.T) {
 				}
 				return []byte("data"), nil
 			})
-			w := &worker{service: New(Dependencies{Exports: exports}), owner: "owner", client: newClient(server.URL, "fixture"),
+			w := &worker{service: New(Dependencies{Exports: exports}), owner: "owner", client: pipeClient(server, "fixture"),
 				scope: chatintegrations.Instance{ID: "instance"}}
 			if tc.mode == "busy" {
 				for i := 0; i < maxConcurrentFileDeliveries; i++ {
@@ -272,7 +272,7 @@ func TestMattermostFileDeliveryRequiresTheExactAssociation(t *testing.T) {
 			if uploads != tc.uploads || posts != tc.posts || infos != tc.infos {
 				t.Fatalf("upload/post/info = %d/%d/%d, want %d/%d/%d", uploads, posts, infos, tc.uploads, tc.posts, tc.infos)
 			}
-		})
+		}))
 	}
 }
 

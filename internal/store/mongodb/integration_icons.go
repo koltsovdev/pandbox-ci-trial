@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/koltsovdev/pandbox/internal/integrationicons"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -57,14 +58,20 @@ func (s *Store) ResetIntegrationIcon(ctx context.Context, owner, service string)
 }
 
 func (s *Store) updateIntegrationIcon(ctx context.Context, owner, service, operation string, value any) error {
+	if err := s.checkMutation(); err != nil {
+		return err
+	}
 	if !integrationicons.ValidSlot(service) {
 		return integrationicons.ErrFormat
 	}
 	result, err := s.database.Collection(InstallationsCollection).UpdateOne(ctx, bson.M{"_id": "installation"}, bson.M{
 		operation: bson.M{integrationIconOwnerPath(owner) + "." + service: value},
 	})
-	if err == nil && result.MatchedCount != 1 {
+	if err != nil {
+		return &writeoutcome.UnconfirmedError{Err: err}
+	}
+	if result.MatchedCount != 1 {
 		return mongo.ErrNoDocuments
 	}
-	return err
+	return nil
 }

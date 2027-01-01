@@ -15,10 +15,12 @@ import (
 // reads from this incarnation without operator intervention.
 var ErrWorkspaceFileUnavailable = errors.New("workspace file access is unavailable")
 
+const MaxWorkspaceFilePathBytes = 4096
+
 // ValidWorkspaceFilePath accepts one clean relative file path. The runtime
 // also opens it under a trusted root, regardless of how the path was checked.
 func ValidWorkspaceFilePath(relative string) bool {
-	if len(relative) > 4096 || relative == "." || !fs.ValidPath(relative) ||
+	if len(relative) > MaxWorkspaceFilePathBytes || relative == "." || !fs.ValidPath(relative) ||
 		strings.Contains(relative, "\\") || strings.IndexFunc(relative, unicode.IsControl) >= 0 {
 		return false
 	}
