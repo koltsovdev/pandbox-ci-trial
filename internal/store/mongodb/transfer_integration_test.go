@@ -8,11 +8,12 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/koltsovdev/pandbox/internal/conversation"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -36,6 +37,29 @@ func rawMongoStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = store.Close(context.Background()) })
 	return store
+}
+
+// Tests of individual collections use the production validators and indexes
+// in a fresh database. Startup and migration tests still open the full store.
+func mongoStoreWithCollections(t *testing.T, names ...string) (*Store, context.Context) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+	store := rawMongoStore(t)
+	validators := collectionValidators()
+	for _, name := range names {
+		validator, ok := validators[name]
+		if !ok {
+			t.Fatalf("missing validator for %s", name)
+		}
+		if err := store.database.CreateCollection(ctx, name, validatedCollectionOptions(validator)); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	if err := store.ensureIndexesOf(ctx, names); err != nil {
+		t.Fatal(err)
+	}
+	return store, ctx
 }
 
 // The validators and indexes of the release before the transfer, as it
@@ -131,12 +155,16 @@ func writeLegacyBase(t *testing.T, store *Store, now time.Time) {
 	if _, err := db.Collection(ConversationMessagesCollection).InsertMany(ctx, messages); err != nil {
 		t.Fatal(err)
 	}
-	settings := conversation.DefaultSettings()
-	settings.Revision = 1
+	settings := transferredPairSettings()
 	if _, err := db.Collection(InstallationsCollection).InsertOne(ctx, bson.M{"_id": "installation", "installation_id": strings.Repeat("1", 32), "created_at": now,
 		legacySettingsField: bson.M{pairSettingsKey("owner"): settings}}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func transferredPairSettings() bson.D {
+	return bson.D{{Key: "revision", Value: int64(1)}, {Key: "idle_minutes", Value: 15},
+		{Key: "max_message_chars", Value: 20_000}, {Key: "queue_limit", Value: 10}, {Key: "messages_per_minute", Value: 10}}
 }
 
 func storedCollectionNames(t *testing.T, store *Store) []string {
@@ -202,9 +230,7 @@ func requireTransferred(t *testing.T, store *Store) {
 	if err != nil || len(events) != 2 || events[0].ConversationID != "open" || events[1].Seq != 2 {
 		t.Fatalf("events = %+v %v", events, err)
 	}
-	if settings, err := store.LoadSettings(ctx, "owner"); err != nil || settings.Revision != 1 {
-		t.Fatalf("settings = %+v %v", settings, err)
-	}
+	assertRetiredPairSettings(t, store, "owner", transferredPairSettings())
 	if _, err := store.CommandByKey(ctx, "ended", "send-1"); err != nil {
 		t.Fatalf("message key after the transfer: %v", err)
 	}
@@ -364,14 +390,64 @@ func TestTransferSettlesValidatorsAndIndexesInItsBudget(t *testing.T) {
 func TestStartReadsOnlyACollectionWhoseSchemaChanged(t *testing.T) {
 	store := pairMongoStore(t)
 	ctx := t.Context()
+	var changes atomic.Int32
+	start := storeWith(t, store, "validator-restart", &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		if e.CommandName == "collMod" {
+			if name := e.Command.Lookup("collMod").StringValue(); name != ConversationEventsCollection {
+				t.Errorf("unexpected collMod on %s", name)
+			}
+			changes.Add(1)
+		}
+	}})
+	target := conversationEventValidator()
+	withMinimum := func(n any) bson.M {
+		v := conversationEventValidator()
+		v["$jsonSchema"].(bson.M)["properties"].(bson.M)["seq"].(bson.M)["minimum"] = n
+		return v
+	}
+	for _, tc := range []struct {
+		name   string
+		option bson.E
+		want   int32
+	}{
+		{"changed minimum", bson.E{Key: "validator", Value: withMinimum(0)}, 1},
+		{"disabled validation", bson.E{Key: "validationLevel", Value: "off"}, 1},
+		{"warnings only", bson.E{Key: "validationAction", Value: "warn"}, 1},
+		{"equivalent double", bson.E{Key: "validator", Value: withMinimum(1.0)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.database.RunCommand(ctx, bson.D{{Key: "collMod", Value: ConversationEventsCollection}, tc.option}).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := start.Initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := changes.Swap(0); got != tc.want {
+				t.Fatalf("collMod count = %d, want %d", got, tc.want)
+			}
+			current, err := store.currentValidators(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !current[ConversationEventsCollection].enforces(target) {
+				t.Fatal("event validation was not restored")
+			}
+		})
+	}
 	// A document no validator would accept, written past validation: a
 	// start with the schema unchanged does not read the collection for it.
 	if err := store.database.RunCommand(ctx, bson.D{{Key: "insert", Value: ConversationEventsCollection},
 		{Key: "documents", Value: bson.A{bson.M{"_id": "foreign", "note": "not an event"}}}, {Key: "bypassDocumentValidation", Value: true}}).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Initialize(ctx); err != nil {
-		t.Fatalf("a start with the schema unchanged read the history: %v", err)
+	// Rebuild the target maps repeatedly to vary BSON key order.
+	for i := range 20 {
+		if err := start.Initialize(ctx); err != nil {
+			t.Fatalf("unchanged start %d read the history: %v", i+1, err)
+		}
+		if got := changes.Swap(0); got != 0 {
+			t.Fatalf("unchanged start %d: %d collMod commands", i+1, got)
+		}
 	}
 	// Another schema stored (as a release before or after would): read once.
 	if err := store.setValidator(ctx, ConversationEventsCollection, legacyEventValidator()); err != nil {

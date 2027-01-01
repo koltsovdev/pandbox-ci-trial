@@ -16,6 +16,8 @@ import (
 	"github.com/koltsovdev/pandbox/internal/session"
 )
 
+func anyoneMayWrite(context.Context) error { return nil }
+
 type budgetRepository struct {
 	policies map[string]OutputPolicy
 	failSave bool
@@ -223,7 +225,7 @@ func TestOutputBudgetLostAcknowledgementRemainsCharged(t *testing.T) {
 	}
 	runtime.unreachable["a"] = true
 	p, _ = b.View(t.Context(), "owner")
-	if _, err := b.Update(t.Context(), "owner", p.Revision, MinimumExecutionOutputStorageLimit); err != nil {
+	if _, err := b.Update(t.Context(), "owner", p.Revision, MinimumExecutionOutputStorageLimit, anyoneMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Reconcile(t.Context(), "owner"); err != nil {
@@ -242,15 +244,38 @@ func TestOutputBudgetSaveFailurePreventsCommandsAndCASProtectsPolicy(t *testing.
 	}
 	repo.failSave = false
 	p, _ := b.View(t.Context(), "owner")
-	p, err := b.Update(t.Context(), "owner", p.Revision, 3*OutputAllocationUnit)
+	p, err := b.Update(t.Context(), "owner", p.Revision, 3*OutputAllocationUnit, anyoneMayWrite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = b.Update(t.Context(), "owner", p.Revision-1, OutputAllocationUnit); !errors.Is(err, ErrOutputPolicyConflict) {
+	if _, err = b.Update(t.Context(), "owner", p.Revision-1, OutputAllocationUnit, anyoneMayWrite); !errors.Is(err, ErrOutputPolicyConflict) {
 		t.Fatal("stale setting overwrote saved policy")
 	}
 	if err = b.Ensure(t.Context(), "owner", "a"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Whoever asked for the change may lose the right to it while the change waits
+// for the ledger.
+func TestOutputPolicyAsksRightBeforeTheWrite(t *testing.T) {
+	b, repository, _, _ := budgetFixture(t)
+	p, err := b.View(t.Context(), "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, asked := errors.New("revoked"), 0
+	refuse := func(context.Context) error {
+		if asked++; len(b.gate) != 1 {
+			t.Error("asked before the change had the ledger")
+		}
+		return refused
+	}
+	if _, err := b.Update(t.Context(), "owner", p.Revision, OutputAllocationUnit, refuse); !errors.Is(err, refused) || asked != 1 {
+		t.Fatalf("refused change = %v, asked %d times", err, asked)
+	}
+	if saved := repository.policies["owner"]; saved.Revision != p.Revision || saved.Requested != p.Requested {
+		t.Fatalf("a refused change was saved: %+v", saved)
 	}
 }
 
@@ -287,6 +312,8 @@ func TestTwentySandboxesShareOneDefaultGiB(t *testing.T) {
 }
 func TestQuotaContractionCannotReassignUnreachableRetainedGrant(t *testing.T) {
 	b, _, runtime, _ := budgetFixture(t)
+	applied := 0
+	b.OnApplied(func(string) { applied++ })
 	for _, id := range []string{"a", "b"} {
 		if err := b.Ensure(t.Context(), "owner", id); err != nil {
 			t.Fatal(err)
@@ -297,7 +324,7 @@ func TestQuotaContractionCannotReassignUnreachableRetainedGrant(t *testing.T) {
 	if !p.UsageKnown || p.Retained != 0 {
 		t.Fatalf("expected observations of empty grants before contraction: %+v", p)
 	}
-	if _, err := b.Update(t.Context(), "owner", p.Revision, OutputAllocationUnit); err != nil {
+	if _, err := b.Update(t.Context(), "owner", p.Revision, OutputAllocationUnit, anyoneMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Reconcile(t.Context(), "owner"); err != nil {
@@ -315,6 +342,9 @@ func TestQuotaContractionCannotReassignUnreachableRetainedGrant(t *testing.T) {
 	p, _ = b.View(t.Context(), "owner")
 	if p.Effective != p.Requested || charged(p) > p.Requested || p.Status != "applied" {
 		t.Fatalf("contraction did not recover: %+v", p)
+	}
+	if err := b.Reconcile(t.Context(), "owner"); err != nil || applied != 2 {
+		t.Fatalf("blocked, applied and unchanged told %d times (%v)", applied, err)
 	}
 }
 
@@ -401,7 +431,7 @@ func TestOutputPolicyWaitRespectsCancellationWhileStoreIsBlocked(t *testing.T) {
 				case "view":
 					_, err = budget.View(ctx, "owner")
 				case "update":
-					_, err = budget.Update(ctx, "owner", 1, OutputAllocationUnit)
+					_, err = budget.Update(ctx, "owner", 1, OutputAllocationUnit, anyoneMayWrite)
 				case "ensure":
 					err = budget.Ensure(ctx, "owner", "a")
 				case "reconcile":

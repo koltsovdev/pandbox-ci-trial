@@ -28,10 +28,10 @@ import (
 // ---- repository ----
 
 type memoryRepository struct {
-	mu       sync.Mutex
-	pairs    map[string]Conversation
-	events   map[string][]Event
-	settings map[string]Settings
+	mu     sync.Mutex
+	pairs  map[string]Conversation
+	events map[string][]Event
+
 	// links are the stored subagent links; failLinkInserts fails that many
 	// inserts, lostLinkAcks stores that many but reports an error,
 	// failLinkLookups fails that many reads; linkLookups counts the reads.
@@ -78,6 +78,8 @@ type memoryRepository struct {
 	commands              map[string]OperationCommand
 	operationOutcomes     map[string]Operation
 	failOperationOutcomes int
+	// Simulate a competing insert between a key miss and its reservation.
+	beforeOperationInsert func(OperationCommand)
 	// failPayloads fails that many payload inserts (nothing stored);
 	// lostPayloadAcks stores that many and reports an error. failOutcomes
 	// fails that many outcome inserts; failPayloadReads that many reads.
@@ -89,12 +91,16 @@ type memoryRepository struct {
 	recent                                    map[string]RecentConfiguration
 	failConfigurations, lostConfigurationAcks int
 	configurationWrites                       int
+	// reads are the read places; readWrites counts the writes that reached
+	// the store, failReads fails that many of them after they are applied.
+	reads                 map[string]uint64
+	readWrites, failReads int
 }
 
 func newMemoryRepository() *memoryRepository {
-	return &memoryRepository{pairs: map[string]Conversation{}, events: map[string][]Event{}, settings: map[string]Settings{},
+	return &memoryRepository{pairs: map[string]Conversation{}, events: map[string][]Event{},
 		payloads: map[string]MessagePayload{}, outcomes: map[string]Message{},
-		commands: map[string]OperationCommand{}, operationOutcomes: map[string]Operation{}, recent: map[string]RecentConfiguration{}}
+		commands: map[string]OperationCommand{}, operationOutcomes: map[string]Operation{}, recent: map[string]RecentConfiguration{}, reads: map[string]uint64{}}
 }
 
 // newerSuccess orders recent configurations as the store does: by
@@ -220,6 +226,10 @@ func (m *memoryRepository) CommandByKey(_ context.Context, conversationID, key s
 func (m *memoryRepository) InsertOperationCommand(_ context.Context, c OperationCommand) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if hook := m.beforeOperationInsert; hook != nil {
+		m.beforeOperationInsert = nil
+		hook(c)
+	}
 	id := c.ConversationID + "/op/" + c.OperationID
 	if _, exists := m.commands[id]; exists || m.keyTakenLocked(c.ConversationID, c.IdempotencyKey) {
 		return false, nil
@@ -561,30 +571,6 @@ func (m *memoryRepository) SubagentLinkByID(_ context.Context, id string) (Subag
 	return link, ok, nil
 }
 
-func (m *memoryRepository) LoadSettings(_ context.Context, owner string) (Settings, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if value, ok := m.settings[owner]; ok {
-		return value, nil
-	}
-	return DefaultSettings(), nil
-}
-
-func (m *memoryRepository) SaveSettings(_ context.Context, owner string, value Settings, expected int64) (Settings, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	current, ok := m.settings[owner]
-	if !ok {
-		current = DefaultSettings()
-	}
-	if current.Revision != expected {
-		return Settings{}, ErrSettingsConflict
-	}
-	value.Revision = expected + 1
-	m.settings[owner] = value
-	return value, nil
-}
-
 // clonePair deep-copies every field, like the Mongo store (which also keeps
 // the json:"-" fields).
 func clonePair(p Conversation) Conversation { return p.Clone() }
@@ -632,12 +618,17 @@ type fakeSandboxes struct {
 	// recovery is the sandbox's automatic recovery, when one runs or stopped.
 	recovery *session.RecoveryLifecycle
 	// records are what a create stored of each sandbox by ID: its owner,
-	// its one-word name (the free names in order, as the store assigns
-	// them), its repository and its messenger option. listErr fails every
+	// its one-word name (fakeSandboxNames in order), its repository and its messenger option. listErr fails every
 	// List.
 	records           map[string]session.Record
 	listErr           error
 	readWorkspaceFile func(string, string, string, int64) ([]byte, error)
+}
+
+// fakeSandboxNames are the names created sandboxes get, in order.
+var fakeSandboxNames = []string{
+	"io", "europa", "ganymede", "callisto", "amalthea", "thebe", "adrastea", "metis",
+	"himalia", "elara", "lysithea", "leda", "ananke", "carme", "pasiphae", "sinope",
 }
 
 func (f *fakeSandboxes) ReadWorkspaceFile(_ context.Context, _ string, sessionID, incarnation, path string, limit int64) ([]byte, error) {
@@ -666,7 +657,7 @@ func (f *fakeSandboxes) Create(_ context.Context, request session.CreateRequest)
 		f.records[id] = session.Record{ID: id, OwnerID: request.OwnerID, RepositoryID: request.RepositoryID, Messenger: request.Messenger,
 			MessengerScope: request.MessengerScope,
 			LaunchMode:     request.LaunchMode, Capabilities: slices.Clone(request.Capabilities),
-			DisplayIdentity: &session.DisplayIdentity{Name: session.DisplayNames()[slot]}, NamespaceSlot: &slot}
+			DisplayIdentity: &session.DisplayIdentity{Name: fakeSandboxNames[slot]}, NamespaceSlot: &slot}
 	}
 	return session.Record{ID: id, OwnerID: request.OwnerID, Status: session.StateProvisioning}, nil
 }
@@ -1560,9 +1551,22 @@ func (f *fakeExecutions) broadcastLocked() {
 // fakeRuntimeOutputChunk matches the execution journal's stdout chunk size.
 const fakeRuntimeOutputChunk = 128 << 10
 
+// Oversized rows contain many identical runtime chunks. Reuse their wire
+// representation while still sending every chunk through the journal.
+var paddingChunk = strings.Repeat("x", fakeRuntimeOutputChunk)
+var encodedPaddingChunk = sync.OnceValue(func() string {
+	return base64.StdEncoding.EncodeToString([]byte(paddingChunk))
+})
+
 func (f *fakeExecutions) pushLocked(p *fakeProcess, stream string, line string) {
+	var data string
+	if line == paddingChunk {
+		data = encodedPaddingChunk()
+	} else {
+		data = base64.StdEncoding.EncodeToString([]byte(line))
+	}
 	p.seq++
-	p.events = append(p.events, execution.Event{Sequence: p.seq, Stream: stream, Data: base64.StdEncoding.EncodeToString([]byte(line)), Encoding: "base64"})
+	p.events = append(p.events, execution.Event{Sequence: p.seq, Stream: stream, Data: data, Encoding: "base64"})
 }
 
 // lose makes the journal drop the next n sequences: a reader learns of them
@@ -1889,6 +1893,9 @@ func (f *fakeExecutions) codexLocked(p *fakeProcess, data []byte) {
 			return
 		}
 		respond(map[string]any{"turnId": p.turn})
+	case codexInjectMethod:
+		// 0.174.0 (probe inject): {} once the items are in the thread.
+		respond(map[string]any{})
 	case "turn/interrupt":
 		// 0.166.0 (probe interrupt): {} also for an ended turn, and whatever
 		// turn is active then is interrupted.
@@ -1951,6 +1958,12 @@ type harness struct {
 	clock      *testClock
 	// logger, when set, is the log of every service the harness makes.
 	logger *slog.Logger
+	// questions, when set, is the question store of every service.
+	questions   QuestionStore
+	answerCheck AnswerCheck
+	// mergeRequests, when set, is the GitLab of every service. No watch runs:
+	// tests read it themselves.
+	mergeRequests, pullRequests MergeRequests
 }
 
 // useLogger makes the service log as JSON into logs, through a Manager
@@ -2065,8 +2078,13 @@ func (h *harness) createRequest(primary, peer string) CreateRequest {
 }
 
 func (h *harness) newService() *Service {
-	s := NewService(h.repo, h.repo, h.sandboxes, h.executions, h.logger)
+	s := NewService(h.repo, h.sandboxes, h.executions, h.logger)
 	s.now = h.clock.Now
+	s.mergeWatches = mergeWatches(h.mergeRequests, h.pullRequests)
+	if h.questions != nil {
+		s.SetQuestionStore(h.questions)
+		s.SetAnswerCheck(h.answerCheck)
+	}
 	return s
 }
 
@@ -2104,7 +2122,28 @@ func (h *harness) waitAgents(primary, peer AgentState) {
 	})
 }
 
+// A save writes state before publishing its events. Wait only through the
+// snapshot seen here: a live conversation can keep an already published
+// outbox until its next save. Tests that refuse inserts need the partial log.
 func (h *harness) events() []Event {
+	id := h.pair.ID
+	h.repo.mu.Lock()
+	c := h.repo.pairs[id]
+	wait := len(c.Outbox) != 0 && h.repo.failEvent == nil
+	h.repo.mu.Unlock()
+	events := h.eventsNow()
+	if wait && (len(events) == 0 || events[len(events)-1].Seq < c.EventSeq) {
+		h.eventually("events of the saved conversation", func() bool {
+			end, _ := h.repo.ConversationEventsEnd(context.Background(), id)
+			return end >= c.EventSeq
+		})
+		return h.eventsNow()
+	}
+	return events
+}
+
+// eventsNow also works inside the runner and when reporting a timeout.
+func (h *harness) eventsNow() []Event {
 	events, _ := h.repo.ConversationEventsAfter(context.Background(), h.pair.ID, 0, 100000)
 	return events
 }
@@ -2121,7 +2160,7 @@ func (h *harness) eventsOf(kind string) []Event {
 
 func (h *harness) describeEvents() string {
 	var b strings.Builder
-	for _, e := range h.events() {
+	for _, e := range h.eventsNow() {
 		fmt.Fprintf(&b, "%d %s %s %v\n", e.Seq, e.Type, e.Role, e.Data)
 	}
 	return b.String()
@@ -2137,15 +2176,6 @@ func (h *harness) onRunner(fn func(r *runner)) {
 	if err := r.call(context.Background(), func() error { fn(r); return nil }); err != nil {
 		h.t.Fatal(err)
 	}
-}
-
-func (h *harness) setSettings(mutate func(*Settings)) {
-	value := DefaultSettings()
-	mutate(&value)
-	h.repo.mu.Lock()
-	h.repo.settings["owner"] = value
-	h.repo.mu.Unlock()
-	h.onRunner(func(r *runner) { r.settingsAt = time.Time{} })
 }
 
 func base64Encode(data []byte) string { return base64.StdEncoding.EncodeToString(data) }

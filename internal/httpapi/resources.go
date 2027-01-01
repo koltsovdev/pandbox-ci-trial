@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/resources"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
@@ -10,12 +11,18 @@ import (
 type resourceAPI struct {
 	service  *resources.Service
 	sessions sessionAPI
+	feed     *statisticsFeed
+	latest   *latestReadings // with feed
 }
 
-func (api resourceAPI) register(mux *http.ServeMux) {
+func (api resourceAPI) register(mux routes) {
+	if api.feed != nil {
+		mux.HandleFunc("GET /v1/sessions/{id}/resources/events", api.sessions.auth.authorizeOwnerBrowserOrMobile("Sandbox resources", api.events))
+		mux.HandleFunc("GET /v1/settings/statistics/events", api.sessions.auth.authorizeOwnerBrowserOrMobile("Statistics", api.readings))
+	}
 	mux.HandleFunc("GET /v1/resources/current", api.sessions.authorize("resources:read", api.current))
 	mux.HandleFunc("GET /v1/resources/history", api.sessions.authorize("resources:read", api.history))
-	mux.HandleFunc("GET /v1/settings/statistics", api.sessions.auth.authorizeOwnerBrowser("Statistics", api.statistics))
+	mux.HandleFunc("GET /v1/settings/statistics", api.sessions.auth.authorizeOwnerBrowserOrMobile("Statistics", api.statistics))
 }
 
 func (api resourceAPI) current(w http.ResponseWriter, r *http.Request, _ string) {
@@ -52,6 +59,10 @@ func (api resourceAPI) statistics(w http.ResponseWriter, r *http.Request, owner 
 	if err != nil {
 		logRequestError(r, "read statistics", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "dependency_unavailable", "Statistics are unavailable")
+		return
+	}
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		writeJSON(w, http.StatusOK, mobileview.FromGraphs(stats))
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)

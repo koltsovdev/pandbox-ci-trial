@@ -4,7 +4,8 @@ import { Field } from "../../ui/Field";
 import { Input } from "../../ui/Input";
 import { NumberField } from "../../ui/NumberField";
 import { useEffect, useRef, useState } from "react";
-import { api, APIError, type IntegrationStatus, type ClaudeContextSettings } from "../../api";
+import { api, type IntegrationStatus, type ClaudeContextSettings } from "../../api";
+import { APIError, isRefusal } from "../../httpError";
 import { isAuthInterruption } from "./authOutcome";
 import { ServiceConnection } from "../integrations/ServiceConnection";
 
@@ -41,21 +42,34 @@ export function ClaudeConnection({
     [error, setError] = useState("");
   const connection = status.claude_connection;
   const credentialsSaved = Boolean(connection && connection.state !== "not_connected");
+  const [tokenFault, setTokenFault] = useState<{ refused: boolean; text: string } | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState("");
   const [settings, setSettings] = useContextSettingsForm(connection?.context_settings);
   async function saveContext() {
-    setBusy(true); setError("");
+    setBusy(true); setError(""); setTokenFault(null);
     try { await api.setClaudeContext(settings); await onChanged(); }
     catch (failure) {
-      if (!(failure instanceof APIError && failure.status === 503 && failure.code === "delivery_pending")) setError("Could not save context settings. Try again.");
-      else {
-        setError("Context settings saved. Delivery is pending and retries automatically.");
-        await onChanged().catch(() => {});
+      if (isAuthInterruption(failure)) return;
+      if (isRefusal(failure)) {
+        setError("Could not save context settings. Try again.");
+        return;
       }
+      await onChanged().catch(() => {});
+      setError(failure instanceof APIError && failure.code === "delivery_pending"
+        ? "Context settings saved. Delivery is pending and retries automatically."
+        : "Could not confirm that the context settings were saved. Check them and try again.");
     }
     finally { setBusy(false); }
   }
+  // The status read afterwards settles an unconfirmed change. It says nothing
+  // about a refused token: another tab may have saved its own.
+  // Settled once is settled for good: a later change must not bring it back.
+  useEffect(() => { if (credentialsSaved) setToken(""); }, [credentialsSaved]);
+  useEffect(() => {
+    if (credentialsSaved && tokenFault && !tokenFault.refused) setTokenFault(null);
+    if (!credentialsSaved && disconnectError) setDisconnectError("");
+  }, [credentialsSaved, tokenFault, disconnectError]);
   const canManage = Boolean(connection?.check_running) || credentialsSaved;
   const label = connection?.check_running ? "Checking…" :
     (
@@ -70,7 +84,7 @@ export function ClaudeConnection({
       } as Record<string, string>
     )[connection?.state ?? "not_connected"] ?? "Token saved";
   async function check() {
-    setBusy(true); setError("");
+    setBusy(true); setError(""); setTokenFault(null);
     try { await api.checkClaudeConnection(); await onChanged(); }
     catch { setError("Could not start the connection check. Try again."); }
     finally { setBusy(false); }
@@ -78,12 +92,19 @@ export function ClaudeConnection({
   async function save() {
     setBusy(true);
     setError("");
+    setTokenFault(null);
     try {
       await api.connectClaude(token);
       setToken("");
       await onChanged();
-    } catch {
-      setError("Could not update Claude connection. Try again.");
+    } catch (reason) {
+      if (isAuthInterruption(reason)) return;
+      if (isRefusal(reason)) {
+        setTokenFault({ refused: true, text: "Could not update Claude connection. Try again." });
+        return;
+      }
+      setTokenFault({ refused: false, text: "Could not confirm that the Claude token was saved. Check the status and try again." });
+      await onChanged().catch(() => {});
     } finally {
       setBusy(false);
     }
@@ -93,6 +114,7 @@ export function ClaudeConnection({
     setDisconnecting(true);
     setError("");
     setDisconnectError("");
+    setTokenFault(null);
     try {
       await api.disconnectIntegration("claude");
       await onChanged();
@@ -140,6 +162,7 @@ export function ClaudeConnection({
         </Field>
         <Button type="submit" disabled={busy || !token.trim()}>Save token</Button>
       </form>}
+      {tokenFault && (tokenFault.refused || !credentialsSaved) && <p role="alert">{tokenFault.text}</p>}
       <form onSubmit={event => { event.preventDefault(); void saveContext(); }}>
         <h3>Context</h3>
         <Checkbox className="service-checkbox" label="Automatic compact threshold"

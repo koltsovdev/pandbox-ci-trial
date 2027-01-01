@@ -16,8 +16,9 @@ const outputRetryMax = time.Minute
 
 type outputDelay struct {
 	linkedRoom
-	seq   uint64
-	class string
+	seq     uint64
+	class   string
+	failure writeFailure
 }
 
 type accessEpisode struct {
@@ -31,6 +32,27 @@ type outputCheckpoints struct {
 	room      *room
 	target    linkedRoom
 	recovered func(context.Context)
+}
+
+// A marked create can settle only its own provider post. Rate limits and
+// failures before dispatch leave the post pending for availability recovery.
+func (s *outputSink) finishMarkedCreate(seq uint64, marked bool, result delivery.Result) delivery.Result {
+	if !marked || seq == 0 {
+		return result
+	}
+	var reason string
+	switch {
+	case result.Outcome == delivery.Unconfirmed:
+		reason = "unconfirmed"
+	case result.Outcome == delivery.Refused && result.Permanent:
+		reason = "payload_refused"
+	default:
+		return result
+	}
+	s.worker.service.deps.Logger.Warn("Telegram delivery recovery settled without confirmation",
+		"event_seq", seq, "reason", reason)
+	result.Outcome, result.Err, result.Permanent = delivery.Skipped, nil, false
+	return result
 }
 
 func (c outputCheckpoints) LoadCheckpoint(ctx context.Context) (delivery.Checkpoint, error) {
@@ -71,10 +93,7 @@ func (w *worker) retryOutput(ctx context.Context, r *room, target linkedRoom, re
 		if blocked.Seq != seq {
 			seq, delay = blocked.Seq, 0
 		}
-		state := &outputDelay{linkedRoom: target, seq: seq, class: outputFailureClass(blocked)}
-		if previous := r.deliveryDelay.Swap(state); previous == nil || *previous != *state {
-			w.service.deps.Logger.Warn("Telegram output is waiting to deliver a conversation event", "event_seq", seq, "class", state.class)
-		}
+		w.recordOutputDelay(r, target, blocked)
 		if errors.Is(err, delivery.ErrUnsupported) {
 			return err
 		}
@@ -96,6 +115,16 @@ func (w *worker) retryOutput(ctx context.Context, r *room, target linkedRoom, re
 		}
 	}
 	return ctx.Err()
+}
+
+func (w *worker) recordOutputDelay(r *room, target linkedRoom, blocked *delivery.Blocked) {
+	state := &outputDelay{linkedRoom: target, seq: blocked.Seq, class: outputFailureClass(blocked)}
+	_ = errors.As(blocked.Err, &state.failure)
+	if previous := r.deliveryDelay.Swap(state); previous == nil || *previous != *state {
+		w.service.deps.Logger.Warn("Telegram output is waiting to deliver a conversation event",
+			"event_seq", blocked.Seq, "class", state.class, "operation", state.failure.operation,
+			"cause", string(state.failure.class), "upstream_status", state.failure.status)
+	}
 }
 
 func (w *worker) refreshOutput(ctx context.Context, r *room, target linkedRoom, checkpoints delivery.Checkpoints, initialDelay time.Duration) (delivery.Checkpoint, error) {

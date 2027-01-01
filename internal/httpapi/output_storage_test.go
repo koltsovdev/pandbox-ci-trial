@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,22 +14,26 @@ import (
 )
 
 type outputPolicyFixture struct {
-	policy installation.OutputPolicy
-	owner  string
-	writes int
+	policy  installation.OutputPolicy
+	owner   string
+	writes  int
+	saveErr error
 }
 
 func (f *outputPolicyFixture) View(_ context.Context, owner string) (installation.OutputPolicy, error) {
 	f.owner = owner
 	return f.policy, nil
 }
-func (f *outputPolicyFixture) Update(_ context.Context, owner string, revision, limit int64) (installation.OutputPolicy, error) {
+func (f *outputPolicyFixture) Update(ctx context.Context, owner string, revision, limit int64, mayWrite func(context.Context) error) (installation.OutputPolicy, error) {
 	f.owner = owner
 	if err := installation.ValidateOutputStorageLimit(limit); err != nil {
 		return f.policy, err
 	}
 	if revision != f.policy.Revision {
 		return f.policy, installation.ErrOutputPolicyConflict
+	}
+	if err := errors.Join(mayWrite(ctx), f.saveErr); err != nil {
+		return f.policy, err
 	}
 	f.writes++
 	f.policy.Revision++

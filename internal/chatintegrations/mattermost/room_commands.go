@@ -14,8 +14,26 @@ import (
 	"github.com/koltsovdev/pandbox/internal/terminal"
 )
 
+type roomCommand struct {
+	word, sandbox string
+	slash         bool
+}
+
+func parseRoomCommand(p post) roomCommand {
+	text := strings.TrimSpace(p.Message)
+	slash := strings.HasPrefix(text, "/")
+	text = strings.TrimPrefix(text, "/")
+	word := strings.ToLower(text)
+	if p.RootID == "" && (slash || len(p.FileIDs) == 0) && strings.HasPrefix(word, "connect") {
+		if parts := strings.Fields(text); len(parts) == 2 && strings.EqualFold(parts[0], "connect") {
+			return roomCommand{word: "connect", sandbox: parts[1], slash: slash}
+		}
+	}
+	return roomCommand{word: word}
+}
+
 func commandWord(p post) string {
-	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Message), "/"))
+	return parseRoomCommand(p).word
 }
 
 func (w *worker) handleRoomCommand(ctx context.Context, r *room, link Link, p post, command string) bool {
@@ -240,9 +258,14 @@ func (w *worker) closeRoom(r *room, target commandTarget, current conversation.C
 	key := w.key("close", target.post.ID)
 	var op terminal.CloseOperation
 	w.repeatPriorityCommand(r, target, func(ctx context.Context) bool {
-		next, err := w.roomClose().Begin(ctx, current.SessionID, key)
+		next, err := w.roomClose().BeginAuthorized(ctx, current.SessionID, key, func(ctx context.Context) error {
+			return w.checkCommandTarget(ctx, r, target)
+		})
 		if err == nil {
 			op = next
+			return true
+		}
+		if errors.Is(err, errRoomAccessDenied) {
 			return true
 		}
 		if notice := closeRequestRefusal(err); notice != "" {
