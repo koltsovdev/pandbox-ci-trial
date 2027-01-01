@@ -30,7 +30,10 @@ var (
 	ErrNotFound          = errors.New("API connection not found")
 	ErrConflict          = errors.New("API connection revision changed")
 	ErrInvalid           = errors.New("invalid API connection")
-	idPattern            = regexp.MustCompile(`^api-[a-f0-9]{32}$`)
+	// ErrTokenRequired: a mobile device would send the saved token to an
+	// address it was not saved for, or create a connection without one.
+	ErrTokenRequired = errors.New("a new address needs its token")
+	idPattern        = regexp.MustCompile(`^api-[a-f0-9]{32}$`)
 )
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }

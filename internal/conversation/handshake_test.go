@@ -210,6 +210,7 @@ func TestCodexResumeOfALongHistoryIsRead(t *testing.T) {
 }
 
 func TestOversizedCodexHandshakeReplyFailsPromptly(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ method, phase string }{{"thread/start", "thread_start"}, {"initialize", "initialize"}} {
 		t.Run(c.method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -293,6 +294,7 @@ func (h *harness) pushCodexRow(id, row string) {
 }
 
 func TestUnrelatedOversizedCodexOutputKeepsHandshakePending(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := codexPeerPair(t, func(f *fakeExecutions) { f.silent = map[string]bool{"initialize": true} })
 		message := h.partnerMessage("r1", "for the peer")
@@ -300,13 +302,14 @@ func TestUnrelatedOversizedCodexOutputKeepsHandshakePending(t *testing.T) {
 		id := h.executionOf(Peer)
 		request := h.requestOf(id, "initialize")
 		padding := strings.Repeat("x", lineLimit+1)
+		reply := fmt.Sprintf(`{"id":%d,"result":"`, request) + padding + `"}` + "\n"
 		h.pushCodexRow(id, fmt.Sprintf(`{"method":"notice","params":{"id":%d,"result":"%s"}}`+"\n", request, padding))
 		// With no newline yet, this notification is discarded. A reply-shaped
 		// fragment starts the next chunks of the same lost row.
 		h.pushCodexRow(id, `{"method":"notice","params":"`+padding)
-		h.pushCodexRow(id, fmt.Sprintf(`{"id":%d,"result":"%s"}`+"\n", request, padding))
+		h.pushCodexRow(id, reply)
 		h.executions.lose(id, 1)
-		h.pushCodexRow(id, fmt.Sprintf(`{"id":%d,"result":"%s"}`+"\n", request, padding))
+		h.pushCodexRow(id, reply)
 		synctest.Wait()
 		if h.storedParticipant(Peer).Ending != nil || len(h.statuses(Peer, "restarting")) != 0 || len(h.eventsOf(EventAgentOutputGap)) != 5 {
 			t.Fatalf("unrelated output ended the handshake:\n%s", h.describeEvents())
@@ -353,6 +356,7 @@ func TestShortDiscardedCodexTailCannotAnswerAHandshake(t *testing.T) {
 // At the size limit, the crossing frame can already hold the entire
 // envelope even when the line delimiter arrives in the following frame.
 func TestOversizedCodexHandshakeClassifiesTheCrossingFrame(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"late_id", "conflicting_method"} {
 		for _, separate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/separate_newline=%t", kind, separate), func(t *testing.T) {
@@ -421,6 +425,7 @@ func TestOversizedCodexReplyRequiresExactEnvelope(t *testing.T) {
 }
 
 func TestOversizedCodexRowWithConflictingMembersKeepsHandshakePending(t *testing.T) {
+	t.Parallel()
 	for _, conflict := range []string{`"method":"notice"`, `"error":{}`} {
 		t.Run(conflict, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -101,14 +101,93 @@ it('reports saved settings with pending delivery on 503 and refreshes the status
  expect(changed).toHaveBeenCalledOnce();
 });
 
-it('reports a failed context save without claiming it was saved',async()=>{
+it('reports an unconfirmed context save and reads it again',async()=>{
  vi.spyOn(api,'setClaudeContext').mockRejectedValue(new APIError({status:503,code:'dependency_unavailable',body:{},message:'unavailable'}));
+ const changed=vi.fn().mockResolvedValue(undefined);
+ render(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ fireEvent.click(screen.getByRole("button", { name: "Manage Claude Code" }));
+ fireEvent.click(screen.getByRole('button',{name:'Save context settings'}));
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toBe('Could not confirm that the context settings were saved. Check them and try again.'));
+ expect(changed).toHaveBeenCalledOnce();
+});
+
+it('reports a refused context save without reading it again',async()=>{
+ vi.spyOn(api,'setClaudeContext').mockRejectedValue(new APIError({status:400,code:'invalid_claude_context',body:{},message:'invalid'}));
  const changed=vi.fn().mockResolvedValue(undefined);
  render(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
  fireEvent.click(screen.getByRole("button", { name: "Manage Claude Code" }));
  fireEvent.click(screen.getByRole('button',{name:'Save context settings'}));
  await waitFor(()=>expect(screen.getByRole('alert').textContent).toBe('Could not save context settings. Try again.'));
  expect(changed).not.toHaveBeenCalled();
+});
+
+it('tells an unconfirmed token save from a refused one and settles it by the state',async()=>{
+ const save=vi.spyOn(api,'connectClaude').mockRejectedValueOnce(new APIError({status:400,code:'invalid_claude_token',body:{},message:'invalid'}))
+  .mockRejectedValue(new APIError({status:503,code:'dependency_unavailable',body:{},message:'unavailable'}));
+ const changed=vi.fn().mockResolvedValue(undefined);
+ const {rerender}=render(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
+ fireEvent.change(screen.getByLabelText('Subscription token'),{target:{value:'secret'}});
+ fireEvent.click(screen.getByRole('button',{name:'Save token'}));
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toBe('Could not update Claude connection. Try again.'));
+ expect(changed).not.toHaveBeenCalled();
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Save token'})).toBeEnabled());
+ fireEvent.click(screen.getByRole('button',{name:'Save token'}));
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toBe('Could not confirm that the Claude token was saved. Check the status and try again.'));
+ expect(changed).toHaveBeenCalledOnce();
+ expect(save).toHaveBeenCalledTimes(2);
+ rerender(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ expect(screen.queryByRole('alert')).toBeNull();
+ rerender(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ expect(screen.getByLabelText('Subscription token')).toHaveValue('');
+ expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('drops the doubt when the token shows as saved before the answer fails',async()=>{
+ let fail!:(reason:unknown)=>void;
+ vi.spyOn(api,'connectClaude').mockReturnValue(new Promise((_,reject)=>{fail=reject;}));
+ const changed=vi.fn().mockResolvedValue(undefined);
+ const {rerender}=render(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
+ fireEvent.change(screen.getByLabelText('Subscription token'),{target:{value:'secret'}});
+ fireEvent.click(screen.getByRole('button',{name:'Save token'}));
+ rerender(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ fail(new TypeError('Failed to fetch'));
+ await waitFor(()=>expect(changed).toHaveBeenCalledOnce());
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Check connection'})).toBeEnabled());
+ expect(screen.queryByRole('alert')).toBeNull();
+ // Disconnected in another tab: the old doubt is not news again.
+ rerender(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ expect(screen.getByLabelText('Subscription token')).toBeVisible();
+ expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('drops the doubt about a disconnect for good once the state shows it',async()=>{
+ vi.spyOn(api,'disconnectIntegration').mockRejectedValue(new TypeError('Failed to fetch'));
+ const changed=vi.fn().mockResolvedValue(undefined);
+ const {rerender}=render(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ fireEvent.click(screen.getByRole("button", { name: "Manage Claude Code" }));
+ fireEvent.click(screen.getByRole('button',{name:'Disconnect'}));
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toContain('Could not confirm that Claude was disconnected.'));
+ rerender(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ rerender(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('keeps a refused token in view when another tab saves one meanwhile, until the next action',async()=>{
+ vi.spyOn(api,'connectClaude').mockRejectedValue(new APIError({status:400,code:'invalid_claude_token',body:{},message:'invalid'}));
+ vi.spyOn(api,'checkClaudeConnection').mockResolvedValue(undefined);
+ const changed=vi.fn().mockResolvedValue(undefined);
+ const {rerender}=render(<ClaudeConnection status={status('not_connected')} onChanged={changed}/>);
+ fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
+ fireEvent.change(screen.getByLabelText('Subscription token'),{target:{value:'refused'}});
+ fireEvent.click(screen.getByRole('button',{name:'Save token'}));
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toBe('Could not update Claude connection. Try again.'));
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Save token'})).toBeEnabled());
+ rerender(<ClaudeConnection status={status('saved',{published:true})} onChanged={changed}/>);
+ expect(screen.getByRole('alert').textContent).toBe('Could not update Claude connection. Try again.');
+ fireEvent.click(screen.getByRole('button',{name:'Check connection'}));
+ await waitFor(()=>expect(screen.queryByRole('alert')).toBeNull());
 });
 
 it('reveals the subscription token input only after an uncertain disconnect is read back', async () => {

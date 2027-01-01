@@ -450,13 +450,13 @@ func TestRecoveryRequiredWaitsForAnEndingProcess(t *testing.T) {
 	h := newHarness(t, "claude", "claude")
 	peer := h.executionOf(Peer)
 	h.fault(func(_ *memoryRepository, f *fakeExecutions) { f.slowCancels = true })
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 0 })
+
 	h.eventually("ending", func() bool {
 		h.tick(time.Hour)
 		e := h.storedParticipant(Peer).Ending
 		return e != nil && e.Action == endIdle
 	})
-	h.setSettings(func(s *Settings) { s.IdleSeconds = 900 })
+
 	queued, err := h.send(freshKey(), Peer, "behind the ending")
 	if err != nil || queued.State != MessageAccepted {
 		t.Fatalf("queued: %+v %v", queued, err)

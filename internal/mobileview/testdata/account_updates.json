@@ -1,0 +1,11 @@
+{
+  "supported": true,
+  "enabled": true,
+  "revision": 3,
+  "installed_version": "v1.9.0",
+  "available": {
+    "version": "v1.10.0",
+    "notes_url": "https://example.com/releases/v1.10.0",
+    "command": "sudo python3 -I '/srv/pandbox/public/install.py' update --version 'v1.10.0'"
+  }
+}

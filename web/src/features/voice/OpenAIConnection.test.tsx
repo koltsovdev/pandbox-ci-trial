@@ -19,7 +19,7 @@ function reply(status: number, body: unknown) {
 }
 const render = (view: ReactElement) => renderComponent(view, { wrapper: MantineProvider });
 
-async function connect(fetch: ReturnType<typeof reply>, saved: boolean) {
+async function connect(fetch: ReturnType<typeof reply>, saved: boolean, reads = saved ? 1 : 0) {
   advanceAuthContext();
   vi.stubGlobal("fetch", fetch);
   const onChanged = vi.fn(async () => {});
@@ -32,7 +32,7 @@ async function connect(fetch: ReturnType<typeof reply>, saved: boolean) {
   // The key leaves the field once it is saved and never reaches browser storage.
   if (saved) expect(screen.getByLabelText("API key")).toHaveValue("");
   expect(JSON.stringify(localStorage)).not.toContain("sk-secret-key");
-  expect(onChanged).toHaveBeenCalledTimes(saved ? 1 : 0);
+  expect(onChanged).toHaveBeenCalledTimes(reads);
   expect(fetch).toHaveBeenCalledWith("/api/v1/integrations/openai", expect.objectContaining({ method: "PUT", body: JSON.stringify({ key: "sk-secret-key" }) }));
   return message.textContent ?? "";
 }
@@ -52,6 +52,9 @@ describe("OpenAI connection", () => {
   });
   it("does not call the key invalid when the check could not run", async () => {
     expect(await connect(reply(503, { error: { code: "openai_check_unavailable", message: "x" } }), false)).toBe("Could not check the key with OpenAI. The key was not saved; try again.");
+  });
+  it("does not claim that an unconfirmed key was not saved", async () => {
+    expect(await connect(reply(503, { error: { code: "dependency_unavailable", message: "x" } }), false, 1)).toBe("Could not confirm that the OpenAI key was saved. Check the status and try again.");
   });
   it("disconnects", async () => {
     advanceAuthContext();

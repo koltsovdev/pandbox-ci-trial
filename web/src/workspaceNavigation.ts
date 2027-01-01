@@ -3,6 +3,7 @@ export type SettingsSection = (typeof settingsSections)[number];
 
 export type WorkspaceRoute =
   | { kind: "workspace" }
+  | { kind: "questions"; question?: number }
   | { kind: "sandbox"; sandboxId: string; historyId?: string }
   | { kind: "terminal"; sandboxId: string; terminalId: string }
   | { kind: "settings"; section: SettingsSection };
@@ -29,12 +30,19 @@ function encodeRouteID(id: string): string {
   return encodeURIComponent(id);
 }
 
+/** A page that covers the workspace: creating a sandbox leaves it first. */
+export function isPageRoute({ kind }: WorkspaceRoute): boolean {
+  return kind === "settings" || kind === "questions";
+}
+
 export function parseWorkspaceRoute(pathname: string, search = ""): WorkspaceRoute {
   const settings = /^\/settings(?:\/([^/]+))?\/?$/.exec(pathname);
   if (settings) {
     const section = settings[1];
     return { kind: "settings", section: isSettingsSection(section) ? section : "account" };
   }
+  const questions = /^\/questions(?:\/([1-9]\d{0,14}))?\/?$/.exec(pathname);
+  if (questions) return questions[1] ? { kind: "questions", question: Number(questions[1]) } : { kind: "questions" };
   const resource = /^\/workspace\/sandboxes\/([^/]+)(?:\/tabs\/([^/]+))?\/?$/.exec(pathname);
   if (!resource) return { kind: "workspace" };
   const sandboxId = decodeRouteID(resource[1]);
@@ -50,6 +58,7 @@ export function parseWorkspaceRoute(pathname: string, search = ""): WorkspaceRou
 export function workspaceRoutePath(route: WorkspaceRoute): string {
   switch (route.kind) {
     case "workspace": return "/workspace";
+    case "questions": return route.question ? `/questions/${route.question}` : "/questions";
     case "settings": return `/settings/${route.section}`;
     case "sandbox": {
       const path = `/workspace/sandboxes/${encodeRouteID(route.sandboxId)}`;

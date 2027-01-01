@@ -1,0 +1,12 @@
+{
+  "type": "resource.upsert",
+  "sequence": 11,
+  "kind": "component_catalog",
+  "id": "tools:go",
+  "data": {
+    "kind": "tools",
+    "id": "go",
+    "revision": 12,
+    "phase": "idle"
+  }
+}

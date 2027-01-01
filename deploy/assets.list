@@ -9,6 +9,8 @@ deploy/source-build.sh
 deploy/release.py
 deploy/prepared-update.py
 deploy/desktop_binds.py
+deploy/desktop_cpu.py
+deploy/systemd_pool.py
 deploy/update_diagnostics.py
 deploy/update_engine.py
 deploy/coordination.py

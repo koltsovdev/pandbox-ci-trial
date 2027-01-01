@@ -206,7 +206,7 @@ func TestAPIConnectionRelayRealDockerManagerLossDoesNotReplayPOST(t *testing.T) 
 		t.Fatal("new POST was duplicated", effects.Load())
 	}
 
-	disconnected, err := connections.Disconnect(ctx, id, 1)
+	disconnected, err := connections.Disconnect(ctx, apiconnections.Browser(), id, 1)
 	if err != nil || disconnected.State != apiconnections.Disconnected {
 		t.Fatalf("disconnect failed: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestAPIConnectionRelayRealDockerManagerLossDoesNotReplayPOST(t *testing.T) 
 	if err != nil || !strings.Contains(body, "409") || !strings.Contains(body, "connection_disconnected") || effects.Load() != 2 {
 		t.Fatalf("disconnected request reached upstream or lacked a refusal: %v", err)
 	}
-	reconnected, err := connections.Save(ctx, id, apiconnections.Input{
+	reconnected, err := connections.Save(ctx, apiconnections.Browser(), id, apiconnections.Input{
 		Name: "API", BaseURL: disconnected.BaseURL, Token: new("replacement-canary"), ExpectedRevision: disconnected.Revision,
 	})
 	if err != nil || reconnected.ID != id {

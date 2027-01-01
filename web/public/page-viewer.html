@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; worker-src data: blob:; connect-src data: blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page</title>
+<style>html, body { margin: 0; height: 100%; background: #fff } iframe { display: block; border: 0; width: 100%; height: 100% }</style>
+<body>
+<script>
+(() => {
+  // Runs inside the page, before anything of its own.
+  function guard() {
+    const say = word => parent.postMessage(word, "*");
+    say("ready");
+    addEventListener("securitypolicyviolation", () => say("blocked"));
+    // This listener is the first one, so it asks after the page's own had their turn.
+    addEventListener("keydown", event => {
+      if (event.key === "Escape") setTimeout(() => { if (!event.defaultPrevented) say("escape"); }, 0);
+    });
+    addEventListener("click", event => {
+      const link = event.target instanceof Element && event.target.closest("a[href], area[href]");
+      const href = link && link.getAttribute("href").trim();
+      if (!link || event.defaultPrevented || /^javascript:/i.test(href)) return;
+      event.preventDefault();
+      if (!href.startsWith("#")) return say("blocked");
+      let name = href.slice(1);
+      try { name = decodeURIComponent(name); } catch {}
+      const target = document.getElementById(name) || document.getElementsByName(name)[0];
+      if (target) target.scrollIntoView(); else if (!name || name === "top") scrollTo(0, 0);
+    });
+    // The real ones throw here, and a page that keeps its theme there would stop.
+    for (const name of ["localStorage", "sessionStorage"]) {
+      const kept = new Map();
+      Object.defineProperty(window, name, { configurable: true, value: {
+        getItem: key => kept.get(String(key)) ?? null,
+        setItem: (key, value) => { kept.set(String(key), String(value)); },
+        removeItem: key => { kept.delete(String(key)); },
+        clear: () => kept.clear(),
+        key: index => [...kept.keys()][index] ?? null,
+        get length() { return kept.size; },
+      } });
+    }
+    delete window.RTCPeerConnection;
+    delete window.webkitRTCPeerConnection;
+    document.currentScript.remove();
+  }
+  // All the page can say to the outside.
+  const words = ["ready", "blocked", "escape"];
+  let port, frame;
+  const tell = word => port && port.postMessage(word);
+  addEventListener("securitypolicyviolation", () => tell("blocked"));
+  addEventListener("message", event => {
+    if (event.source === parent && !frame && event.data && typeof event.data.html === "string" && event.ports[0]) {
+      port = event.ports[0];
+      frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.referrerPolicy = "no-referrer";
+      frame.title = String(event.data.title || "Page");
+      frame.srcdoc = "<script>(" + guard + ")()</" + "script>" + event.data.html;
+      document.body.append(frame);
+    } else if (frame && event.source === frame.contentWindow && words.includes(event.data)) tell(event.data);
+  });
+})();
+</script>

@@ -14,6 +14,8 @@ import (
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
 )
 
+func anyoneMayWrite(context.Context) error { return nil }
+
 type disconnectCredentials struct {
 	inboundCredentials
 	onDelete      func()
@@ -100,7 +102,7 @@ func TestDisconnectSerializesWithRedeemAndConfigure(t *testing.T) {
 	}
 
 	disconnected := make(chan error, 1)
-	go func() { disconnected <- service.Disconnect(t.Context(), "owner") }()
+	go func() { disconnected <- service.Disconnect(t.Context(), "owner", anyoneMayWrite) }()
 	inboundReceive(t, deleteStarted)
 	redeemed := make(chan struct{})
 	go func() {
@@ -140,7 +142,7 @@ func TestDisconnectConfirmsAnUncertainDelete(t *testing.T) {
 			config := credentials.MattermostConfig{ServerURL: "https://chat.example", PublicURL: "https://pandbox.example",
 				BotID: "bot", BotUsername: "pandbox", BotToken: "old-token", BoundUserID: "chat-owner"}
 			service := disconnectService(t, repository, config)
-			err := service.Disconnect(t.Context(), "owner")
+			err := service.Disconnect(t.Context(), "owner", anyoneMayWrite)
 			current, readErr := service.Settings(t.Context(), "owner")
 			if readErr != nil {
 				t.Fatal(readErr)
