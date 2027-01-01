@@ -117,19 +117,22 @@ func TestNoticeDoesNotWakeAnIdleAgent(t *testing.T) {
 // over once the agent accepts input; agent.notice.delivered confirms it.
 func TestNoticeWaitsForAFullStartQueue(t *testing.T) {
 	h := newHarness(t, "claude", "codex")
-	h.setSettings(func(s *Settings) { s.QueueLimit = 1 })
 	h.onRunner(func(r *runner) {
 		r.conv.Participant(Primary).State = AgentStarting
-		acceptMessage(r, Primary, "user task")
+		for range messageQueueLimit {
+			acceptMessage(r, Primary, "user task")
+		}
 		r.setAgentState(Peer, AgentUnavailable, "start_failed")
 	})
 	if inputs := noticesTo(claudeInputs(t, h.executions.process(h.executionOf(Primary)))); len(inputs) != 0 {
 		t.Fatalf("a starting agent got input: %q", inputs)
 	}
 	h.onRunner(func(r *runner) { r.becomeReady(Primary, "pair_started") })
-	h.eventually("notice confirmed", func() bool { return len(h.eventsOf(EventAgentNoticeDelivered)) == 1 })
+	h.eventually("notice and queued messages confirmed", func() bool {
+		return len(h.eventsOf(EventAgentNoticeDelivered)) == 1 && len(h.eventsOf(EventMessageDelivered)) == messageQueueLimit
+	})
 	texts := claudeInputs(t, h.executions.process(h.executionOf(Primary)))
-	if len(texts) != 2 || texts[0] != "user task" || len(noticesTo(texts)) != 1 {
+	if len(texts) != messageQueueLimit+1 || texts[0] != "user task" || len(noticesTo(texts)) != 1 {
 		t.Fatalf("inputs = %q", texts)
 	}
 }

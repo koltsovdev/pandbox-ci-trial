@@ -2,8 +2,8 @@ import type { IntegrationStatus } from './api';
 import { effectiveConnectionState } from './connectionFreshness';
 
 export const AGENTS = {
-  codex: { label: 'Codex', launcher: '/opt/pandbox/runtime/bin/pandbox-codex-launch', symbol: '✦', connection: 'codex_connection', observationLease: true, titleWithoutRepository: false, fullAccess: 'Codex can run commands without approval and without its own workspace sandbox.' },
-  claude: { label: 'Claude Code', launcher: '/opt/pandbox/runtime/bin/pandbox-claude-launch', symbol: '✳', connection: 'claude_connection', observationLease: false, titleWithoutRepository: true, fullAccess: 'Claude Code can run commands and edit files without approval.' },
+  codex: { label: 'Codex', launcher: '/opt/pandbox/runtime/bin/pandbox-codex-launch', symbol: '✦', connection: 'codex_connection', observationLease: true, fullAccess: 'Codex can run commands without approval and without its own workspace sandbox.' },
+  claude: { label: 'Claude Code', launcher: '/opt/pandbox/runtime/bin/pandbox-claude-launch', symbol: '✳', connection: 'claude_connection', observationLease: false, fullAccess: 'Claude Code can run commands and edit files without approval.' },
 } as const;
 export type AgentKind = keyof typeof AGENTS;
 export type LaunchKind = AgentKind | 'terminal';
@@ -18,4 +18,8 @@ export function canLaunchAgent(status: IntegrationStatus, kind: AgentKind, now =
   if (AGENTS[kind].observationLease)
     return effectiveConnectionState(connection, now) === 'connected';
   return true;
+}
+
+export function agentBadgeURL(kind: AgentKind): string {
+  return `${import.meta.env.BASE_URL}agent-icons/${kind}.png`;
 }

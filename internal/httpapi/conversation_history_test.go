@@ -13,8 +13,9 @@ import (
 )
 
 type historyFixture struct {
-	view   ConversationHistoryView
-	writes int
+	view    ConversationHistoryView
+	writes  int
+	saveErr error
 }
 
 func (f *historyFixture) HistorySettings(context.Context) (ConversationHistoryView, error) {
@@ -27,6 +28,9 @@ func (f *historyFixture) UpdateHistoryLimit(_ context.Context, revision, limit i
 	}
 	if revision != f.view.Policy.Revision {
 		return f.view, ErrConversationHistoryConflict
+	}
+	if f.saveErr != nil {
+		return f.view, f.saveErr
 	}
 	f.writes++
 	f.view.Policy.Revision++

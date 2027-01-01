@@ -72,7 +72,7 @@ func fixtureService(t *testing.T) (*Service, *memoryRepository) {
 func savedConnection(t *testing.T, s *Service, base string) Connection {
 	t.Helper()
 	token := "secret-canary-1235-$()-{{TOKEN}}"
-	c, err := s.Save(t.Context(), "", Input{Name: "Example", BaseURL: base, Documentation: "API documentation", Token: &token})
+	c, err := s.Save(t.Context(), Browser(), "", Input{Name: "Example", BaseURL: base, Documentation: "API documentation", Token: &token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestEncryptedAtomicCRUDAndWriteOnlyDTO(t *testing.T) {
 		t.Fatal("ciphertext accepted under another connection")
 	}
 	update := Input{Name: "Renamed", BaseURL: "https://other.example/v2/", Documentation: "new documentation", ExpectedRevision: first.Revision}
-	updated, err := s.Save(t.Context(), first.ID, update)
+	updated, err := s.Save(t.Context(), Browser(), first.ID, update)
 	if err != nil || updated.ID != first.ID || updated.Revision != 2 {
 		t.Fatal(updated, err)
 	}
@@ -109,16 +109,16 @@ func TestEncryptedAtomicCRUDAndWriteOnlyDTO(t *testing.T) {
 	if err != nil || token != "secret-canary-1235-$()-{{TOKEN}}" {
 		t.Fatal("edit lost credential", err)
 	}
-	if _, err = s.Save(t.Context(), first.ID, update); !errors.Is(err, ErrConflict) {
+	if _, err = s.Save(t.Context(), Browser(), first.ID, update); !errors.Is(err, ErrConflict) {
 		t.Fatal("stale CAS accepted", err)
 	}
 	replacement := "rotated-canary"
 	update.Token = &replacement
 	update.ExpectedRevision = 2
-	if _, err = s.Save(t.Context(), first.ID, update); err != nil {
+	if _, err = s.Save(t.Context(), Browser(), first.ID, update); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Delete(t.Context(), first.ID, 3); err != nil {
+	if err = s.Delete(t.Context(), Browser(), first.ID, 3); err != nil {
 		t.Fatal(err)
 	}
 	descriptions, err := s.Describe(t.Context(), []string{first.ID, second.ID})
@@ -138,7 +138,7 @@ func TestInputLimitsAndAssignments(t *testing.T) {
 		{Name: "Test", BaseURL: "https://example.com", Documentation: string(bytes.Repeat([]byte("x"), MaxDocumentationBytes+1)), Token: &token},
 		{Name: "Test", BaseURL: "https://example.com"},
 	} {
-		if _, err := s.Save(t.Context(), "", input); err == nil {
+		if _, err := s.Save(t.Context(), Browser(), "", input); err == nil {
 			t.Fatal("invalid input accepted")
 		}
 	}

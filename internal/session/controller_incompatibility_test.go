@@ -205,7 +205,7 @@ func TestLateStopCompletionCannotUndoForceDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt.stopHook = func() {
-		_, _ = repo.RequestSessionDeletion(t.Context(), "retained", "confirmed-delete", true, time.Now())
+		_, _ = repo.RequestSessionDeletion(t.Context(), "retained", "confirmed-delete", DeleteOptions{Force: true}, time.Now())
 	}
 	if err := c.advance("retained"); err != nil {
 		t.Fatal(err)
