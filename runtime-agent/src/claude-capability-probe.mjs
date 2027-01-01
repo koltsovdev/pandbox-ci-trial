@@ -2,6 +2,7 @@
 // No production credentials or upstream inference are used by artifact probes.
 import { startClaudeProviderFixture } from "./claude-provider-fixture.mjs";
 import { runClaudeProbe } from "./claude-probe-process.mjs";
+import { removeProbeHome } from "./claude-probe-cleanup.mjs";
 import { probeClaudeTUI } from "./claude-tui-probe.mjs";
 import { PROBE_TIMEOUT_EXIT_CODE, ProbeTimeoutError } from "./claude-probe-timeout.mjs";
 import {
@@ -10,7 +11,6 @@ import {
   writeFile,
   readFile,
   readdir,
-  rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 const binary = process.argv[2] || "claude";
 const home = await mkdtemp(join(tmpdir(), "pandbox-claude-capability-"));
 const roles = {};
+let verdict;
 let server;
 let requests = 0;
 const env = {
@@ -163,7 +164,7 @@ try {
   verified("recap");
   await probeClaudeTUI({binary,home,env,provider,settings,requestCount:()=>requests});
   verified('plain_tui');
-  console.log(JSON.stringify(roles));
+  verdict = roles;
 } catch (error) {
   console.error(
     "Claude artifact behavior could not be verified: " + error.message,
@@ -176,5 +177,11 @@ try {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
-  await rm(home, { recursive: true, force: true });
+  // The verdict is printed only after HOME is gone, so it carries the cleanup
+  // outcome to the tool worker, which logs it. A failed run has no verdict;
+  // its stderr is kept as the check's diagnostic.
+  const cleanup = await removeProbeHome(home);
+  if (verdict) console.log(JSON.stringify({ ...verdict, home_cleanup: cleanup }));
+  else if (cleanup.status !== "removed")
+    console.error("Claude probe could not remove its temporary HOME: " + cleanup.code);
 }

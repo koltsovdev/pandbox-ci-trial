@@ -15,12 +15,14 @@ import (
 var (
 	ErrSessionBusy           = errors.New("session is busy")
 	ErrUnsafeClose           = errors.New("session contains work that may be lost")
+	ErrCreationAlreadyReady  = errors.New("sandbox creation can no longer be canceled")
 	ErrExplicitForceRequired = errors.New("failed session requires explicit force deletion")
 	ErrOperationPending      = errors.New("session lifecycle operation is pending")
 	ErrPermanentProvisioning = errors.New("permanent session provisioning failure")
 )
 
 type CloseReport struct {
+	ReasonCode       string   `json:"-" bson:"-"`
 	Clean            bool     `json:"clean"`
 	ModifiedFiles    []string `json:"modified_files"`
 	UntrackedFiles   []string `json:"untracked_files"`
@@ -34,7 +36,23 @@ type CloseReport struct {
 	ActiveFileWrites int      `json:"active_file_writes"`
 }
 
-func (s *Service) CloseCheck(ctx context.Context, ownerID, id string) (report CloseReport, failure error) {
+func (s *Service) CloseCheck(ctx context.Context, ownerID, id string) (CloseReport, error) {
+	return s.closeCheck(ctx, ownerID, id, nil)
+}
+
+type CloseConfirmation struct {
+	CheckID         string `json:"check_id"`
+	AgentWorking    bool   `json:"agent_working"`
+	DecisionPending bool   `json:"decision_pending"`
+}
+
+func (s *Service) CheckedCloseReport(ctx context.Context, ownerID, id string) (CloseReport, CloseConfirmation, error) {
+	var confirmation CloseConfirmation
+	report, err := s.closeCheck(ctx, ownerID, id, &confirmation)
+	return report, confirmation, err
+}
+
+func (s *Service) closeCheck(ctx context.Context, ownerID, id string, confirmation *CloseConfirmation) (report CloseReport, failure error) {
 	started := time.Now()
 	observed := Record{ID: id}
 	defer func() {
@@ -56,60 +74,90 @@ func (s *Service) CloseCheck(ctx context.Context, ownerID, id string) (report Cl
 	if record.Status != StateReady {
 		return CloseReport{}, ErrSessionBusy
 	}
-	return s.inspectCloseReport(ctx, record)
+	if confirmation == nil {
+		return s.inspectCloseReport(ctx, record)
+	}
+	stamp, err := s.deletionStamp(ctx, record)
+	if err != nil {
+		return CloseReport{}, err
+	}
+	report, err = s.inspectCloseReport(ctx, record)
+	if err == nil {
+		*confirmation = CloseConfirmation{CheckID: stamp.checkID(id, report), AgentWorking: stamp.AgentWorking, DecisionPending: stamp.DecisionPending}
+	}
+	return report, err
 }
 
 func (s *Service) Delete(ctx context.Context, ownerID, id string, force bool) (CloseReport, error) {
+	report, _, err := s.DeleteOperation(ctx, ownerID, id, DeleteOptions{Force: force})
+	return report, err
+}
+
+type DeleteOptions struct {
+	CheckID        string
+	Force          bool
+	CancelCreation bool
+}
+
+// CancelCreation may skip the close check only before the first work-ready commit.
+func (opts DeleteOptions) Forced() bool { return opts.Force || opts.CancelCreation }
+
+// DeleteOperation is Delete that also names the deletion operation this
+// request was admitted into, whatever its answer; "" when it was admitted
+// into none (refused before admission, or the session was already
+// deleted).
+func (s *Service) DeleteOperation(ctx context.Context, ownerID, id string, opts DeleteOptions) (report CloseReport, operationID string, err error) {
 	ctx, releaseGuard := s.guardMutation(ctx)
 	defer releaseGuard()
 	existing, err := s.Get(ctx, ownerID, id)
 	if err != nil {
-		return CloseReport{}, err
+		return CloseReport{}, operationID, err
 	}
 	if existing.Status == StateDeleted {
-		return cleanCloseReport(), nil
+		return cleanCloseReport(), operationID, nil
 	}
+	if opts.CancelCreation && (existing.FirstWorkReadyAt != nil || existing.Lifecycle.ProjectPreparation == nil) {
+		return CloseReport{}, "", ErrCreationAlreadyReady
+	}
+	force := opts.Forced()
 	if s.lifecycle == nil {
-		return CloseReport{}, errors.New("session lifecycle repository is unavailable")
+		return CloseReport{}, "", errors.New("session lifecycle repository is unavailable")
 	}
 	if (existing.Status == StateFailed || existing.Status == StateIncompatible) && !force {
-		return CloseReport{}, ErrExplicitForceRequired
+		return CloseReport{}, operationID, ErrExplicitForceRequired
 	}
 	if existing.Status == StateProvisioning && !force {
-		return CloseReport{}, ErrSessionBusy
+		return CloseReport{}, operationID, ErrSessionBusy
 	}
 	if existing.Status != StateIncompatible && existing.Status != StateReady && existing.Status != StateFailed && existing.Status != StateProvisioning && existing.Status != StateCheckingClose && existing.Status != StateDeleting {
-		return CloseReport{}, ErrSessionBusy
+		return CloseReport{}, operationID, ErrSessionBusy
 	}
-	operationID, err := s.requestDeletion(ctx, existing, force)
+	operationID, err = s.requestDeletion(ctx, existing, opts)
 	if err != nil {
-		return CloseReport{}, err
+		return CloseReport{}, operationID, err
 	}
 	if operationID == "" {
-		return cleanCloseReport(), nil
+		return cleanCloseReport(), operationID, nil
 	}
 	controller, err := s.lifecycleController()
 	if err != nil {
-		return CloseReport{}, err
+		return CloseReport{}, operationID, err
 	}
 	controller.Notify(id)
 	controller.audit(LifecycleObservation{Action: "delete_accepted", SessionID: id, OperationID: operationID, Outcome: "accepted"})
 	if !controller.started.Load() {
 		current, driveErr := controller.DriveAccepted(ctx, id)
 		if driveErr != nil {
-			return CloseReport{}, driveErr
+			return CloseReport{}, operationID, driveErr
 		}
 		if current.Status == StateDeleted {
-			return cleanCloseReport(), nil
+			return cleanCloseReport(), operationID, nil
 		}
 		if result := current.Lifecycle.LastDeleteResult; !force && result != nil && result.OperationID == operationID && result.Outcome == "rejected" {
-			if result.Report != nil {
-				return *result.Report, ErrUnsafeClose
-			}
-			return CloseReport{}, ErrUnsafeClose
+			return result.refusal(), operationID, ErrUnsafeClose
 		}
 		if current.Lifecycle.PendingDelete != nil || current.Lifecycle.Delete != nil {
-			return cleanCloseReport(), ErrOperationPending
+			return cleanCloseReport(), operationID, ErrOperationPending
 		}
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -121,28 +169,26 @@ func (s *Service) Delete(ctx context.Context, ownerID, id string, force bool) (C
 		// The deletion intent is already durable. A bounded observation read
 		// may time out just before waitCtx does; this does not reject the work.
 		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return cleanCloseReport(), ErrOperationPending
+			return cleanCloseReport(), operationID, ErrOperationPending
 		}
-		return CloseReport{}, err
+		return CloseReport{}, operationID, err
 	}
 	if !completed {
-		return cleanCloseReport(), ErrOperationPending
+		return cleanCloseReport(), operationID, ErrOperationPending
 	}
 	if current.Status == StateDeleted {
-		return cleanCloseReport(), nil
+		return cleanCloseReport(), operationID, nil
 	}
 	if result := current.Lifecycle.LastDeleteResult; !force && result != nil && result.OperationID == operationID && result.Outcome == "rejected" {
-		if result.Report != nil {
-			return *result.Report, ErrUnsafeClose
-		}
-		return CloseReport{}, ErrUnsafeClose
+		return result.refusal(), operationID, ErrUnsafeClose
 	}
-	return cleanCloseReport(), ErrOperationPending
+	return cleanCloseReport(), operationID, ErrOperationPending
 }
 
 // requestDeletion is the shared admission write. The caller owns any wait
 // for the lifecycle controller after this operation has been accepted.
-func (s *Service) requestDeletion(ctx context.Context, existing Record, force bool) (string, error) {
+func (s *Service) requestDeletion(ctx context.Context, existing Record, opts DeleteOptions) (string, error) {
+	force := opts.Forced()
 	operationID := ""
 	if existing.Lifecycle.PendingDelete != nil {
 		operationID = existing.Lifecycle.PendingDelete.OperationID
@@ -155,6 +201,11 @@ func (s *Service) requestDeletion(ctx context.Context, existing Record, force bo
 		// would make the repository treat a force retry as the old request.
 		operationID = ""
 	}
+	// A checked retry only observes an existing operation. Reopening may
+	// already have finished between the read and a second admission write.
+	if opts.CheckID != "" && operationID != "" {
+		return operationID, nil
+	}
 	if operationID == "" {
 		generated, err := newSessionID()
 		if err != nil {
@@ -162,7 +213,30 @@ func (s *Service) requestDeletion(ctx context.Context, existing Record, force bo
 		}
 		operationID = "delete-" + generated
 	}
-	outcome, err := s.lifecycle.RequestSessionDeletion(ctx, existing.ID, operationID, force, s.now().UTC())
+	if opts.CheckID != "" {
+		if force || s.deletionGuard == nil {
+			return "", errors.New("checked deletion unavailable")
+		}
+		if err := s.deletionGuard.PauseForDeletion(ctx, existing.OwnerID, existing.ID, operationID); err != nil {
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
+			s.deletionGuard.ResumeAfterDeletion(existing.ID, operationID)
+			return "", err
+		}
+	}
+	outcome, err := s.lifecycle.RequestSessionDeletion(ctx, existing.ID, operationID, opts, s.now().UTC())
+	if opts.CheckID != "" {
+		switch {
+		case err != nil:
+			// The write might have committed. Let the controller claim the
+			// tentative pause or let it expire if no intent was written.
+		case outcome == LifecycleApplied:
+			s.deletionGuard.ConfirmDeletion(existing.ID, operationID)
+		default:
+			s.deletionGuard.ResumeAfterDeletion(existing.ID, operationID)
+		}
+	}
 	if err != nil {
 		return "", err
 	}
@@ -191,7 +265,10 @@ func (s *Service) requestDeletion(ctx context.Context, existing Record, force bo
 			return "", ErrSessionBusy
 		}
 		if force && retryForce {
-			outcome, err = s.lifecycle.RequestSessionDeletion(ctx, existing.ID, operationID, true, s.now().UTC())
+			outcome, err = s.lifecycle.RequestSessionDeletion(ctx, existing.ID, operationID, opts, s.now().UTC())
+			if errors.Is(err, ErrCreationAlreadyReady) {
+				return "", err
+			}
 			if err != nil || outcome != LifecycleApplied {
 				return "", errors.Join(ErrOperationPending, err)
 			}

@@ -1,0 +1,9 @@
+{
+  "name": "",
+  "email": "",
+  "revision": 0,
+  "default": {
+    "name": "Pandbox Agent",
+    "email": "agent@pandbox.invalid"
+  }
+}

@@ -102,6 +102,24 @@ func TestChannelHeaderModeRoundTrip(t *testing.T) {
 		check(service, credentials.ChannelHeaderWithoutContext)
 	}
 
+	// The mode alone: the live worker takes it without a request to Mattermost,
+	// and nothing is written for a caller that may not.
+	asked := requests.Load()
+	refused := errors.New("revoked")
+	if _, err := service.SetChannelHeaderMode(t.Context(), "owner", credentials.ChannelHeaderFull, func(context.Context) error { return refused }); !errors.Is(err, refused) {
+		t.Fatalf("refused mode = %v", err)
+	}
+	check(service, credentials.ChannelHeaderWithoutContext)
+	for _, mode := range []credentials.ChannelHeaderMode{credentials.ChannelHeaderFull, credentials.ChannelHeaderWithoutContext} {
+		result, err := service.SetChannelHeaderMode(t.Context(), "owner", mode, anyoneMayWrite)
+		if err != nil || result.ChannelHeaderMode != mode || w.channelHeader.current(w.ctx, config.ChannelHeaderMode).mode != mode {
+			t.Fatalf("SetChannelHeaderMode = %q, %v. Want %q", result.ChannelHeaderMode, err, mode)
+		}
+	}
+	if requests.Load() != asked || ctx.Err() != nil || !service.codes.Matches(w.scope, code.Value) {
+		t.Fatal("a mode asked Mattermost, restarted the worker or invalidated the binding code")
+	}
+
 	// Verify both failure outcomes before Settings has a chance to reconcile.
 	saveError := errors.New("write acknowledgement unavailable")
 	full := credentials.ChannelHeaderFull
@@ -137,7 +155,7 @@ func TestChannelHeaderModeRoundTrip(t *testing.T) {
 	if err != nil || result.BotID != "replacement-bot" || result.ChannelHeaderMode != credentials.ChannelHeaderOff || ctx.Err() == nil {
 		t.Fatalf("replacement did not reset header mode and worker: %+v, %v", result, err)
 	}
-	if err := service.Disconnect(t.Context(), "owner"); err != nil {
+	if err := service.Disconnect(t.Context(), "owner", anyoneMayWrite); err != nil {
 		t.Fatal(err)
 	}
 	check(service, credentials.ChannelHeaderOff)

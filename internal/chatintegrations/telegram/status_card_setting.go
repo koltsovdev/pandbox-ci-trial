@@ -36,7 +36,12 @@ func (w *worker) useStatusCardMode(mode credentials.ChannelHeaderMode) {
 	p.ctx, p.cancel = context.WithCancel(w.ctx)
 }
 
-func (s *Service) setStatusCardMode(ctx context.Context, owner string, mode credentials.ChannelHeaderMode) (Settings, error) {
+// SetStatusCardMode changes the mode alone. mayWrite is asked right before the
+// write, and its error is returned as it is.
+func (s *Service) SetStatusCardMode(ctx context.Context, owner string, mode credentials.ChannelHeaderMode, mayWrite func(context.Context) error) (Settings, error) {
+	if !mode.Valid() {
+		return Settings{}, ErrInvalidSettings
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	config, record, err := s.config(ctx, owner)
@@ -45,6 +50,9 @@ func (s *Service) setStatusCardMode(ctx context.Context, owner string, mode cred
 	}
 	if config.BotID == 0 {
 		return Settings{}, ErrNotConfigured
+	}
+	if err := mayWrite(ctx); err != nil {
+		return Settings{}, err
 	}
 	if config.StatusCardMode.Effective() != mode {
 		config.StatusCardMode = mode

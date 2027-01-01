@@ -138,6 +138,9 @@ func TestHistoryPlacementDoesNotGuessAcrossAContextCut(t *testing.T) {
 		{AnchorSeq: tail + 2, AnchorKind: anchorplacement.ThinkingAnchor, Part: anchorplacement.Root},
 		{AnchorSeq: tail + 2, AnchorKind: anchorplacement.ThinkingAnchor, Part: anchorplacement.ThinkingPart},
 	})
+	if o := page.Observation; o.ContinuationSeq != tail+1 || o.ContinuationKind != string(anchorplacement.ToolResult) || o.FirstSeq != tail || o.LastSeq != tail+3 {
+		t.Fatalf("forward page continuation: %+v", o)
+	}
 	if len(page.Anchors) != 0 {
 		t.Fatalf("context cut produced references: %+v", page.Anchors)
 	}

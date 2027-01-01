@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { render, screen } from '@testing-library/react'
+import { MantineProvider } from '@mantine/core'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { ActivityIndicator, AgentMetadataLine, tabPresentation } from './AgentStatus'
+import { ActivityIndicator, AgentMetadataLine, SessionActivityIndicator, tabPresentation } from './AgentStatus'
 import type { TerminalResource } from './api'
 
 const tab = (overrides: Partial<TerminalResource> = {}): TerminalResource => ({
@@ -18,6 +19,20 @@ it.each(['idle','working','needs_input','error','unknown'] as const)('preserves 
  const {unmount}=render(<ActivityIndicator tab={stale}/>);
  expect(screen.getByRole('img',{name:current.label}).className).toBe('activity-indicator unknown');
  unmount();
+});
+
+it('names background work, shows its hint and greys it once the connection is stale',async()=>{
+ vi.stubGlobal('matchMedia',()=>({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}));
+ const view={kind:'background',label:'Background work',hint:'Background work'} as const;
+ const {rerender}=render(<MantineProvider><SessionActivityIndicator view={view}/></MantineProvider>);
+ const icon=screen.getByRole('img',{name:'Background work'});
+ expect(icon.className).toBe('activity-indicator background');
+ expect(icon.children).toHaveLength(9);
+ fireEvent.mouseEnter(icon);
+ expect((await screen.findByRole('tooltip')).textContent).toBe('Background work');
+ rerender(<MantineProvider><SessionActivityIndicator view={{...view,stale:true}}/></MantineProvider>);
+ expect(screen.getByRole('img',{name:'Background work'}).className).toBe('activity-indicator unknown');
+ vi.unstubAllGlobals();
 });
 
 describe('Codex tab presentation', () => {

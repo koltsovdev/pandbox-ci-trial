@@ -48,11 +48,11 @@ func (c *claudeConnection) advanceSettings(settings appRuntime.ClaudeContextSett
 // not yet delivered; the coordinator retries delivery.
 var ErrClaudeContextDeliveryPending = errors.New("claude context settings saved; delivery pending")
 
-func (s *Service) SetClaudeContextSettings(ctx context.Context, owner string, settings appRuntime.ClaudeContextSettings) error {
+func (s *Service) SetClaudeContextSettings(ctx context.Context, owner string, settings appRuntime.ClaudeContextSettings, checks ...WriteCheck) error {
 	if !settings.Valid() {
 		return credentials.ErrInvalidInput
 	}
-	if err := s.saveClaudeContextSettings(ctx, owner, settings); err != nil {
+	if err := s.saveClaudeContextSettings(ctx, owner, settings, checks); err != nil {
 		return err
 	}
 	defer s.notifyWorkspace(owner)
@@ -62,7 +62,7 @@ func (s *Service) SetClaudeContextSettings(ctx context.Context, owner string, se
 	}
 	return nil
 }
-func (s *Service) saveClaudeContextSettings(ctx context.Context, owner string, settings appRuntime.ClaudeContextSettings) error {
+func (s *Service) saveClaudeContextSettings(ctx context.Context, owner string, settings appRuntime.ClaudeContextSettings, checks []WriteCheck) error {
 	ctx, release := s.guardMutation(ctx)
 	defer release()
 	lock := s.ownerCommitLock(owner)
@@ -76,6 +76,9 @@ func (s *Service) saveClaudeContextSettings(ctx context.Context, owner string, s
 		}
 		c.advanceSettings(settings)
 		value, _ := json.Marshal(c)
+		if err := mayWrite(ctx, checks); err != nil {
+			return err
+		}
 		var outcome credentials.WriteOutcome
 		if missing {
 			_, outcome, err = s.credentials.Create(ctx, owner, "claude", "default", value)
@@ -83,6 +86,7 @@ func (s *Service) saveClaudeContextSettings(ctx context.Context, owner string, s
 			_, outcome, err = s.credentials.ReplaceIfCurrent(ctx, owner, record, value)
 		}
 		if err != nil {
+			s.deliverUnconfirmedClaude(ctx, owner, "save_context", err)
 			return err
 		}
 		if outcome == credentials.WriteApplied {

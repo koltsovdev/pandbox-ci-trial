@@ -2,6 +2,7 @@ package mongodb
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/koltsovdev/pandbox/internal/config"
 	"github.com/koltsovdev/pandbox/internal/tools"
@@ -9,22 +10,13 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// RetireSupersededWarmArtifacts frees admission only for unused prewarms.
+// RetireUnusedPrewarms frees admission from unused work queued by old workers.
 // The exact filter is repeated for each deletion: a claim or Retry can win.
-func (s *Store) RetireSupersededWarmArtifacts(ctx context.Context, latest []tools.Artifact) error {
-	if len(latest) == 0 {
-		return nil
-	}
+func (s *Store) RetireUnusedPrewarms(ctx context.Context) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
-	keys, toolIDs := bson.A{}, bson.A{}
-	for _, a := range latest {
-		keys = append(keys, a.BuildKey)
-		toolIDs = append(toolIDs, a.Tool)
-	}
-	filter := untouchedWarmQueueFilter(toolIDs)
-	filter["_id"] = bson.M{"$nin": keys}
+	filter := untouchedWarmQueueFilter(bson.A{"codex", "gitlab-cli"})
 	collection := s.database.Collection(ToolArtifactsCollection)
 	cursor, err := collection.Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}).SetLimit(config.ToolArtifactQueue))
 	if err != nil {
@@ -38,12 +30,22 @@ func (s *Store) RetireSupersededWarmArtifacts(ctx context.Context, latest []tool
 	if err != nil {
 		return err
 	}
+	retired := 0
+	defer func() {
+		if retired != 0 {
+			slog.InfoContext(ctx, "Retired unused speculative builds from the previous Worker", "event", "preparation_retired_prewarm", "count", retired)
+		}
+	}()
 	for _, a := range candidates {
 		if _, held := roots.Holds(a); held {
 			continue
 		}
-		if err := s.retireUntouchedWarmArtifact(ctx, filter, a.BuildKey); err != nil {
+		deleted, err := s.retireUntouchedWarmArtifact(ctx, filter, a.BuildKey)
+		if err != nil {
 			return err
+		}
+		if deleted {
+			retired++
 		}
 	}
 	return nil
@@ -67,8 +69,8 @@ func untouchedWarmQueueFilter(toolIDs bson.A) bson.M {
 	return filter
 }
 
-func (s *Store) retireUntouchedWarmArtifact(ctx context.Context, filter bson.M, key string) error {
+func (s *Store) retireUntouchedWarmArtifact(ctx context.Context, filter bson.M, key string) (bool, error) {
 	filter["_id"] = key
-	_, err := s.database.Collection(ToolArtifactsCollection).DeleteOne(ctx, filter)
-	return err
+	result, err := s.database.Collection(ToolArtifactsCollection).DeleteOne(ctx, filter)
+	return err == nil && result.DeletedCount == 1, err
 }

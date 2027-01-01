@@ -36,8 +36,12 @@ var (
 	// nothing will make it ready by itself. Its reason is in the sandbox's
 	// recovery. It stays ErrCapacity (HTTP 429) for execution clients.
 	ErrSandboxRecoveryRequired = fmt.Errorf("%w: sandbox recovery required", ErrCapacity)
-	ErrShuttingDown            = errors.New("execution service is shutting down")
-	ErrUnsupportedRuntime      = errors.New("sandbox runtime does not support durable executions")
+	// ErrOutputNotAdmitted: the sandbox got no space for the output, before
+	// anything of the execution was stored. Unlike ErrCapacity it is an error
+	// for HTTP clients (503), and is logged.
+	ErrOutputNotAdmitted  = errors.New("execution output is not admitted")
+	ErrShuttingDown       = errors.New("execution service is shutting down")
+	ErrUnsupportedRuntime = errors.New("sandbox runtime does not support durable executions")
 	// ErrResourcesUnconfirmed: what a finished execution left running can be
 	// neither stopped nor confirmed gone now (its runtime incarnation was
 	// replaced inside a container that still runs).
@@ -382,7 +386,7 @@ func (s *Service) Create(ctx context.Context, request CreateRequest) (Record, er
 	}
 	if s.outputBudget != nil {
 		if err := s.outputBudget.Ensure(ctx, request.OwnerID, request.SessionID); err != nil {
-			return Record{}, err
+			return Record{}, fmt.Errorf("%w: %w", ErrOutputNotAdmitted, err)
 		}
 	}
 	identity, err := appRuntime.ProcessIdentity(ctx, agentRuntime, sandboxRecord.RuntimeIdentity())
@@ -811,6 +815,9 @@ type agentSubscriptionMessage struct {
 	Cursor             uint64           `json:"cursor"`
 	Stream             string           `json:"stream"`
 	Data               string           `json:"data"`
+	// SandboxOOMKills is the sandbox's own cgroup oom_kill counter, sent
+	// by newer runtime agents with execution.keepalive.
+	SandboxOOMKills *uint64 `json:"sandbox_oom_kills"`
 }
 
 func (m *agentSubscriptionMessage) AgentEnvelope() appRuntime.AgentMessage { return m.AgentMessage }
