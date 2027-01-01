@@ -1,5 +1,5 @@
 import { api, type IntegrationStatus } from "../../api";
-import { APIError } from "../../httpError";
+import { APIError, isRefusal } from "../../httpError";
 import { TokenConnection } from "../../TokenConnection";
 import { VOICE_PRIVACY_NOTE } from "./voiceSupport";
 
@@ -11,9 +11,9 @@ function connectFailure(reason: unknown) {
     if (reason.code === "openai_key_rejected") return "OpenAI rejected this key.";
     if (reason.code === "openai_check_unavailable")
       return "Could not check the key with OpenAI. The key was not saved; try again.";
-    if (reason.message) return reason.message;
+    if (isRefusal(reason) && reason.message) return reason.message;
   }
-  return "The key could not be saved. Try again.";
+  return "Could not confirm that the OpenAI key was saved. Check the status and try again.";
 }
 
 function checkNote(result: unknown) {

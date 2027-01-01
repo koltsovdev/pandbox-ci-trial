@@ -2,12 +2,19 @@ package observability
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
+
+	runtimeagent "github.com/koltsovdev/pandbox/runtime-agent"
 )
+
+const maxDiagnosticSnapshotParts = 4096
+
+var snapshotBase64Bytes = base64.StdEncoding.EncodedLen(runtimeagent.PeriodicSnapshotBytes)
 
 // All metadata is explicit. Provider observations never become supervisor facts.
 type LivenessEvidence struct {
@@ -117,11 +124,16 @@ func (e *LivenessEvidence) Attrs() []slog.Attr {
 		attrs = append(attrs, slog.Int64("dropped_periodic_count", e.DroppedPeriodicCount))
 	}
 	attrs = append(attrs, projectionAttrs(e.Projection, e.ProjectionUnavailable)...)
-	if e.PartCount > 0 && e.PartCount <= 4096 && e.PartIndex >= 0 && e.PartIndex < e.PartCount && len(e.SnapshotData) <= 12<<10 {
+	if e.validSnapshotPart() && len(e.SnapshotData) <= snapshotBase64Bytes {
 		attrs = append(attrs, slog.Int("part_index", e.PartIndex), slog.Int("part_count", e.PartCount), slog.String("snapshot_data", e.SnapshotData))
 	}
 	return attrs
 }
+func (e *LivenessEvidence) validSnapshotPart() bool {
+	return e != nil && e.PartCount > 0 && e.PartCount <= maxDiagnosticSnapshotParts &&
+		e.PartIndex >= 0 && e.PartIndex < e.PartCount
+}
+
 func eventID(e Event) string {
 	// Repeatable across lost ACKs and manager restarts, independent of wall clocks.
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%d", e.InstallationID, e.RuntimeIncarnation, e.Sequence, e.Action, e.ResourceID, e.OccurredAt.UnixNano())))

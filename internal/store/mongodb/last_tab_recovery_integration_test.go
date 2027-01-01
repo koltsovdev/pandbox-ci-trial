@@ -87,7 +87,7 @@ func TestLastTabRecoveryCompletesPersistedDeleteAndRespectsLaterPreference(t *te
 		t.Fatal(err)
 	}
 	// The account change occurs after acceptance and wins over recovered consent.
-	if err = preferences.SetDeleteOnLastTab(t.Context(), "owner", false); err != nil {
+	if err = preferences.SetDeleteOnLastTab(t.Context(), "owner", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -126,7 +126,7 @@ func TestLastTabRecoveryCompletesPersistedDeleteAndRespectsLaterPreference(t *te
 
 func TestAutomaticLastTabDeletionCompletesWithoutUnresponsiveGuest(t *testing.T) {
 	store, tabs, preferences, runtime, record := closeRecoveryFixture(t)
-	if err := preferences.SetDeleteOnLastTab(t.Context(), "owner", true); err != nil {
+	if err := preferences.SetDeleteOnLastTab(t.Context(), "owner", nil, true); err != nil {
 		t.Fatal(err)
 	}
 	tab := terminal.Record{ID: "hung-tab", OwnerID: "owner", SessionID: record.ID, Generation: 1, OperationID: "open-tab", RequestFingerprint: strings.Repeat("a", 64), RuntimeIncarnation: "runtime", ProcessProfileID: "sandbox-user-v1", ProcessProfileDigest: strings.Repeat("b", 64), Title: "Hung tab", LaunchKind: "terminal", Argv: []string{"/bin/bash"}, WorkingDir: "/workspace/repo", Environment: []string{}, State: terminal.StateRunning, Columns: 120, Rows: 32, CreatedAt: record.CreatedAt}

@@ -104,8 +104,8 @@ func TestCodexLoginRejectsRuntimeWithoutPreparedAuthOwnerContext(t *testing.T) {
 	if flow.Status != "failed" || flow.Stage != "preparing_runtime" || flow.Reason != "runtime_upgrade_required" || !strings.Contains(flow.Error, "newer runtime image") {
 		t.Fatalf("flow=%+v", flow)
 	}
-	if got := runtime.deleted.Load(); got != 2 {
-		t.Fatalf("runtime deletes=%d, want installer and owner cleanup", got)
+	if got := runtime.deleted.Load(); got != 1 {
+		t.Fatalf("runtime deletes=%d, want only the mounted login owner cleaned up", got)
 	}
 	if _, err := credentialService.Get(context.Background(), "owner", "codex", "connection"); !errors.Is(err, credentials.ErrNotFound) {
 		t.Fatalf("connection after failed bootstrap=%v", err)
@@ -2030,7 +2030,7 @@ func TestCodexAcceptanceWriteResolvesLostResponseByReadBack(t *testing.T) {
 		wantDeletes int32
 	}{
 		{name: "committed response lost is adopted", commit: true, wantStatus: "connected"},
-		{name: "uncommitted response lost remains revocable", wantStatus: "canceled", wantDeletes: 2},
+		{name: "uncommitted response lost remains revocable", wantStatus: "canceled", wantDeletes: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			base := &credentialRepository{records: map[string]credentials.Record{}}
@@ -2271,7 +2271,7 @@ func TestAcceptedCodexLoginRechecksBrowserAuthorityAfterTransientVerification(t 
 		t.Fatal(err)
 	}
 	flow = waitForLoginFlowTerminal(t, context.Background(), service, flow.ID)
-	if flow.Status != "canceled" || runtime.deleted.Load() != 2 {
+	if flow.Status != "canceled" || runtime.deleted.Load() != 1 {
 		t.Fatalf("revoked browser authority completed login: flow=%+v deletes=%d", flow, runtime.deleted.Load())
 	}
 	if _, err := credentialService.Get(context.Background(), "owner", "codex", "connection"); !errors.Is(err, credentials.ErrNotFound) {
@@ -3076,63 +3076,98 @@ func NewServiceWithMutationContext(ctx, mutationCtx context.Context, credentialS
 
 type testIntegrationCatalog struct{}
 
-func (testIntegrationCatalog) ReadyForRole(context.Context, string, string) (artifact.LocalImage, artifact.Ref, error) {
-	return artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, artifact.Ref{BuildKey: strings.Repeat("c", 64), Generation: 1, LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("b", 64), Platform: "linux/amd64"}}, nil
+func (testIntegrationCatalog) ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error) {
+	base, _ := fixtureLegacyCodexBinding()
+	return base, &artifact.ToolUnit{QueueKey: strings.Repeat("a", 64), InstallKey: strings.Repeat("b", 64),
+		AttemptID: "fixture-codex-install", EngineID: base.EngineID, Volume: "pandbox-fixture-codex",
+		ManifestSHA256: strings.Repeat("c", 64), Verification: strings.Repeat("d", 64), CodexAuthOwner: true,
+		Exports: artifact.ToolExports{BinDirectories: []string{"bin"}, Executables: []string{"codex"}}}, nil
+}
+func fixtureLegacyCodexBinding() (artifact.LocalImage, artifact.Ref) {
+	return artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/amd64"}, artifact.Ref{BuildKey: strings.Repeat("c", 64), Generation: 1, LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("b", 64), Platform: "linux/amd64"}}
+}
+func (testIntegrationCatalog) ConfirmToolUnitUse(context.Context, []artifact.ToolUnit) (bool, error) {
+	return true, nil
 }
 func (testIntegrationCatalog) ConfirmArtifactUse(context.Context, artifact.Ref) (bool, error) {
 	return true, nil
 }
 func (*fakeRuntime) VerifyLocalImage(context.Context, artifact.LocalImage) error { return nil }
 
-type missingLocalBundleRuntime struct{ fakeRuntime }
-
-func (r *missingLocalBundleRuntime) VerifyLocalImage(_ context.Context, image artifact.LocalImage) error {
-	if image.ImageID == "sha256:"+strings.Repeat("b", 64) {
-		return &appRuntime.ProvisioningFault{Reason: "local_image_missing"}
-	}
-	return nil
-}
-
-type reportingLocalCatalog struct {
+type selectedCodexCatalog struct {
 	testIntegrationCatalog
-	reported chan artifact.LocalImage
+	unit atomic.Pointer[artifact.ToolUnit]
 }
 
-func (c *reportingLocalCatalog) ReportUnavailable(_ context.Context, key string, image artifact.LocalImage) error {
-	if key != "" {
-		return errors.New("role consumer must report the exact image identity")
-	}
-	c.reported <- image
-	return nil
+func (c *selectedCodexCatalog) ReadyMountedCodex(context.Context) (artifact.LocalImage, *artifact.ToolUnit, error) {
+	base, _ := fixtureLegacyCodexBinding()
+	return base, c.unit.Load(), nil
 }
-func TestMissingAuthOwnerBundleRequestsWorkerVerificationBeforeCreate(t *testing.T) {
-	repository := &credentialRepository{records: map[string]credentials.Record{}}
-	vault, _ := cryptoutil.NewAEAD(make([]byte, 32))
-	credentialService, _ := credentials.NewService(repository, vault)
-	runtime := &missingLocalBundleRuntime{}
-	catalog := &reportingLocalCatalog{reported: make(chan artifact.LocalImage, 1)}
-	service, err := NewServiceWithCatalog(t.Context(), t.Context(), credentialService, acceptingGitLab{}, fixedOwnerVersions(1), runtime, catalog, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = service.Shutdown(ctx)
-	})
-	if _, err := service.StartCodexLogin("owner", 1); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case reported := <-catalog.reported:
-		if reported.EngineID != "engine" || reported.ImageID != "sha256:"+strings.Repeat("b", 64) {
-			t.Fatal(reported)
+
+// An older verified role image remains visible to this fixture. Fresh login
+// must still wait for the selected unit and honor its own verdict.
+func (*selectedCodexCatalog) ReadyForRole(context.Context, string, string) (artifact.LocalImage, artifact.Ref, error) {
+	base, ref := fixtureLegacyCodexBinding()
+	return base, ref, nil
+}
+
+func TestFreshCodexLoginRequiresSelectedUnit(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		name := "unsupported"
+		if pending {
+			name = "waits for selected unit"
 		}
-	case <-time.After(time.Second):
-		t.Fatal("missing bundle did not request worker verification")
-	}
-	if runtime.lastCreateSpec().SessionID != "" {
-		t.Fatal("missing bundle created an auth owner")
+		t.Run(name, func(t *testing.T) {
+			var creates atomic.Int32
+			runtime := &fakeRuntime{onCreate: func() { creates.Add(1) }}
+			service := lifecycleRegressionService(t, runtime, fixedOwnerVersions(1))
+			catalog := &selectedCodexCatalog{}
+			service.toolCatalog = catalog
+			_, unit, _ := catalog.testIntegrationCatalog.ReadyMountedCodex(t.Context())
+			if !pending {
+				unit.CodexAuthOwner = false
+				catalog.unit.Store(unit)
+			}
+			login, err := service.StartCodexLogin("owner", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+			defer stop()
+			if pending {
+				for {
+					stored, err := service.connections.load(ctx, "owner")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if stored.Metadata.Retry.Reason == "codex_tool_preparing" {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("login never waited for the selected unit: %+v", stored.Metadata.Retry)
+					case <-time.After(time.Millisecond):
+					}
+				}
+				if got := creates.Load(); got != 0 {
+					t.Fatalf("created %d owner containers while waiting for the selected unit", got)
+				}
+				catalog.unit.Store(unit)
+			}
+			flow := waitForLoginFlowTerminal(t, ctx, service, login.ID)
+			spec := runtime.lastCreateSpec()
+			if pending {
+				if got := creates.Load(); got != 1 {
+					t.Fatalf("created %d owner containers after the selected unit arrived, want 1", got)
+				}
+				if flow.Status != "connected" || len(spec.ToolUnits) != 1 || !spec.ToolUnits[0].SameToolGeneration(*unit) {
+					t.Fatalf("login did not mount the selected unit: %+v, %+v", flow, spec.ToolUnits)
+				}
+			} else if flow.Status != "failed" || flow.Reason != codexSignInUnsupported ||
+				flow.Error != "The selected Codex version does not support sign-in" || creates.Load() != 0 {
+				t.Fatalf("unsupported Codex did not refuse before allocation: %+v, creates=%d", flow, creates.Load())
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"net/http"
 	"slices"
 
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
@@ -33,6 +34,24 @@ type membershipPlanner struct {
 }
 
 func (m connectionMembership) present() bool { return m.ProfileIDs != nil || m.ProfileChanges != nil }
+
+// refuseDevice: a device changes only the environments it names, and Default is
+// the browser's.
+func (m connectionMembership) refuseDevice(w http.ResponseWriter) bool {
+	if m.ProfileIDs != nil {
+		writeAPIError(w, http.StatusForbidden, "mobile_option_forbidden", "A device names the environments to change in profile_changes")
+		return true
+	}
+	if slices.ContainsFunc(m.selections(), func(item profileSelection) bool { return item.ID == environment.DefaultProfileID }) {
+		refuseDefaultProfile(w)
+		return true
+	}
+	return false
+}
+
+func refuseDefaultProfile(w http.ResponseWriter) {
+	writeAPIError(w, http.StatusForbidden, "default_profile_read_only", "The Default environment is changed in the browser")
+}
 
 func (m connectionMembership) selections() []profileSelection {
 	if m.ProfileChanges != nil {

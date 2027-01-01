@@ -17,6 +17,7 @@ const (
 
 type statisticsSource interface {
 	Statistics(context.Context, string, string, resources.Range) (resources.Statistics, error)
+	Readings(context.Context, string) (resources.Readings, error)
 	Saved() <-chan struct{}
 	DiskVersion(context.Context) ([2]time.Time, error)
 }

@@ -13,7 +13,7 @@ FROM ${BASE_IMAGE} AS prerequisites
 # 1000 payloads launched through the root supervisor. Durable agent state stays
 # private under /var/lib/pandbox-runtime.
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends bash bubblewrap ca-certificates curl git less openssh-client procps ripgrep tmux util-linux vim \
+	&& apt-get install -y --no-install-recommends bash bubblewrap build-essential ca-certificates curl git less libatomic1 openssh-client procps ripgrep tmux util-linux vim \
 	&& chmod u+s /usr/bin/bwrap \
     && sed -i -e 's/^node:/sandbox:/' -e 's#:/home/node:#:/home/sandbox:#' /etc/passwd \
     && sed -i 's/^node:/sandbox:/' /etc/group \
@@ -28,7 +28,8 @@ RUN apt-get update \
     && chmod 0755 /opt/pandbox/environment /run/pandbox \
     && chmod 0755 /opt/pandbox/runtime /opt/pandbox/runtime/bin \
     && chmod 0700 /var/lib/pandbox-runtime \
-	&& rm -rf /var/lib/apt/lists/*
+	&& npm exec --yes --package playwright@1.58.2 -- playwright install-deps chromium \
+	&& rm -rf /var/lib/apt/lists/* /root/.npm
 
 FROM ${PREREQUISITE_IMAGE}
 
@@ -72,6 +73,7 @@ CMD ["/bin/bash"]
 ARG PANDBOX_SOURCE
 ARG PREREQUISITE_DIGEST
 LABEL io.pandbox.dependencies.base=$PREREQUISITE_DIGEST
+LABEL io.pandbox.tool-unit.abi="debian-bookworm-v1"
 
 LABEL io.pandbox.runtime.protocol="pandbox.runtime.v1" \
 	io.pandbox.runtime.auth-owner-contract="478bbad3fddde8bd75faa9ee382858c6b6d58642801173aa4b67fba9764ef33c" \

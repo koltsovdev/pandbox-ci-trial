@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 )
 
@@ -19,16 +20,20 @@ type workspaceLimitsAPI struct {
 	auth    authAPI
 }
 
-func (api workspaceLimitsAPI) register(mux *http.ServeMux) {
+func (api workspaceLimitsAPI) register(mux routes) {
 	const path = "/v1/settings/sandbox-limits"
 	const label = "Sandbox limits settings"
-	mux.HandleFunc("GET "+path, api.auth.authorizeOwnerBrowser(label, api.read))
+	mux.HandleFunc("GET "+path, api.auth.authorizeOwnerBrowserOrMobile(label, api.read))
 	mux.HandleFunc("PUT "+path, api.auth.mutation(api.auth.authorizeOwnerBrowser(label, api.save)))
 	mux.HandleFunc("POST "+path+"/reapply", api.auth.mutation(api.auth.authorizeOwnerBrowser(label, api.reapply)))
 }
 
 func (api workspaceLimitsAPI) read(w http.ResponseWriter, r *http.Request, _ string) {
 	state, err := api.service.WorkspaceLimits(r.Context())
+	if _, call := mobileCaller(r); call == mobileCallVerified && err == nil {
+		writeJSON(w, http.StatusOK, mobileview.FromSandboxLimits(state))
+		return
+	}
 	respondWorkspaceLimits(w, r, state, err)
 }
 
@@ -76,6 +81,8 @@ func respondWorkspaceLimits(w http.ResponseWriter, r *http.Request, state appRun
 		writeAPIError(w, http.StatusConflict, "revision_conflict", "Sandbox limits changed in another session. Review the saved limits.")
 	case errors.Is(err, appRuntime.ErrWorkspaceLimitsUnset):
 		writeAPIError(w, http.StatusConflict, "sandbox_limits_unset", "Save sandbox limits before reapplying them.")
+	case errors.Is(err, appRuntime.ErrWorkspaceLimitsAutomatic):
+		writeAPIError(w, http.StatusConflict, "sandbox_limits_automatic", "The shared resource pool sets sandbox limits automatically. Saved limits were not changed.")
 	default:
 		logRequestError(r, "sandbox limits", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "sandbox_limits_unavailable", "Sandbox limits could not be confirmed.")

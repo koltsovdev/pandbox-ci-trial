@@ -11,6 +11,7 @@ import (
 	"github.com/koltsovdev/pandbox/internal/chatintegrations/telegram"
 	"github.com/koltsovdev/pandbox/internal/credentials"
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
 type telegramAPI struct {
@@ -18,19 +19,19 @@ type telegramAPI struct {
 	auth    authAPI
 }
 
-func (api telegramAPI) register(mux *http.ServeMux) {
+func (api telegramAPI) register(mux routes) {
 	const base = "/api/v1/integrations/telegram"
-	mux.HandleFunc("GET "+base, api.auth.requireBrowserPrincipal(api.get))
-	mux.HandleFunc("PUT "+base, api.auth.ownerBrowserMutation(api.configure))
-	mux.HandleFunc("PATCH "+base+"/presentation", api.auth.ownerBrowserMutation(api.setPresentation))
-	mux.HandleFunc("DELETE "+base, api.auth.ownerBrowserMutation(api.disconnect))
-	mux.HandleFunc("POST "+base+"/retry", api.auth.ownerBrowserMutation(api.retryPolling))
+	mux.HandleFunc("GET "+base, principalOrMobile(api.auth.requireBrowserPrincipal(api.get), api.getForDevice))
+	mux.HandleFunc("PUT "+base, principalOrMobile(api.auth.ownerBrowserMutation(api.configure), api.configureForDevice))
+	mux.HandleFunc("PATCH "+base+"/presentation", api.auth.ownerBrowserMutationOrMobile(api.setPresentation))
+	mux.HandleFunc("DELETE "+base, api.auth.ownerBrowserMutationOrMobile(api.disconnect))
+	mux.HandleFunc("POST "+base+"/retry", api.auth.ownerBrowserMutationOrMobile(api.retryPolling))
 	mux.HandleFunc("POST "+base+"/binding-code", api.auth.ownerBrowserMutation(api.issueCode))
 }
 
 func (api telegramAPI) get(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	settings, err := api.service.Settings(r.Context(), principal.Owner.ID)
-	writeTelegramResponse(w, settings, err)
+	writeTelegramResponse(w, r, settings, err)
 }
 
 func (api telegramAPI) configure(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
@@ -43,11 +44,8 @@ func (api telegramAPI) configure(w http.ResponseWriter, r *http.Request, princip
 	}
 	started := time.Now()
 	settings, err := api.service.ConfigureSettings(r.Context(), principal.Owner.ID, input.BotToken, input.StatusCardMode)
-	var failure telegram.ConfigureFailure
-	if errors.As(err, &failure) {
-		logTelegramConfigureFailure(r, failure, time.Since(started))
-	}
-	writeTelegramResponse(w, settings, err)
+	logTelegramConfigureFailure(r, err, time.Since(started))
+	writeTelegramResponse(w, r, settings, err)
 }
 
 func (api telegramAPI) setPresentation(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
@@ -55,13 +53,15 @@ func (api telegramAPI) setPresentation(w http.ResponseWriter, r *http.Request, p
 	if !decodeJSONLimit(w, r, &patch, 2<<10) {
 		return
 	}
-	prefs, err := api.service.SetPresentation(r.Context(), principal.Owner.ID, patch)
-	writeTelegramResponse(w, prefs, err)
+	journalValue(w, patch)
+	prefs, err := api.service.SetPresentation(r.Context(), principal.Owner.ID, patch, api.auth.deviceMayWrite(r))
+	writeTelegramResponse(w, r, presentationFor(principal, installation.ChatTelegram, prefs), err)
 }
 
-func logTelegramConfigureFailure(r *http.Request, failure telegram.ConfigureFailure, duration time.Duration) {
+func logTelegramConfigureFailure(r *http.Request, err error, duration time.Duration) {
+	var failure telegram.ConfigureFailure
 	logger, ok := r.Context().Value(loggerContextKey{}).(*slog.Logger)
-	if !ok {
+	if !ok || !errors.As(err, &failure) {
 		return
 	}
 	level := slog.LevelError
@@ -82,12 +82,16 @@ func logTelegramConfigureFailure(r *http.Request, failure telegram.ConfigureFail
 }
 
 func (api telegramAPI) disconnect(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	writeTelegramResponse(w, nil, api.service.Disconnect(r.Context(), principal.Owner.ID))
+	writeTelegramResponse(w, r, nil, api.service.Disconnect(r.Context(), principal.Owner.ID, api.auth.deviceMayWrite(r)))
 }
 
 func (api telegramAPI) retryPolling(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	settings, err := api.service.RetryPolling(r.Context(), principal.Owner.ID)
-	writeTelegramResponse(w, settings, err)
+	settings, err := api.service.RetryPolling(r.Context(), principal.Owner.ID, api.auth.deviceMayWrite(r))
+	if principal.Device != nil {
+		writeTelegramResponse(w, r, mobileview.FromTelegram(settings), err)
+		return
+	}
+	writeTelegramResponse(w, r, settings, err)
 }
 
 func (api telegramAPI) issueCode(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
@@ -96,7 +100,7 @@ func (api telegramAPI) issueCode(w http.ResponseWriter, r *http.Request, princip
 		logger.InfoContext(r.Context(), "Telegram owner binding code issue",
 			"event", "telegram_binding_code_issue", "outcome", telegramIssueOutcome(err))
 	}
-	writeTelegramResponse(w, code, err)
+	writeTelegramResponse(w, r, code, err)
 }
 
 func telegramIssueOutcome(err error) string {
@@ -116,8 +120,11 @@ func telegramIssueOutcome(err error) string {
 	}
 }
 
-func writeTelegramResponse(w http.ResponseWriter, value any, err error) {
+func writeTelegramResponse(w http.ResponseWriter, r *http.Request, value any, err error) {
 	w.Header().Set("Cache-Control", "no-store")
+	if writeDeviceRefusal(w, err) {
+		return
+	}
 	var failure telegram.ConfigureFailure
 	switch {
 	case errors.Is(err, installation.ErrInvalidChatPresentation):
@@ -135,6 +142,7 @@ func writeTelegramResponse(w http.ResponseWriter, value any, err error) {
 	case errors.As(err, &failure):
 		writeAPIError(w, http.StatusServiceUnavailable, "telegram_unavailable", telegramUnavailableMessage(failure))
 	case err != nil:
+		logRequestError(r, "Telegram settings", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "telegram_unavailable", "Pandbox could not complete the Telegram request.")
 	case value == nil:
 		w.WriteHeader(http.StatusNoContent)

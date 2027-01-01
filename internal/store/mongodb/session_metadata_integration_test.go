@@ -131,7 +131,7 @@ func TestSessionMetadataAtomicCASAndLostAcknowledgement(t *testing.T) {
 	if err != nil || outcome != session.LifecycleApplied || *final.AgentSelection != b || !final.FirstWorkReadyAt.Equal(workReady) {
 		t.Fatalf("lifecycle read-back=%+v %s %v", final, outcome, err)
 	}
-	if _, err := s.RequestSessionDeletion(ctx, r.ID, "delete", true, now); err != nil {
+	if _, err := s.RequestSessionDeletion(ctx, r.ID, "delete", session.DeleteOptions{Force: true}, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UpdateSessionAgentSelection(ctx, "owner", r.ID, a, final.AgentSelectionRevision, now); !errors.Is(err, session.ErrSelectionConflict) {
