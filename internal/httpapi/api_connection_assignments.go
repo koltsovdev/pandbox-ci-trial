@@ -54,7 +54,9 @@ func assignmentIDs(profile environment.Profile, id string, selected bool, live m
 	}
 	return ids, nil
 }
-func (a apiConnectionAPI) applyAssignments(ctx context.Context, owner, id string, plan []connectionAssignment) error {
+
+// applyAssignments asks mayWrite before every write, a repeated one included.
+func (a apiConnectionAPI) applyAssignments(ctx context.Context, owner, id string, plan []connectionAssignment, mayWrite func(context.Context) error) error {
 	if len(plan) == 0 {
 		return nil
 	}
@@ -64,13 +66,13 @@ func (a apiConnectionAPI) applyAssignments(ctx context.Context, owner, id string
 		}
 	}()
 	for _, item := range plan {
-		if err := a.applyAssignment(ctx, owner, id, item); err != nil {
+		if err := a.applyAssignment(ctx, owner, id, item, mayWrite); err != nil {
 			return &profileAssignmentError{name: item.profile.Name, cause: err, committed: true}
 		}
 	}
 	return nil
 }
-func (a apiConnectionAPI) applyAssignment(ctx context.Context, owner, id string, item connectionAssignment) error {
+func (a apiConnectionAPI) applyAssignment(ctx context.Context, owner, id string, item connectionAssignment, mayWrite func(context.Context) error) error {
 	profile := item.profile
 	for range assignmentAttempts {
 		ids, err := assignmentIDs(profile, id, item.selected, item.live)
@@ -79,6 +81,9 @@ func (a apiConnectionAPI) applyAssignment(ctx context.Context, owner, id string,
 		}
 		if slices.Equal(ids, profile.APIConnectionIDs) {
 			return nil
+		}
+		if err := mayWrite(ctx); err != nil {
+			return err
 		}
 		updated, err := a.profiles.UpdateProfileAPIConnectionsCAS(ctx, owner, profile.ID, profile.APIConnectionsRevision, ids)
 		if err == nil {

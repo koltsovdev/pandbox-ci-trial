@@ -25,6 +25,9 @@ type Snapshot struct {
 	IdleSeconds  *int                  `json:"idle_seconds,omitempty"`
 	Participants []ParticipantSnapshot `json:"participants"`
 
+	// ServiceControlled turns off ordinary message commands.
+	ServiceControlled bool `json:"service_controlled,omitempty"`
+
 	// Messenger: "on" or "unsupported", what the sandbox gives
 	// the conversation; absent without the messenger.
 	Messenger      string `json:"messenger,omitempty"`
@@ -81,7 +84,17 @@ type ExecutionWork struct {
 }
 
 type WorkSummary struct {
-	Working    bool
+	Working bool
+	// TurnRunning: a participant runs a turn, also one the provider only
+	// answered (answeredTurn), which Working does not count.
+	TurnRunning bool
+	// BackgroundOnly: no participant runs a turn, and work that outlived one
+	// is known. Working alone does not tell: it is true for a Claude task and
+	// false for a Codex command.
+	BackgroundOnly bool
+	// Uncertain: neither a turn nor background work is known, only that some
+	// may have been missed.
+	Uncertain  bool
 	Executions [2]ExecutionWork
 }
 
@@ -89,6 +102,7 @@ type WorkSummary struct {
 // executions whose observations can describe that work.
 func (c Conversation) WorkSummary() WorkSummary {
 	var summary WorkSummary
+	background := false
 	for _, p := range c.Participants {
 		if !p.Role.Valid() {
 			continue
@@ -97,10 +111,14 @@ func (c Conversation) WorkSummary() WorkSummary {
 			State: p.State, BackgroundTasks: p.Background, BackgroundTasksIncomplete: p.backgroundUnknown(),
 		})
 		summary.Working = summary.Working || working
+		summary.TurnRunning = summary.TurnRunning || p.State == AgentWorking || p.answeredTurn()
+		background = background || p.backgroundKnown()
 		if p.ExecutionID != "" && !p.ProcessEnded {
 			summary.Executions[p.Role.index()] = ExecutionWork{ID: p.ExecutionID, Working: working}
 		}
 	}
+	summary.BackgroundOnly = background && !summary.TurnRunning
+	summary.Uncertain = summary.Working && !background && !summary.TurnRunning
 	return summary
 }
 
@@ -171,7 +189,7 @@ func (c Conversation) Snapshot() Snapshot {
 	published := c.EventSeq - min(c.Unpublished, c.EventSeq)
 	snapshot := Snapshot{ID: c.ID, SessionID: c.SessionID, Status: c.PublicStatus(), StatusReason: c.StatusReason, StateSeq: c.EventSeq, EventSeq: published,
 		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, StoppedAt: c.StoppedAt, IdleSeconds: c.IdleSeconds, Participants: []ParticipantSnapshot{},
-		Messenger: c.Messenger, MessengerScope: c.MessengerScope}
+		Messenger: c.Messenger, MessengerScope: c.MessengerScope, ServiceControlled: c.ServiceControlled}
 	if c.StopStatus != "" && !c.Status.Terminal() {
 		snapshot.StatusReason = c.StopReason
 	}

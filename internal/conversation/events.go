@@ -12,6 +12,15 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+// WebInputText reads the provenance of an admitted message from its event.
+func (event Event) WebInputText() string {
+	if event.Type != EventUserInput || event.Data["from_web"] != true {
+		return ""
+	}
+	text, _ := event.Data["text"].(string)
+	return text
+}
+
 const (
 	// eventTimeout bounds one event insert or read-back.
 	eventTimeout = 10 * time.Second
@@ -62,6 +71,14 @@ func (r *runner) record(kind string, role Role, data map[string]any) {
 	}
 	r.unsent = append(r.unsent, event)
 	r.sizeOutbox(eventSize(event))
+}
+
+// amendEvent completes the event recorded last with fields beside its data.
+func (r *runner) amendEvent(change func(*Event)) {
+	event := &r.unsent[len(r.unsent)-1]
+	before := eventSize(*event)
+	change(event)
+	r.sizeOutbox(eventSize(*event) - before)
 }
 
 func authoredEvent(kind string, data map[string]any) bool {
@@ -159,7 +176,8 @@ func sameEvent(stored, event Event) bool {
 			Event
 			ID         string
 			FileExport *FileExportRef
-		}{back, back.ConversationID, back.FileExport})
+			About      *MessageAbout
+		}{back, back.ConversationID, back.FileExport, back.About})
 		return encoded
 	}
 	a, b := normalized(stored), normalized(event)

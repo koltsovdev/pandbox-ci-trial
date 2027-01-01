@@ -1,0 +1,52 @@
+.questions-page {
+  box-sizing: border-box;
+  width: min(100%, 56rem);
+  height: 100dvh;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+  overflow-y: auto;
+}
+.questions-page[data-deck] { display: flex; width: 100%; flex-direction: column; padding: 0; overflow: hidden; }
+.questions-page[data-deck] > .question-note { padding: .5rem 1rem 0; text-align: center; }
+.questions-header { display: flex; min-height: 2.5rem; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.1rem; }
+.questions-header h1 { margin: 0; font-size: 1.35rem; }
+.questions-empty { color: var(--color-secondary); }
+.questions-group { display: grid; gap: .7rem; margin-bottom: 1.6rem; }
+
+.question-card { display: grid; min-width: 0; gap: .7rem; padding: .8rem 1rem; border: 1px solid var(--color-divider); border-radius: .75rem; background: var(--color-panel); }
+.question-card:focus { outline: none; }
+.question-card:focus-visible { border-color: var(--color-accent); }
+.question-card > h2 { margin: 0; font-size: 1.05rem; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere; }
+.question-card-header { display: flex; width: 100%; min-width: 0; align-items: center; gap: .55rem; padding: 0; border: 0; border-radius: .35rem; background: transparent; color: var(--color-text); font: inherit; text-align: start; }
+.question-card-header .sandbox-badge { flex: none; margin-top: 0; }
+.question-place, .question-age { color: var(--color-secondary); font-size: .8rem; font-weight: 400; }
+.question-place { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.question-age { flex: none; margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+
+.question-link.ui-button { padding-block: .3rem; font-size: .86rem; }
+.question-link.ui-button:hover { text-decoration: underline; text-underline-offset: .2em; }
+:is(.question-card, .deck-body) :is(.question-note, .question-comment, .question-decision),
+.history-card :is(.question-note, .question-comment, .question-decision, .question-text),
+.questions-page > .question-note { margin: 0; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+.question-note { color: var(--color-secondary); font-size: .8rem; }
+.question-note[data-tone="danger"] { color: var(--color-danger); }
+.question-text { min-width: 0; color: var(--color-text); font-size: .9rem; font-weight: 600; }
+.question-row { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: .4rem .9rem; }
+.question-row > .ui-button { flex: none; }
+.question-comment { color: var(--color-text); font-size: .88rem; }
+.question-decision { color: var(--color-success); font-size: .92rem; font-weight: 600; }
+.question-unsent { display: grid; justify-items: start; gap: .25rem; padding-inline-start: .75rem; border-inline-start: 3px solid var(--color-warning); }
+
+.app-shell .questions-link { display: flex; width: 100%; flex: none; align-items: center; gap: .55rem; margin-block: -.5rem; padding: .55rem 1rem; border: 0; border-radius: .55rem; background: transparent; color: var(--color-text); font-size: .88rem; font-weight: 600; text-align: start; cursor: pointer; }
+.app-shell .questions-link:hover { background: var(--color-hover); }
+.app-shell .questions-link[aria-current="page"] { background: var(--color-active); }
+.questions-count { min-width: 1.35rem; margin-inline-start: auto; padding: .08rem .4rem; border-radius: 1rem; background: var(--color-warning); color: var(--color-on-accent); font-size: .75rem; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 760px) {
+  .questions-page { height: 100svh; padding: 0 max(.8rem, env(safe-area-inset-right)) max(2rem, env(safe-area-inset-bottom)) max(.8rem, env(safe-area-inset-left)); }
+  .questions-page[data-deck] { padding: 0; }
+  /* The menu button stays over the page: the title row stays under it. */
+  .questions-header { position: sticky; z-index: 1; top: 0; margin-bottom: .5rem; padding: max(.75rem, env(safe-area-inset-top)) 0 .5rem 3.15rem; background: var(--color-page); }
+  .questions-header h1 { font-size: 1.15rem; }
+  .question-card { padding: .75rem .8rem; }
+}

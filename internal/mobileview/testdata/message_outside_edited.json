@@ -1,0 +1,17 @@
+{
+  "message": {
+    "id": "message-4d2",
+    "to": "primary",
+    "state": "accepted",
+    "delivery": "steer",
+    "revision": 2,
+    "text": "Message from Codex in sandbox neighbor:\nquoted",
+    "attachments": [],
+    "accepted_at": "2026-12-02T12:07:00Z",
+    "outside": {
+      "kind": "sandbox",
+      "sandbox": "neighbor",
+      "agent": "codex"
+    }
+  }
+}

@@ -15,7 +15,7 @@ import (
 func TestHeaderTokenExpansionIsRejectedBeforeDispatch(t *testing.T) {
 	service, _ := fixtureService(t)
 	token := strings.Repeat("s", MaxTokenBytes)
-	connection, err := service.Save(t.Context(), "", Input{Name: "API", BaseURL: "https://api.example/", Token: &token})
+	connection, err := service.Save(t.Context(), Browser(), "", Input{Name: "API", BaseURL: "https://api.example/", Token: &token})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 func (s *Service) loadPresentation(ctx context.Context, owner string) (installation.ChatPresentation, error) {
@@ -14,7 +15,8 @@ func (s *Service) loadPresentation(ctx context.Context, owner string) (installat
 	return s.deps.Presentation.LoadChatPresentation(ctx, owner, installation.ChatTelegram)
 }
 
-func (s *Service) SetPresentation(ctx context.Context, owner string, patch installation.ChatPresentationPatch) (installation.ChatPresentation, error) {
+// SetPresentation asks mayWrite right before the write.
+func (s *Service) SetPresentation(ctx context.Context, owner string, patch installation.ChatPresentationPatch, mayWrite func(context.Context) error) (installation.ChatPresentation, error) {
 	if !patch.ValidFor(installation.ChatTelegram) {
 		return installation.ChatPresentation{}, installation.ErrInvalidChatPresentation
 	}
@@ -23,9 +25,15 @@ func (s *Service) SetPresentation(ctx context.Context, owner string, patch insta
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := mayWrite(ctx); err != nil {
+		return installation.ChatPresentation{}, err
+	}
 	prefs, err := s.deps.Presentation.SaveChatPresentation(ctx, owner, installation.ChatTelegram, patch)
 	if err == nil {
 		s.applyPresentation(owner, prefs)
+	}
+	if writeoutcome.MayHaveSaved(err) {
+		s.settingsChanged()
 	}
 	return prefs, err
 }

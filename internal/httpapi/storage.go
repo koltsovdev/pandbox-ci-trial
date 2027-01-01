@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/storage"
 )
 
@@ -20,29 +21,41 @@ type StorageService interface {
 }
 
 // storageAPI is owner-only: the inventory of the whole Engine is not given
-// to service tokens, and mutations use the browser origin protection.
+// to service tokens, and mutations use the browser origin protection. A
+// device reads the measurement and asks for a new one.
 type storageAPI struct {
 	service StorageService
 	auth    authAPI
 }
 
-func (api storageAPI) register(mux *http.ServeMux) {
+func (api storageAPI) register(mux routes) {
 	owner := outputStorageAPI{auth: api.auth}
-	mux.HandleFunc("GET /v1/settings/storage", owner.authorize(api.view))
+	mux.HandleFunc("GET /v1/settings/storage", ownerOrMobile(owner.authorize(api.view), api.view))
 	mux.HandleFunc("PUT /v1/settings/storage", api.auth.mutation(owner.authorize(api.updateSettings)))
-	mux.HandleFunc("POST /v1/settings/storage/refresh", api.auth.mutation(owner.authorize(api.refresh)))
+	mux.HandleFunc("POST /v1/settings/storage/refresh", ownerOrMobile(api.auth.mutation(owner.authorize(api.refresh)), api.refresh))
 	mux.HandleFunc("GET /v1/settings/storage/images", owner.authorize(api.images))
 	mux.HandleFunc("POST /v1/settings/storage/images/removals", api.auth.mutation(owner.authorize(api.requestRemoval)))
 }
 
 func (api storageAPI) view(w http.ResponseWriter, r *http.Request, _ string) {
 	view, err := api.service.View(r.Context())
-	api.respond(w, r, http.StatusOK, view, err)
+	api.respond(w, r, http.StatusOK, storageView(r, view), err)
 }
 
 func (api storageAPI) refresh(w http.ResponseWriter, r *http.Request, _ string) {
+	if writeDeviceRefusal(w, api.auth.deviceMayWrite(r)(r.Context())) {
+		return
+	}
 	view, err := api.service.Refresh(r.Context())
-	api.respond(w, r, http.StatusAccepted, view, err)
+	api.respond(w, r, http.StatusAccepted, storageView(r, view), err)
+}
+
+// storageView leaves out for a device what names the server's own things.
+func storageView(r *http.Request, view storage.View) any {
+	if _, call := mobileCaller(r); call == mobileCallVerified {
+		return mobileview.FromStorage(view)
+	}
+	return view
 }
 
 func (api storageAPI) updateSettings(w http.ResponseWriter, r *http.Request, _ string) {

@@ -185,12 +185,7 @@ func (s *Service) Configure(ctx context.Context, owner string, input SettingsInp
 		} else {
 			// A write can reach storage even after the caller lost its response.
 			// Apply only the confirmed mode without replacing the live reader.
-			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			saved, readErr := s.config(readCtx, owner)
-			cancel()
-			if readErr == nil {
-				s.applyChannelHeaderMode(owner, saved)
-			}
+			s.applySavedChannelHeaderMode(ctx, owner)
 		}
 		return Settings{}, err
 	}
@@ -213,10 +208,56 @@ func (s *Service) applyChannelHeaderMode(owner string, config credentials.Matter
 	}
 }
 
-func (s *Service) Disconnect(ctx context.Context, owner string) error {
+func (s *Service) applySavedChannelHeaderMode(ctx context.Context, owner string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if saved, err := s.config(ctx, owner); err == nil {
+		s.applyChannelHeaderMode(owner, saved)
+	}
+}
+
+// SetChannelHeaderMode changes the mode alone: nothing else of the saved
+// configuration, without asking Mattermost and without a new reader. mayWrite
+// is asked right before the write, and its error is returned as it is.
+func (s *Service) SetChannelHeaderMode(ctx context.Context, owner string, mode credentials.ChannelHeaderMode, mayWrite func(context.Context) error) (Settings, error) {
+	if !mode.Valid() {
+		return Settings{}, ErrInvalidSettings
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	config, err := s.config(ctx, owner)
+	if err != nil {
+		return Settings{}, err
+	}
+	if config.BotID == "" {
+		return Settings{}, ErrNotConfigured
+	}
+	if err := mayWrite(ctx); err != nil {
+		return Settings{}, err
+	}
+	config.ChannelHeaderMode = mode
+	if err := s.save(ctx, owner, config); err != nil {
+		s.applySavedChannelHeaderMode(ctx, owner)
+		return Settings{}, err
+	}
+	s.applyChannelHeaderMode(owner, config)
+	return s.public(owner, config), nil
+}
+
+func (s *Service) settingsChanged() {
+	if s.deps.SettingsChanged != nil {
+		s.deps.SettingsChanged()
+	}
+}
+
+// Disconnect asks mayWrite right before it removes the configuration.
+func (s *Service) Disconnect(ctx context.Context, owner string, mayWrite func(context.Context) error) error {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	_, record, err := s.deps.Credentials.GetRecord(ctx, owner, credentials.MattermostKind, credentials.MattermostName)
+	if refusal := mayWrite(ctx); refusal != nil {
+		return refusal
+	}
 	if errors.Is(err, credentials.ErrNotFound) {
 		s.codes.Invalidate(credentials.MattermostKind)
 		s.reloadWorker()

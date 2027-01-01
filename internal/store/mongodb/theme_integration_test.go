@@ -6,7 +6,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/installation"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -38,8 +37,13 @@ func TestOwnerThemeCASAndRollback(t *testing.T) {
 	if _, err := store.SaveTimeZone(ctx, owner, 0, "Europe/Berlin"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SaveSettings(ctx, owner, conversation.DefaultSettings(), 0); err != nil {
-		t.Fatal(err)
+	pair := seedRetiredPairSettings(t, store, owner, 900)
+	// A theme write must leave a previous release's sidebar preferences intact.
+	legacy := bson.M{"revision": int64(1), "view": bson.M{
+		"group_by_repository": false, "session_sort": "name", "session_show": "pairs", "hidden_feed_sources": bson.A{"tools"},
+	}}
+	if ok, err := store.replaceInstallationSetting(ctx, viewSettingsField+"."+pairSettingsKey(owner), 0, legacy); err != nil || !ok {
+		t.Fatalf("seed legacy view: %v, %v", ok, err)
 	}
 
 	// Exercise the exact independent time-zone write used before theme existed.
@@ -74,7 +78,23 @@ func TestOwnerThemeCASAndRollback(t *testing.T) {
 	if got, err := store.LoadTimeZone(ctx, owner); err != nil || got.TimeZone != "UTC" || got.Revision != 2 {
 		t.Fatalf("time zone after saving theme = %+v: %v", got, err)
 	}
-	if got, err := store.LoadSettings(ctx, owner); err != nil || got.Revision != 1 {
-		t.Fatalf("Pair after saving theme = %+v: %v", got, err)
+	assertRetiredPairSettings(t, store, owner, pair)
+
+	settings, err := store.LoadOwnerView(ctx, owner)
+	if err != nil || settings.Revision != 1 || settings.View == nil {
+		t.Fatalf("load legacy view: %+v, %v", settings, err)
+	}
+	view := *settings.View
+	if view.SessionGroup != "none" || view.SessionOrder != "name" || view.ShowAutomatic || view.CollapsedSections == nil || len(view.CollapsedSections) != 0 {
+		t.Fatalf("legacy view defaults: %+v", view)
+	}
+	view.SessionOrder = "created"
+	view.Reconcile(*settings.View)
+	if _, err := store.SaveOwnerView(ctx, owner, settings.Revision, view); err != nil {
+		t.Fatal(err)
+	}
+	stored, _, err := loadOwnerInstallationSetting[installation.OwnerViewSettings](ctx, store, viewSettingsField, owner)
+	if err != nil || stored.View == nil || stored.View.SessionSort != "activity" || stored.View.SessionOrder != "created" {
+		t.Fatalf("stored view = %+v, %v", stored.View, err)
 	}
 }
