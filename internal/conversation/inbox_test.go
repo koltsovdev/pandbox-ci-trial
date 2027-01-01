@@ -196,7 +196,15 @@ func TestUnstoredAdmissionIsNeverAnswered(t *testing.T) {
 		t.Fatalf("repeat once writes work = %+v, %v", m, err)
 	}
 	// The save that stored it hands it over, before any housekeeping tick.
-	h.within(housekeepingPeriod/2, "delivered", func() bool { return len(h.eventsOf(EventMessageDelivered)) == 1 })
+	h.within(housekeepingPeriod/2, "delivered", func() bool {
+		delivered := 0
+		for _, event := range h.eventsNow() {
+			if event.Type == EventMessageDelivered {
+				delivered++
+			}
+		}
+		return delivered == 1
+	})
 	if inputs := h.eventsOf(EventUserInput); len(inputs) != 1 || inputs[0].Data["message_id"] != m.ID || h.stored().MessageSeq != 1 {
 		t.Fatalf("user.input %+v, message seq %d", inputs, h.stored().MessageSeq)
 	}

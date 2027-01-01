@@ -45,6 +45,7 @@ const (
 	CategoryService    = "service"     // V1's own containers, their images and data volumes
 	CategoryDatabase   = "database"    // V1's database
 	CategoryImages     = "images"      // images V1 prepared for tools and profiles
+	CategoryToolUnits  = "tool_units"  // installed tools shared by sandboxes
 	CategorySandboxes  = "sandboxes"   // sandbox containers, their volumes and files
 	CategoryBuildCache = "build_cache" // V1's BuildKit builder
 	CategoryLogs       = "logs"        // container logs and local diagnostics
@@ -159,20 +160,6 @@ type SourceState struct {
 	DurationMS int64     `bson:"duration_ms" json:"duration_ms"`
 	ObservedAt time.Time `bson:"observed_at" json:"observed_at"`
 }
-
-// Reason codes shared by several sources and categories.
-const (
-	ReasonTimeBudget            = "time_budget"
-	ReasonWorkerUnknown         = "worker_container_unknown"
-	ReasonDiskUsageFailed       = "engine_disk_usage_failed"
-	ReasonContainersUnavailable = "engine_containers_unavailable"
-	ReasonSettingsUnavailable   = "companion_settings_unavailable"
-	ReasonSizeUnknown           = "size_unknown"
-	// ReasonImageSizesOverlap: on containerd's image store an image's size
-	// includes content other images share, and its shared size does not
-	// separate it, so no part of an image is known to be its own.
-	ReasonImageSizesOverlap = "image_sizes_overlap_on_this_image_store"
-)
 
 // Image stores, as the Engine reports them.
 const (

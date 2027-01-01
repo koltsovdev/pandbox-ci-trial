@@ -19,6 +19,7 @@
   --tone-series: #c7a3fa;
   --shadow-strength: 60%;
   --scrim-strength: 67%;
+  --color-drag-shadow: var(--color-scrim);
 }
 
 :root[data-mantine-color-scheme="light"] {
@@ -39,6 +40,7 @@
   --tone-series: #654ba3;
   --shadow-strength: 20%;
   --scrim-strength: 45%;
+  --color-drag-shadow: color-mix(in srgb, #0f2855 var(--shadow-strength), transparent);
   --color-sidebar: var(--color-page);
   --color-panel: var(--color-page);
   --color-surface: var(--neutral-panel);

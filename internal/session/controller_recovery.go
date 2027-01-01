@@ -365,6 +365,12 @@ func classifyRetained(err error, service bool) (string, string) {
 		return RecoveryVolumeMismatch, "a volume of the sandbox is not the one it had; automatic recovery stopped"
 	case errors.Is(err, appRuntime.ErrSandboxIdentityMismatch):
 		return RecoveryIdentityMismatch, "a container of the sandbox does not match this sandbox; automatic recovery does not start it"
+	case errors.Is(err, appRuntime.ErrSandboxOutsidePool):
+		return RecoveryIdentityMismatch, "the sandbox was created outside the shared resource limit; it can be closed but is not started outside the limit"
+	case errors.Is(err, appRuntime.ErrResourcePoolBlocked):
+		// The pool waits for the owner to close the sandboxes it lists;
+		// a temporary refusal is retried like any other start failure.
+		return RecoveryStartFailed, "the shared sandbox resource limit waits for other sandboxes to be closed; automatic recovery does not start the sandbox outside it"
 	}
 	return "", ""
 }
@@ -630,18 +636,20 @@ func (c *Controller) recoveryPublishContext(record Record) error {
 			rec.ContextRevision = value.ContextRevision
 		})
 	}
+	guide := p.EnvironmentGuide
 	if !p.ContextConfirmed {
 		var dto appRuntime.EnvironmentContext
 		if err := json.Unmarshal(p.ContextPayload, &dto); err != nil {
 			return c.recoveryRetry(record, err)
 		}
-		if err := appRuntime.MaterializeEnvironmentContext(ctx, agent, sandbox, dto); err != nil {
+		var err error
+		if guide, err = appRuntime.MaterializeEnvironmentContext(ctx, agent, sandbox, dto); err != nil {
 			return c.recoveryRetry(record, err)
 		}
 	}
 	return c.saveRecovery(record, LifecyclePatch{}, func(l *Lifecycle, rec *RecoveryLifecycle) {
 		value := l.ProjectPreparation.Clone()
-		value.ContextConfirmed = true
+		value.ContextConfirmed, value.EnvironmentGuide = true, guide
 		l.ProjectPreparation = &value
 		rec.Stage = recoveryOutputGrant
 	})

@@ -1,0 +1,353 @@
+{
+  "schema": 1,
+  "floor": 3800,
+  "through": 4310,
+  "range": {
+    "from_seq": 4201,
+    "through_seq": 4310
+  },
+  "items": [
+    {
+      "id": "m:msg-4201",
+      "origin_seq": 4201,
+      "rev": 4230,
+      "kind": "user_message",
+      "at": "2026-12-02T12:10:00Z",
+      "updated_at": "2026-12-02T12:10:02Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "delivered",
+      "data": {
+        "id": "msg-4201",
+        "to": "primary",
+        "state": "delivered",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Run the tests and fix what fails",
+        "attachments": [
+          {
+            "file": "failing.log",
+            "name": "failing.log"
+          }
+        ],
+        "accepted_at": "2026-12-02T12:10:00Z",
+        "sent_at": "2026-12-02T12:10:01Z",
+        "delivered_at": "2026-12-02T12:10:02Z",
+        "turn_id": "turn-17"
+      },
+      "fallback_text": "Your message"
+    },
+    {
+      "id": "p:4231",
+      "origin_seq": 4231,
+      "rev": 4260,
+      "kind": "plan",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:10:02Z",
+      "updated_at": "2026-12-02T12:12:00Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "plan_key": {
+          "role": "primary",
+          "generation": 1,
+          "turn_id": "turn-17"
+        },
+        "items": [
+          {
+            "text": "Reproduce the failure",
+            "status": "completed"
+          },
+          {
+            "text": "Fix the build step",
+            "status": "in_progress"
+          },
+          {
+            "text": "Run the race tests",
+            "status": "pending"
+          }
+        ]
+      },
+      "fallback_text": "Plan"
+    },
+    {
+      "id": "e:4232",
+      "origin_seq": 4232,
+      "rev": 4232,
+      "kind": "thinking",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:10:03Z",
+      "updated_at": "2026-12-02T12:10:03Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "text": "The log points at the build step; run the tests first."
+      },
+      "fallback_text": "Thinking"
+    },
+    {
+      "id": "e:4235",
+      "origin_seq": 4235,
+      "rev": 4235,
+      "kind": "agent_text",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:10:04Z",
+      "updated_at": "2026-12-02T12:10:04Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "text": "Running the tests first."
+      },
+      "fallback_text": "Agent reply"
+    },
+    {
+      "id": "t:4240",
+      "origin_seq": 4240,
+      "rev": 4241,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:11:00Z",
+      "updated_at": "2026-12-02T12:11:01Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "completed",
+      "data": {
+        "name": "Bash",
+        "summary": "go test ./...",
+        "input_preview": "{\"command\":\"go test ./...\"}",
+        "output_preview": "ok  \texample.com/app\t1.204s",
+        "exit_code": 0,
+        "duration_ms": 1204,
+        "started_at": "2026-12-02T12:11:00Z",
+        "completed_at": "2026-12-02T12:11:01Z"
+      },
+      "fallback_text": "Tool call"
+    },
+    {
+      "id": "t:4251",
+      "origin_seq": 4251,
+      "rev": 4252,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:11:00Z",
+      "updated_at": "2026-12-02T12:11:01Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "failed",
+      "data": {
+        "name": "Bash",
+        "summary": "go test ./...",
+        "input_preview": "{\"command\":\"go test ./...\"}",
+        "output_preview": "--- FAIL: TestBuild (0.01s)\n    build_test.go:14: want 2, got 3",
+        "is_error": true,
+        "exit_code": 1,
+        "duration_ms": 980,
+        "started_at": "2026-12-02T12:11:00Z",
+        "completed_at": "2026-12-02T12:11:01Z"
+      },
+      "fallback_text": "Tool call"
+    },
+    {
+      "id": "t:4270",
+      "origin_seq": 4270,
+      "rev": 4270,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:13:00Z",
+      "updated_at": "2026-12-02T12:13:00Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "open",
+      "data": {
+        "name": "Bash",
+        "summary": "go test -race ./...",
+        "description": "Run the tests with the race detector",
+        "input_preview": "{\"command\":\"go test -race ./...\"}",
+        "started_at": "2026-12-02T12:13:00Z"
+      },
+      "liveness": {
+        "state": "running",
+        "checked_through": 4310
+      },
+      "fallback_text": "Tool call"
+    },
+    {
+      "id": "t:4275",
+      "origin_seq": 4275,
+      "rev": 4275,
+      "kind": "tool",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:13:00Z",
+      "updated_at": "2026-12-02T12:13:00Z",
+      "visibility": {
+        "all_of": [
+          "primary",
+          "tools"
+        ]
+      },
+      "state": "open",
+      "data": {
+        "name": "Read",
+        "summary": "internal/app/build.go",
+        "input_preview": "{\"file_path\":\"internal/app/build.go\"}",
+        "started_at": "2026-12-02T12:13:00Z"
+      },
+      "liveness": {
+        "state": "running",
+        "checked_through": 4310
+      },
+      "fallback_text": "Tool call"
+    },
+    {
+      "id": "e:4280",
+      "origin_seq": 4280,
+      "rev": 4280,
+      "kind": "file_export",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:13:30Z",
+      "updated_at": "2026-12-02T12:13:30Z",
+      "visibility": {
+        "all_of": [
+          "primary"
+        ]
+      },
+      "data": {
+        "name": "race-report.png",
+        "size": 18432,
+        "width": 800,
+        "height": 600
+      },
+      "fallback_text": "Exported file"
+    },
+    {
+      "id": "m:msg-4290",
+      "origin_seq": 4290,
+      "rev": 4290,
+      "kind": "agent_message",
+      "role": "primary",
+      "agent": "claude",
+      "generation": 1,
+      "turn_id": "turn-17",
+      "at": "2026-12-02T12:14:00Z",
+      "updated_at": "2026-12-02T12:14:00Z",
+      "visibility": {
+        "all_of": [
+          "peers"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "msg-4290",
+        "to": "peer",
+        "from": "primary",
+        "state": "accepted",
+        "revision": 1,
+        "text": "Please review the fix in internal/app/build.go",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:14:00Z"
+      },
+      "fallback_text": "Message between the agents"
+    },
+    {
+      "id": "e:4300",
+      "origin_seq": 4300,
+      "rev": 4300,
+      "kind": "notice",
+      "role": "peer",
+      "agent": "codex",
+      "generation": 2,
+      "at": "2026-12-02T12:15:00Z",
+      "updated_at": "2026-12-02T12:15:00Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "data": {
+        "code": "agent_restarted",
+        "reason_code": "process_exited"
+      },
+      "fallback_text": "Agent restarted"
+    },
+    {
+      "id": "t:4302",
+      "origin_seq": 4302,
+      "rev": 4304,
+      "kind": "tool",
+      "role": "peer",
+      "agent": "codex",
+      "generation": 2,
+      "turn_id": "turn-5",
+      "at": "2026-12-02T12:15:20Z",
+      "updated_at": "2026-12-02T12:15:20Z",
+      "visibility": {
+        "all_of": [
+          "peer",
+          "tools"
+        ]
+      },
+      "state": "completed",
+      "data": {
+        "name": "shell",
+        "summary": "git diff --stat",
+        "input_preview": "{\"command\":[\"git\",\"diff\",\"--stat\"]}",
+        "output_preview": " internal/app/build.go | 4 ++--",
+        "exit_code": 0,
+        "duration_ms": 85,
+        "started_at": "2026-12-02T12:15:20Z",
+        "completed_at": "2026-12-02T12:15:20Z"
+      },
+      "fallback_text": "Tool call"
+    }
+  ],
+  "before": "f1.cDF8YmVmb3JlfDQyMDE",
+  "changes": "f1.cDF8Y2hhbmdlc3w0MzEw"
+}

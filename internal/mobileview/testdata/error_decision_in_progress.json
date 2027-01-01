@@ -1,0 +1,9 @@
+{
+  "body": {
+    "error": {
+      "code": "decision_in_progress",
+      "message": "Another decision about this merge request is being carried out"
+    }
+  },
+  "status": 409
+}

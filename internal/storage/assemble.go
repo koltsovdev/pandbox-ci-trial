@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/artifact"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/system"
@@ -28,14 +29,12 @@ const (
 // StandardMounts are the worker's mount destinations in the standard
 // delivery and what they hold.
 var StandardMounts = map[string]string{
-	"/var/lib/pandbox/diagnostics": "diagnostics",
-	"/var/lib/pandbox/buildx":      "builder_client_state",
-	"/var/cache/pandbox":           "tool_cache",
-	"/var/tmp/pandbox":             "tool_temporary_files",
-	"/run/pandbox-worker":          "worker_state",
+	"/var/lib/pandbox/diagnostics": ItemDiagnostics,
+	"/var/lib/pandbox/buildx":      ItemBuilderClientState,
+	"/var/cache/pandbox":           ItemToolCache,
+	"/var/tmp/pandbox":             ItemToolTemporaryFiles,
+	"/run/pandbox-worker":          ItemWorkerState,
 }
-
-const diagnosticsHold = "diagnostics"
 
 func (o *observation) holdsOf(path string) string {
 	if path == "/" {
@@ -171,59 +170,62 @@ func (a *attribution) volume(v volume.Volume) (string, string) {
 	labels := v.Labels
 	switch {
 	case a.o.builder != nil && v.Name == a.o.builder.StateVolume && v.Name != "":
-		return CategoryBuildCache, "builder_state"
+		return CategoryBuildCache, ItemBuilderState
 	case v.Name == a.databaseVolume && v.Name != "":
-		return CategoryDatabase, "database_volume"
+		return CategoryDatabase, ItemDatabaseVolume
 	case a.project != "" && labels[labelComposeProject] == a.project:
-		return CategoryService, "service_volumes"
+		return CategoryService, ItemServiceVolumes
 	case a.o.installationID != "" && labels[labelInstallation] == a.o.installationID:
+		if labels[labelRole] == artifact.ToolUnitVolumeRole && labels[artifact.ToolUnitVolumeLabel] != "" {
+			return CategoryToolUnits, ItemToolInstallations
+		}
 		if session := scopedSandboxID(a.o.installationID, labels); session != "" {
 			if a.o.liveSessions != nil && !a.o.liveSessions[session] {
-				return CategorySandboxes, "volumes_of_deleted_sandboxes"
+				return CategorySandboxes, ItemDeletedSandboxVolumes
 			}
-			return CategorySandboxes, "sandbox_volumes"
+			return CategorySandboxes, ItemSandboxVolumes
 		}
 		if role := labels[labelRole]; role != "" {
 			return CategoryService, "volumes:" + role
 		}
-		return CategoryService, "service_volumes"
+		return CategoryService, ItemServiceVolumes
 	case a.companion(labels):
-		return CategoryCompanion, "volumes"
+		return CategoryCompanion, ItemVolumes
 	}
 	// An unlabeled volume belongs to the container that mounts it.
 	for _, c := range a.o.containers {
 		for _, m := range c.Mounts {
 			if m.Type == "volume" && m.Name == v.Name {
 				if category := a.category[c.ID]; category != CategoryUnassigned {
-					return category, "container_volumes"
+					return category, ItemContainerVolumes
 				}
 			}
 		}
 	}
 	if a.foreign(labels) {
-		return CategoryOther, "volumes"
+		return CategoryOther, ItemVolumes
 	}
-	return CategoryUnassigned, "volumes"
+	return CategoryUnassigned, ItemVolumes
 }
 
 func (a *attribution) image(i image.Summary) (string, string) {
 	switch {
 	case a.o.prepared[i.ID] || a.o.installationID != "" && i.Labels[labelArtifactOwner] == a.o.installationID && i.Labels[labelArtifactKey] != "":
-		return CategoryImages, "prepared_images"
+		return CategoryImages, ItemPreparedImages
 	}
 	switch category := a.imageCategory[i.ID]; category {
 	case "", CategoryUnassigned:
 	case CategoryImages:
-		return category, "sandbox_images"
+		return category, ItemSandboxImages
 	case CategoryBuildCache:
-		return category, "builder_image"
+		return category, ItemBuilderImage
 	default:
-		return category, "images"
+		return category, ItemImages
 	}
 	if a.foreign(i.Labels) {
-		return CategoryOther, "images"
+		return CategoryOther, ItemImages
 	}
-	return CategoryUnassigned, "images"
+	return CategoryUnassigned, ItemImages
 }
 
 // tally accumulates one category's items by id.
@@ -334,7 +336,7 @@ func assemble(o *observation) Snapshot {
 	walkItems(o, tallies[CategoryStateFiles], tallies[CategoryLogs])
 	// Container logs are kept by the Engine, which does not report their size;
 	// their contents are never read to measure them.
-	tallies[CategoryLogs].set(Item{ID: "container_logs", State: NotMeasured, Kind: KindFiles, Source: SourceEngineDisk, Reason: "not_reported_by_the_engine", ObservedAt: observedAt})
+	tallies[CategoryLogs].set(Item{ID: ItemContainerLogs, State: NotMeasured, Kind: KindFiles, Source: SourceEngineDisk, Reason: ReasonNotReportedByEngine, ObservedAt: observedAt})
 
 	for _, id := range categoryOrder {
 		s.Categories = append(s.Categories, category(o, id, tallies[id]))
@@ -351,7 +353,7 @@ func diskObjects(o *observation, a *attribution, store string, observed time.Tim
 			category = a.containerCategory(c)
 		}
 		bytes, reason := known(c.SizeRw)
-		tallies[category].addObject("writable_layers", bytes, reason, observed)
+		tallies[category].addObject(ItemWritableLayers, bytes, reason, observed)
 	}
 	for _, v := range o.disk.Volumes.Items {
 		category, item := a.volume(v)
@@ -389,14 +391,14 @@ func diskObjects(o *observation, a *attribution, store string, observed time.Tim
 	// Content used by several images is counted once. The Engine's total less
 	// every image's own content is that shared part only when the accounting
 	// separates own content and adds up.
-	shared := Item{ID: "shared_image_layers", State: NotMeasured, Kind: KindObjects, Source: SourceEngineDisk, ObservedAt: observed}
+	shared := Item{ID: ItemSharedImageLayers, State: NotMeasured, Kind: KindObjects, Source: SourceEngineDisk, ObservedAt: observed}
 	switch {
 	case store == ImageStoreContainerd:
 		shared.Reason = ReasonImageSizesOverlap
 	case !uniqueKnown:
 		shared.Reason = ReasonSizeUnknown
 	case unique > o.disk.Images.TotalSize:
-		shared.Reason = "per_image_accounting_exceeds_engine_total"
+		shared.Reason = ReasonImageSizesExceedTotal
 	default:
 		shared.State, shared.Bytes = Measured, ptr(o.disk.Images.TotalSize-unique)
 	}
@@ -405,9 +407,9 @@ func diskObjects(o *observation, a *attribution, store string, observed time.Tim
 	// builds with the Engine's own builder it is V1's build cache too,
 	// shared; otherwise its owner is not established.
 	cache := o.disk.BuildCache
-	engineCache := Item{ID: "engine_build_cache", State: Measured, Bytes: ptr(cache.TotalSize), Kind: KindObjects, Count: int(cache.TotalCount), Source: SourceEngineDisk, ObservedAt: observed}
+	engineCache := Item{ID: ItemEngineBuildCache, State: Measured, Bytes: ptr(cache.TotalSize), Kind: KindObjects, Count: int(cache.TotalCount), Source: SourceEngineDisk, ObservedAt: observed}
 	if o.builder != nil && o.builder.EngineBuilder {
-		engineCache.Reason = "shared_with_every_build_on_this_engine"
+		engineCache.Reason = ReasonSharedBuildCache
 		tallies[CategoryBuildCache].set(engineCache)
 	} else if cache.TotalCount > 0 || cache.TotalSize > 0 {
 		tallies[CategoryUnassigned].set(engineCache)
@@ -417,7 +419,7 @@ func diskObjects(o *observation, a *attribution, store string, observed time.Tim
 
 const imageSizeLimit = 500
 
-var categoryOrder = []string{CategoryService, CategoryDatabase, CategoryImages, CategorySandboxes, CategoryBuildCache, CategoryLogs, CategoryStateFiles, CategoryCompanion, CategorySharedData, CategoryUnassigned, CategoryOther}
+var categoryOrder = []string{CategoryService, CategoryDatabase, CategoryImages, CategoryToolUnits, CategorySandboxes, CategoryBuildCache, CategoryLogs, CategoryStateFiles, CategoryCompanion, CategorySharedData, CategoryUnassigned, CategoryOther}
 
 // category derives a category's state and its measured bytes from items of
 // its main kind. Detail items describe the same space and are never added;
@@ -445,15 +447,15 @@ func category(o *observation, id string, t *tally) Category {
 	case id == CategoryCompanion && !o.inventoryOK:
 		c.State, c.Reason = NotMeasured, ReasonSettingsUnavailable
 	case id == CategoryCompanion && len(o.companions) == 0:
-		c.State, c.Reason = NotMeasured, "no_companion_project_configured"
+		c.State, c.Reason = NotMeasured, ReasonNoCompanionProject
 	case measured == 0 && missing != "":
 		c.State, c.Reason = NotMeasured, missing
 	case measured == 0 && unknown > 0:
-		c.State, c.Reason = NotMeasured, first(reason, "no_source_gave_a_size")
+		c.State, c.Reason = NotMeasured, first(reason, ReasonNoSizeReported)
 	case measured == 0 && id == CategoryCompanion:
-		c.State, c.Reason = NotMeasured, "companion_project_has_no_objects_on_this_engine"
+		c.State, c.Reason = NotMeasured, ReasonNoCompanionObjects
 	case unknown > 0 || missing != "":
-		c.State, c.Reason, c.Bytes = Partial, first(missing, reason, "some_parts_not_measured"), &total
+		c.State, c.Reason, c.Bytes = Partial, first(missing, reason, ReasonPartsNotMeasured), &total
 	default:
 		c.State, c.Bytes = Measured, &total
 	}
@@ -489,11 +491,11 @@ func missingSource(o *observation, id string) string {
 	case id == CategoryOther:
 		return o.ownersUnknown()
 	case id == CategoryBuildCache && o.builder == nil:
-		return "builder_not_observed"
+		return ReasonBuilderNotObserved
 	case id == CategoryBuildCache && o.builder.Reason != "":
 		return o.builder.Reason
 	case id == CategoryImages && o.prepared == nil:
-		return "prepared_images_unknown"
+		return ReasonPreparedImagesUnknown
 	}
 	return ""
 }
@@ -507,28 +509,28 @@ func builderDetail(o *observation, t *tally) {
 	case b.Reason != "" || b.EngineBuilder:
 		return
 	case b.RecordsBytes != nil:
-		t.set(Item{ID: "builder_records", State: Measured, Bytes: b.RecordsBytes, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: "rounded_by_source", ObservedAt: o.now().UTC()})
+		t.set(Item{ID: ItemBuilderRecords, State: Measured, Bytes: b.RecordsBytes, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: ReasonRoundedBySource, ObservedAt: o.now().UTC()})
 		if b.ReclaimableBytes != nil {
-			t.set(Item{ID: "builder_records_reclaimable", State: Measured, Bytes: b.ReclaimableBytes, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: "rounded_by_source", ObservedAt: o.now().UTC()})
+			t.set(Item{ID: ItemBuilderRecordsReclaimable, State: Measured, Bytes: b.ReclaimableBytes, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: ReasonRoundedBySource, ObservedAt: o.now().UTC()})
 		}
 	default:
-		t.set(Item{ID: "builder_records", State: NotMeasured, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: first(b.RecordsReason, "builder_not_running"), ObservedAt: o.now().UTC()})
+		t.set(Item{ID: ItemBuilderRecords, State: NotMeasured, Kind: KindBuilder, Detail: true, Source: SourceBuilder, Reason: first(b.RecordsReason, ReasonBuilderNotRunning), ObservedAt: o.now().UTC()})
 	}
 }
 
 func databaseDetail(o *observation, a *attribution, t *tally) {
 	if o.database == nil {
-		t.set(Item{ID: "database_statistics", State: NotMeasured, Kind: KindDatabase, Detail: true, Source: SourceDatabase, Reason: first(o.databaseReason, "database_not_observed"), ObservedAt: o.now().UTC()})
+		t.set(Item{ID: ItemDatabaseStatistics, State: NotMeasured, Kind: KindDatabase, Detail: true, Source: SourceDatabase, Reason: first(o.databaseReason, ReasonDatabaseNotObserved), ObservedAt: o.now().UTC()})
 		return
 	}
 	for _, v := range []struct {
 		id    string
 		bytes int64
-	}{{"database_data", o.database.DataBytes}, {"database_storage", o.database.StorageBytes}, {"database_indexes", o.database.IndexBytes}} {
+	}{{ItemDatabaseData, o.database.DataBytes}, {ItemDatabaseStorage, o.database.StorageBytes}, {ItemDatabaseIndexes, o.database.IndexBytes}} {
 		t.set(Item{ID: v.id, State: Measured, Bytes: ptr(v.bytes), Kind: KindDatabase, Detail: true, Source: SourceDatabase, ObservedAt: o.now().UTC()})
 	}
 	if o.disk != nil && o.containersOK && o.self != nil && a.databaseVolume == "" {
-		t.set(Item{ID: "database_volume", State: NotMeasured, Kind: KindObjects, Source: SourceEngineDisk, Reason: "database_outside_this_engine", ObservedAt: o.now().UTC()})
+		t.set(Item{ID: ItemDatabaseVolume, State: NotMeasured, Kind: KindObjects, Source: SourceEngineDisk, Reason: ReasonExternalDatabase, ObservedAt: o.now().UTC()})
 	}
 }
 
@@ -538,17 +540,17 @@ func walkItems(o *observation, state, logs *tally) {
 	for _, m := range o.workerMounts() {
 		w, ok := o.walks[m.Destination]
 		target := state
-		if o.holdsOf(m.Destination) == diagnosticsHold {
+		if o.holdsOf(m.Destination) == ItemDiagnostics {
 			target = logs
 		}
 		item := Item{ID: o.holdsOf(m.Destination), Kind: KindFiles, Source: SourceDirectories, ObservedAt: w.observed}
 		switch {
 		case w.within != "":
-			item.State, item.Detail, item.Reason = NotMeasured, true, "included_in:"+o.holdsOf(w.within)
+			item.State, item.Detail, item.Reason = NotMeasured, true, IncludedInPrefix+o.holdsOf(w.within)
 		case !ok || w.observed.IsZero():
 			item.State, item.Reason = NotMeasured, ReasonTimeBudget
 		case w.err != nil:
-			item.State, item.Reason = NotMeasured, "unreadable"
+			item.State, item.Reason = NotMeasured, ReasonUnreadable
 		default:
 			item.Bytes, item.State = ptr(w.result.bytes), Measured
 			if w.result.partial != "" {
@@ -588,7 +590,7 @@ func filesystems(o *observation) []Filesystem {
 		result = append(result, fs)
 	}
 	if o.database != nil && o.database.FSTotalBytes > 0 {
-		fs := Filesystem{ID: "database_data", Holds: []string{"database_data"}, TotalBytes: o.database.FSTotalBytes, AvailableBytes: o.database.FSTotalBytes - o.database.FSUsedBytes, Source: SourceDatabase, ObservedAt: o.now().UTC(), Note: "measured_by_the_database_server"}
+		fs := Filesystem{ID: ItemDatabaseData, Holds: []string{ItemDatabaseData}, TotalBytes: o.database.FSTotalBytes, AvailableBytes: o.database.FSTotalBytes - o.database.FSUsedBytes, Source: SourceDatabase, ObservedAt: o.now().UTC(), Note: "measured_by_the_database_server"}
 		result = append(result, fs)
 	}
 	return result

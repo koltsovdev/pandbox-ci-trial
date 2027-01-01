@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -188,27 +189,62 @@ func (b *terminalSnapshotBridge) Close() error {
 }
 
 func TestTerminalPingPolicyBoundsEachProbe(t *testing.T) {
-	api := terminalAPI{
-		terminalPingInterval: 3 * time.Millisecond,
-		terminalPingTimeout:  7 * time.Millisecond,
-		terminalPing: func(ctx context.Context, _ *websocket.Conn) error {
+	synctest.Test(t, func(t *testing.T) {
+		// Bound the client read independently in case attach loses its ping deadline.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		api, _ := newTerminalPingAPI(t, ctx)
+		api.terminalPingInterval = 3 * time.Millisecond
+		api.terminalPingTimeout = 7 * time.Millisecond
+		var firstTick time.Time
+		var pingErr error
+		api.terminalPing = func(ctx context.Context, _ *websocket.Conn) error {
+			firstTick = time.Now()
 			<-ctx.Done()
-			return context.Cause(ctx)
-		},
-	}
-	interval, timeout, ping := api.pingPolicy()
-	if interval != 3*time.Millisecond || timeout != 7*time.Millisecond {
-		t.Fatalf("ping policy = %s/%s", interval, timeout)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), timeout)
-	defer cancel()
-	started := time.Now()
-	if err := ping(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ping error = %v, want deadline exceeded", err)
-	}
-	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
-		t.Fatalf("ping exceeded its bounded timeout: %s", elapsed)
-	}
+			pingErr = context.Cause(ctx)
+			return pingErr
+		}
+		interval, timeout, _ := api.pingPolicy()
+		if interval != 3*time.Millisecond || timeout != 7*time.Millisecond {
+			t.Fatalf("ping policy = %s/%s", interval, timeout)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/terminals/{id}/attach", api.attach)
+		listener := newPipeListener()
+		server := &http.Server{Handler: mux}
+		go func() { _ = server.Serve(listener) }()
+		defer server.Close()
+
+		started := time.Now()
+		conn, _, err := websocket.Dial(ctx, "ws://pandbox.invalid/v1/terminals/tab/attach?client_id=ping-browser&intent=resume&access=control", &websocket.DialOptions{
+			HTTPClient:   &http.Client{Transport: &http.Transport{DialContext: listener.dial}},
+			Subprotocols: []string{terminalSubprotocol},
+			HTTPHeader:   http.Header{"Authorization": {"Bearer reviewer-test-token"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		for err == nil {
+			_, _, err = conn.Read(ctx)
+		}
+		if ctx.Err() != nil {
+			t.Fatal("terminal remained open after the ping deadline")
+		}
+		if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+			t.Fatalf("terminal close: %v", err)
+		}
+		synctest.Wait()
+		if elapsed := firstTick.Sub(started); elapsed != interval {
+			t.Fatalf("first ping after %s, want %s", elapsed, interval)
+		}
+		if !errors.Is(pingErr, context.DeadlineExceeded) {
+			t.Fatalf("ping error = %v, want deadline exceeded", pingErr)
+		}
+		if elapsed := time.Since(firstTick); elapsed != timeout {
+			t.Fatalf("terminal closed %s after ping, want %s", elapsed, timeout)
+		}
+	})
 }
 
 type openOutcomeSessionStore struct{ session.Repository }
@@ -550,9 +586,8 @@ func TestLoginTerminalRequiresCurrentBrowserAndLiveGeneration(t *testing.T) {
 	}
 }
 
-func TestTerminalPingFailureClosesItsRuntimeBridge(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+func newTerminalPingAPI(t *testing.T, ctx context.Context) (terminalAPI, *terminalSnapshotRuntime) {
+	t.Helper()
 	store := &terminalControlStore{tab: terminal.Record{ID: "tab", OwnerID: "owner", SessionID: "session", State: terminal.StateRunning, Generation: 1, RuntimeIncarnation: "incarnation", ControllerEpoch: 1}}
 	sessions, err := session.NewService(&terminalControlSessionStore{}, &unusedSandboxRuntime{}, unusedProvisioner{}, unavailableVersionResolver{})
 	if err != nil {
@@ -563,18 +598,22 @@ func TestTerminalPingFailureClosesItsRuntimeBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer service.Shutdown()
+	t.Cleanup(service.Shutdown)
 	authentication, err := auth.NewService(&terminalControlTokenStore{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := terminalAPI{
-		service: service, sessions: sessionAPI{service: sessions, auth: authAPI{service: authentication}},
-		terminalPingInterval: 5 * time.Millisecond,
-		terminalPingTimeout:  5 * time.Millisecond,
-		terminalPing: func(context.Context, *websocket.Conn) error {
-			return errors.New("injected missing pong")
-		},
+	return terminalAPI{service: service, sessions: sessionAPI{service: sessions, auth: authAPI{service: authentication}}}, runtime
+}
+
+func TestTerminalPingFailureClosesItsRuntimeBridge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	api, runtime := newTerminalPingAPI(t, ctx)
+	api.terminalPingInterval = 5 * time.Millisecond
+	api.terminalPingTimeout = 5 * time.Millisecond
+	api.terminalPing = func(context.Context, *websocket.Conn) error {
+		return errors.New("injected missing pong")
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/terminals/{id}/attach", api.attach)
