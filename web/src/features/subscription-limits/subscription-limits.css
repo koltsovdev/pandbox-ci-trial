@@ -1,0 +1,46 @@
+/* One line inside the height its neighbours give the row. */
+.app-shell .subscription-limits {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: .4rem;
+  min-width: 0;
+  height: 1.75rem;
+  padding: 0;
+  overflow: hidden;
+  border-radius: .5rem;
+  background: transparent;
+  color: var(--color-muted);
+  font-size: .75rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+}
+.app-shell .subscription-limits:is(:hover, :focus-visible) { background: var(--color-active); }
+.app-shell .subscription-limits:focus-visible { outline-offset: -2px; }
+/* Without room for the resets every item shrinks at once, and each reset wraps
+   to a second line, which is cut off. That holds for any font. */
+.subscription-limit { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 .25rem; min-width: min-content; height: 1rem; overflow: hidden; }
+.subscription-limit > span { display: flex; align-items: center; gap: .25rem; height: 1rem; }
+.subscription-limit img, .subscription-limit-heading img { flex: none; border-radius: .2rem; }
+.subscription-limit strong { color: var(--color-text); font-weight: 500; }
+
+/* A table: name, bar, used, resets in. Fixed columns line up between the agents. */
+.subscription-limit-details { display: grid; width: min(18.25rem, calc(100vw - 3rem)); padding: .3rem .2rem; color: var(--color-muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.subscription-limit-agent { display: grid; gap: .55rem; }
+.subscription-limit-agent + .subscription-limit-agent { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--color-divider); }
+.subscription-limit-row { display: grid; grid-template-columns: minmax(0, 1fr) 5.25rem 3rem 4.25rem; align-items: center; text-align: right; white-space: nowrap; }
+.subscription-limit-row strong { color: var(--color-text); font-weight: 500; }
+.subscription-limit-heading { font-size: .75rem; }
+.subscription-limit-heading > :first-child { display: flex; grid-column: 1 / 3; align-items: center; gap: .5rem; font-size: .8rem; }
+.subscription-limit-heading strong { font-weight: 600; }
+.subscription-limit-name { display: flex; gap: .3rem; padding-right: .5rem; }
+.subscription-limit-name > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.subscription-limit-note { font-size: .75rem; }
+.subscription-limit-bar { height: 4px; overflow: hidden; border-radius: 2px; background: var(--color-divider); }
+.subscription-limit-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--color-accent); }
+.subscription-limit strong[data-nearly-used], .subscription-limit-row[data-nearly-used] strong { color: var(--color-warning); }
+.subscription-limit-row[data-nearly-used] .subscription-limit-bar > span { background: var(--color-warning); }

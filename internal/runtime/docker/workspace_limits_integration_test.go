@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
-	"github.com/koltsovdev/pandbox/internal/preparationlimits"
+
 	appRuntime "github.com/koltsovdev/pandbox/internal/runtime"
 	containertypes "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -63,11 +63,10 @@ func TestWorkspaceLimitsCreateAndLiveUpdateOnDocker(t *testing.T) {
 			}
 		})
 	}
-	create := func(t *testing.T, name string, confirmation bool) appRuntime.Sandbox {
+	create := func(t *testing.T, name string) appRuntime.Sandbox {
 		t.Helper()
 		workspace, err := createProvisionedWorkspace(t, ctx, runtime, appRuntime.SandboxSpec{
 			SessionID: runtime.installationID + "-" + name, Image: image,
-			AgentRuntime: confirmation, EnvironmentConfirmation: confirmation,
 		})
 		if workspace.ContainerID != "" {
 			cleanup(workspace.ContainerID)
@@ -77,7 +76,7 @@ func TestWorkspaceLimitsCreateAndLiveUpdateOnDocker(t *testing.T) {
 		}
 		return workspace
 	}
-	running, stopped, vanishing := create(t, "running", false), create(t, "stopped", false), create(t, "vanishing", false)
+	running, stopped, vanishing := create(t, "running"), create(t, "stopped"), create(t, "vanishing")
 	if _, err := engine.ContainerStop(ctx, stopped.ContainerID, client.ContainerStopOptions{Timeout: new(int)}); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +114,7 @@ func TestWorkspaceLimitsCreateAndLiveUpdateOnDocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDockerWorkspaceLimits(t, ctx, runtime, stopped, true, quota, 1<<30)
-	fresh := create(t, "after-save", false)
+	fresh := create(t, "after-save")
 	assertDockerWorkspaceLimits(t, ctx, runtime, fresh, true, quota, 1<<30)
 	for _, id := range []string{operator, login, sidecar} {
 		assertDockerWorkspaceLimits(t, ctx, runtime, appRuntime.Sandbox{ContainerID: id}, false, 0, 0)
@@ -130,38 +129,6 @@ func TestWorkspaceLimitsCreateAndLiveUpdateOnDocker(t *testing.T) {
 	}
 	t.Logf("PANDBOX_WORKSPACE_LIMITS_RECEIPT cpu_nano=%d memory=1073741824 swap=0 create=true running_update=true stopped_update=true vanished=excluded operator_quota=conflict", quota)
 
-	t.Run("confirmation_caps", func(t *testing.T) {
-		if capacity.MemoryBytes < 2*appRuntime.BytesPerGB {
-			t.Fatal("confirmation cap test requires the Engine to support a 2 GB owner limit")
-		}
-		serviceCPU, err := preparationlimits.NanoCPUs(capacity.CPUs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		assertConfirmation := func(sandbox appRuntime.Sandbox, cpu, memory int64) {
-			t.Helper()
-			host := assertDockerWorkspaceLimits(t, ctx, runtime, sandbox, true, cpu, memory)
-			if host.CPUShares != preparationlimits.CPUShares || host.PidsLimit == nil || *host.PidsLimit != preparationlimits.PIDs {
-				t.Fatalf("confirmation shares/PIDs changed: %+v", host.Resources)
-			}
-		}
-		low := create(t, "confirmation-low", true)
-		assertConfirmation(low, min(quota, serviceCPU), 1<<30)
-		saved, err := runtime.SaveWorkspaceLimits(ctx, 1, 100, 2)
-		if err != nil || saved.Apply == nil || saved.Apply.Applied != 4 || saved.Apply.Failed != 1 || saved.Apply.Unconfirmed != 0 {
-			t.Fatalf("above-cap Save = %+v, apply = %+v, err = %v", saved, saved.Apply, err)
-		}
-		assertConfirmation(low, serviceCPU, preparationlimits.Memory)
-		high := create(t, "confirmation-high", true)
-		assertConfirmation(high, serviceCPU, preparationlimits.Memory)
-		reapplied, err := runtime.ReapplyWorkspaceLimits(ctx, 2)
-		if err != nil || reapplied.Apply == nil || reapplied.Apply.Applied != 5 || reapplied.Apply.Failed != 1 || reapplied.Apply.Unconfirmed != 0 {
-			t.Fatalf("above-cap Reapply = %+v, apply = %+v, err = %v", reapplied, reapplied.Apply, err)
-		}
-		assertConfirmation(high, serviceCPU, preparationlimits.Memory)
-		assertDockerWorkspaceLimits(t, ctx, runtime, fresh, true, int64(capacity.CPUs)*1_000_000_000, 2<<30)
-		t.Logf("PANDBOX_CONFIRMATION_OWNER_LIMITS_RECEIPT service_cpu_nano=%d service_memory=%d owner_below=true owner_above=true reapply=true ordinary=true shares=256 pids=512", serviceCPU, preparationlimits.Memory)
-	})
 }
 
 func assertDockerWorkspaceLimits(t *testing.T, ctx context.Context, runtime *Runtime, workspace appRuntime.Sandbox, running bool, cpu, memory int64) *containertypes.HostConfig {

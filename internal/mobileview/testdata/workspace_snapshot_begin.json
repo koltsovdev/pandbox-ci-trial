@@ -1,0 +1,14 @@
+{
+  "type": "snapshot.begin",
+  "snapshot_id": "m9Qx2kVt",
+  "snapshot_boundary": 0,
+  "data": {
+    "server_time": "2026-12-02T12:10:00Z",
+    "source_health": {
+      "projection": "healthy",
+      "profiles": "pending",
+      "integrations": "pending"
+    },
+    "fresh_for_ms": 120000
+  }
+}

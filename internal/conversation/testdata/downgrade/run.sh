@@ -13,7 +13,6 @@ pkg=$(cd "$here/../.." && pwd)
 repo=$(git -C "$pkg" rev-parse --show-toplevel)
 out=${2:-$(mktemp -d)}
 work=$(mktemp -d)
-old="$work/old/pandbox/internal/conversation"
 copies=("$pkg/zz_downgrade_handoff_test.go" "$pkg/zz_downgrade_export_test.go" "$pkg/zz_downgrade_return_test.go")
 for f in "${copies[@]}"; do
 	if [ -e "$f" ]; then
@@ -29,6 +28,12 @@ cleanup() {
 }
 trap cleanup EXIT
 git -C "$repo" worktree add --detach "$work/old" "$deployed" >/dev/null
+old="$work/old/internal/conversation"
+if [[ ! -d "$old" ]]; then old="$work/old/pandbox/internal/conversation"; fi
+if [[ ! -d "$old" ]]; then
+	echo "unsupported layout at $deployed: cannot find internal/conversation at the root or under pandbox/" >&2
+	exit 1
+fi
 for f in handoff export return; do cp "$here/${f}_test.go" "$pkg/zz_downgrade_${f}_test.go"; done
 for f in handoff import; do cp "$here/${f}_test.go" "$old/zz_downgrade_${f}_test.go"; done
 export DOWNGRADE_DIR=$out

@@ -19,7 +19,7 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, owner, id, title string)
 	collection := s.lifecycleCollection()
 	filter := bson.M{
 		"_id": id, "owner_id": owner, "launch_mode": session.LaunchHeadless,
-		"status":                   bson.M{"$in": bson.A{session.StateProvisioning, session.StateReady, session.StateRunning, session.StateFailed, session.StateIncompatible}},
+		"status":                   bson.M{"$in": session.RenameableStates()},
 		"lifecycle.pending_delete": bson.M{"$exists": false}, "lifecycle.delete": bson.M{"$exists": false},
 	}
 	var record session.Record
