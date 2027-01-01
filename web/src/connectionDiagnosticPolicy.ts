@@ -49,8 +49,23 @@ export type ConnectionObservation = {
   cursor?: string;
   profile_id?: string;
   sandbox_id?: string;
+  conversation_id?: string;
+  history_pages?: number;
+  history_posts?: number;
+  history_before?: number;
+  history_floor?: number;
+  history_older?: boolean;
+  history_fills?: boolean;
+  history_button?: boolean;
+  history_first_continuation?: boolean;
+  history_reason?: HistoryReason;
 };
+// Why the feed shows or hides "Load earlier messages". The server and the
+// OpenAPI contract accept the same values.
+export const historyReasons = ["no_older", "away_from_top", "retry", "stalled", "batch_limit", "auto_load"] as const;
+export type HistoryReason = typeof historyReasons[number];
 export type Event =
+  | "history_settled"
   | "auth_transition"
   | "workspace_received"
   | "workspace_applied"
@@ -178,6 +193,14 @@ export function connectionConfirmation(
 }
 export function safeFields(input: ConnectionObservation): ConnectionObservation {
   const result: Record<string, unknown> = {};
+  // Feed history counts are exact: a browser sends only a non-negative safe
+  // integer, unrounded, and leaves out anything else.
+  for (const key of [
+    "history_pages", "history_posts", "history_before", "history_floor",
+  ] as const) {
+    const n = input[key];
+    if (Number.isSafeInteger(n) && (n as number) >= 0) result[key] = n;
+  }
   for (const key of [
     "auth_transition_id",
     "auth_generation",
@@ -214,7 +237,12 @@ export function safeFields(input: ConnectionObservation): ConnectionObservation 
     const v = input[key];
     if (v && hex.test(v)) result[key] = v;
   }
-  for (const key of ["profile_id", "sandbox_id"] as const) {
+  for (const key of ["history_older", "history_fills", "history_button", "history_first_continuation"] as const) {
+    if (typeof input[key] === "boolean") result[key] = input[key];
+  }
+  if (input.history_reason && (historyReasons as readonly string[]).includes(input.history_reason))
+    result.history_reason = input.history_reason;
+  for (const key of ["profile_id", "sandbox_id", "conversation_id"] as const) {
     const v = input[key];
     if (v && resource.test(v)) result[key] = v;
   }

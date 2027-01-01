@@ -4,9 +4,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/chatintegrations"
 	"github.com/koltsovdev/pandbox/internal/conversation"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 	"github.com/koltsovdev/pandbox/internal/observability"
 	"github.com/koltsovdev/pandbox/internal/projectsetup"
 	"github.com/koltsovdev/pandbox/internal/recap"
@@ -36,14 +38,27 @@ const (
 )
 
 type SessionConversation struct {
-	Mode        string
-	ActivityAt  time.Time
-	Integration chatintegrations.ConversationIntegration
-	Work        *conversation.WorkSummary // absent when no conversation is open
+	Mode              string
+	ActivityAt        time.Time
+	Integration       chatintegrations.ConversationIntegration
+	Work              *conversation.WorkSummary // absent when no conversation is open
+	ServiceControlled bool                      // the latest conversation, even after it ends
+	// AsksQuestions: the latest conversation was created with questions to
+	// the user. OpenQuestions are the numbers of the open ones.
+	AsksQuestions bool
+	OpenQuestions []int64
+	// Unread counts the messages the owner has not read in the conversation
+	// the sandbox's chat opens, up to conversation.UnreadLimit. UnreadUnknown:
+	// the count was not read, and the previous one stays.
+	Unread        int
+	UnreadUnknown bool
 }
 
 type ConversationActivity struct {
 	Working *bool `json:"working"` // null when the metadata read failed
+	// Background and Uncertain: conversation.WorkSummary.
+	Background bool `json:"background,omitempty"`
+	Uncertain  bool `json:"uncertain,omitempty"`
 }
 
 type PIDSource interface {
@@ -55,17 +70,19 @@ type IntegrationSource interface {
 }
 
 type ClaudeConnectionStatus struct {
-	ContextSettings appRuntime.ClaudeContextSettings `json:"context_settings"`
-	CanLaunch       bool                             `json:"can_launch"`
-	State           string                           `json:"state"`
-	Reason          string                           `json:"reason"`
-	Revision        int64                            `json:"revision"`
-	CheckedAt       *time.Time                       `json:"checked_at"`
-	AuthMethod      string                           `json:"auth_method,omitempty"`
-	Published       bool                             `json:"published"`
-	CheckRunning    bool                             `json:"check_running"`
-	CheckStage      string                           `json:"check_stage,omitempty"`
-	Diagnostic      string                           `json:"diagnostic,omitempty"`
+	ContextSettings    appRuntime.ClaudeContextSettings `json:"context_settings"`
+	CanLaunch          bool                             `json:"can_launch"`
+	State              string                           `json:"state"`
+	Reason             string                           `json:"reason"`
+	Revision           int64                            `json:"revision"`
+	CheckedAt          *time.Time                       `json:"checked_at"`
+	AuthMethod         string                           `json:"auth_method,omitempty"`
+	Published          bool                             `json:"published"`
+	CheckRunning       bool                             `json:"check_running"`
+	CheckStage         string                           `json:"check_stage,omitempty"`
+	Diagnostic         string                           `json:"diagnostic,omitempty"`
+	SubscriptionLimits *agents.SubscriptionUsage        `json:"subscription_limits,omitempty"`
+	CheckPhase         string                           `json:"-"`
 }
 
 type LoginFlow struct {
@@ -81,42 +98,55 @@ type LoginFlow struct {
 }
 
 type IntegrationStatus struct {
-	Login  *LoginFlow             `json:"login,omitempty"`
-	Claude ClaudeConnectionStatus `json:"claude_connection"`
-	GitLab bool                   `json:"gitlab"`
-	GitHub bool                   `json:"github"`
-	OpenAI bool                   `json:"openai"`
-	Codex  CodexConnectionStatus  `json:"codex_connection"`
+	// signIn is for devices alone; the browser reads Login.
+	signIn          signInState
+	Login           *LoginFlow             `json:"login,omitempty"`
+	Claude          ClaudeConnectionStatus `json:"claude_connection"`
+	GitLab          bool                   `json:"gitlab"`
+	GitHub          bool                   `json:"github"`
+	OpenAI          bool                   `json:"openai"`
+	VoiceMaxSeconds int                    `json:"voice_max_seconds"`
+	Codex           CodexConnectionStatus  `json:"codex_connection"`
 }
 
 type CodexConnectionStatus struct {
-	CanLaunch          bool       `json:"can_launch"`
-	InstanceID         string     `json:"instance_id,omitempty"`
-	RecoveryReason     string     `json:"recovery_reason,omitempty"`
-	RuntimeRevision    int64      `json:"runtime_revision,omitempty"`
-	State              string     `json:"state"`
-	Reason             string     `json:"reason"`
-	Generation         string     `json:"generation,omitempty"`
-	Revision           int64      `json:"revision,omitempty"`
-	CredentialRevision int64      `json:"credential_revision,omitempty"`
-	CheckedAt          *time.Time `json:"checked_at"`
-	LastSuccessAt      *time.Time `json:"last_success_at,omitempty"`
-	FreshUntil         *time.Time `json:"fresh_until,omitempty"`
-	FreshForMS         int64      `json:"fresh_for_ms,omitempty"`
-	AccessExpiresAt    *time.Time `json:"access_expires_at,omitempty"`
+	credentialsSaved   bool
+	CanLaunch          bool                      `json:"can_launch"`
+	InstanceID         string                    `json:"instance_id,omitempty"`
+	RecoveryReason     string                    `json:"recovery_reason,omitempty"`
+	RuntimeRevision    int64                     `json:"runtime_revision,omitempty"`
+	State              string                    `json:"state"`
+	Reason             string                    `json:"reason"`
+	Generation         string                    `json:"generation,omitempty"`
+	Revision           int64                     `json:"revision,omitempty"`
+	CredentialRevision int64                     `json:"credential_revision,omitempty"`
+	CheckedAt          *time.Time                `json:"checked_at"`
+	LastSuccessAt      *time.Time                `json:"last_success_at,omitempty"`
+	FreshUntil         *time.Time                `json:"fresh_until,omitempty"`
+	FreshForMS         int64                     `json:"fresh_for_ms,omitempty"`
+	AccessExpiresAt    *time.Time                `json:"access_expires_at,omitempty"`
+	SubscriptionLimits *agents.SubscriptionUsage `json:"subscription_limits,omitempty"`
 }
 
 type Session struct {
 	SessionIntegration chatintegrations.ConversationIntegration `json:"session_integration,omitempty"`
+	creationOrigin     session.CreationOrigin
+	// ServiceControlled follows the latest conversation, even after it ends.
+	// Before the first chat it marks a headless sandbox created through the API.
+	ServiceControlled bool `json:"service_controlled,omitempty"`
 
 	SessionMode            string                             `json:"session_mode,omitempty"`
 	ConversationActivity   *ConversationActivity              `json:"conversation_activity"`
 	ExecutionObservation   *appRuntime.ExecutionObservation   `json:"execution_observation"`
 	LastActivityAt         *time.Time                         `json:"last_activity_at,omitempty"`
+	AsksQuestions          bool                               `json:"asks_questions,omitempty"`
+	OpenQuestions          []int64                            `json:"open_questions,omitempty"`
+	Unread                 int                                `json:"unread,omitempty"`
 	Recap                  *recap.Record                      `json:"recap,omitempty"`
 	RecapEnabled           *bool                              `json:"recap_enabled,omitempty"`
 	RecapSettingRevision   int64                              `json:"recap_setting_revision,omitempty"`
 	Title                  string                             `json:"title,omitempty"`
+	DisplayTitle           string                             `json:"display_title"`
 	TaskDescription        string                             `json:"task_description,omitempty"`
 	ReadyForWork           bool                               `json:"ready_for_work"`
 	ProjectPreparation     *projectsetup.Preparation          `json:"project_preparation,omitempty"`
@@ -148,6 +178,11 @@ type Session struct {
 
 	// Retain the input for rebinding on an independent conversation delta.
 	executionObservation *appRuntime.ExecutionObservation
+	// unreadUnknown: Unread is an earlier count, the last one was not read
+	// (unread.go).
+	unreadUnknown bool
+	// mobile is the stored part of the session's mobile card.
+	mobile *mobileview.SessionBase
 }
 
 // InitialTerminal is intentionally a lifecycle reference, not the accepted

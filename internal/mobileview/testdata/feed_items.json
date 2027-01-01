@@ -1,0 +1,1352 @@
+{
+  "agent_message": {
+    "id": "m:msg-4290",
+    "origin_seq": 4290,
+    "rev": 4320,
+    "kind": "agent_message",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:14:00Z",
+    "updated_at": "2026-12-02T12:14:03Z",
+    "visibility": {
+      "all_of": [
+        "peers"
+      ]
+    },
+    "state": "delivered",
+    "data": {
+      "id": "msg-4290",
+      "to": "peer",
+      "from": "primary",
+      "state": "delivered",
+      "revision": 1,
+      "text": "Please review the fix in internal/app/build.go",
+      "attachments": [],
+      "accepted_at": "2026-12-02T12:14:00Z",
+      "sent_at": "2026-12-02T12:14:01Z",
+      "delivered_at": "2026-12-02T12:14:03Z",
+      "turn_id": "turn-5"
+    },
+    "fallback_text": "Message between the agents"
+  },
+  "agent_text_truncated": {
+    "id": "e:4236",
+    "origin_seq": 4236,
+    "rev": 4236,
+    "kind": "agent_text",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:10:04Z",
+    "updated_at": "2026-12-02T12:10:04Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "text": "The beginning of a reply too large for one element…",
+      "truncated": true
+    },
+    "fallback_text": "Agent reply"
+  },
+  "file_export": {
+    "id": "e:4280",
+    "origin_seq": 4280,
+    "rev": 4280,
+    "kind": "file_export",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:30Z",
+    "updated_at": "2026-12-02T12:13:30Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "name": "race-report.png",
+      "size": 18432,
+      "width": 800,
+      "height": 600
+    },
+    "fallback_text": "Exported file"
+  },
+  "notice_agent_failed": {
+    "id": "e:4301",
+    "origin_seq": 4301,
+    "rev": 4301,
+    "kind": "notice",
+    "role": "peer",
+    "agent": "codex",
+    "generation": 2,
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "data": {
+      "code": "agent_failed",
+      "reason_code": "start_failed"
+    },
+    "fallback_text": "Agent failed"
+  },
+  "notice_context_compacted": {
+    "id": "e:4392",
+    "origin_seq": 4392,
+    "rev": 4392,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "code": "context_compacted",
+      "reason_code": "auto"
+    },
+    "fallback_text": "Context compacted"
+  },
+  "notice_conversation_ready": {
+    "id": "e:5",
+    "origin_seq": 5,
+    "rev": 5,
+    "kind": "notice",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "data": {
+      "code": "conversation_ready"
+    },
+    "fallback_text": "Conversation ready"
+  },
+  "notice_conversation_stopped": {
+    "id": "e:4400",
+    "origin_seq": 4400,
+    "rev": 4400,
+    "kind": "notice",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "data": {
+      "code": "conversation_stopped",
+      "reason_code": "user_stopped"
+    },
+    "fallback_text": "Conversation stopped"
+  },
+  "notice_message_refused": {
+    "id": "e:4390",
+    "origin_seq": 4390,
+    "rev": 4390,
+    "kind": "notice",
+    "role": "peer",
+    "agent": "codex",
+    "generation": 2,
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "peers"
+      ]
+    },
+    "data": {
+      "code": "message_refused",
+      "reason_code": "inbox_full",
+      "from": "peer",
+      "to": "primary"
+    },
+    "fallback_text": "Message refused"
+  },
+  "notice_output_lost": {
+    "id": "e:4395",
+    "origin_seq": 4395,
+    "rev": 4395,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "data": {
+      "code": "output_lost",
+      "reason_code": "journal_rotated"
+    },
+    "fallback_text": "Agent output was lost"
+  },
+  "notice_sandbox_message_refused": {
+    "id": "e:4391",
+    "origin_seq": 4391,
+    "rev": 4391,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "peers"
+      ]
+    },
+    "data": {
+      "code": "sandbox_message_refused",
+      "reason_code": "sandbox_not_found",
+      "sandbox": "Indigo"
+    },
+    "fallback_text": "Message to another sandbox refused"
+  },
+  "notice_turn_cancel_completed": {
+    "id": "e:4380",
+    "origin_seq": 4380,
+    "rev": 4380,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "code": "turn_cancel"
+    },
+    "fallback_text": "Turn canceled"
+  },
+  "notice_turn_cancel_failed": {
+    "id": "e:4381",
+    "origin_seq": 4381,
+    "rev": 4381,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "state": "failed",
+    "data": {
+      "code": "turn_cancel",
+      "reason_code": "provider_refused"
+    },
+    "fallback_text": "Cancel failed"
+  },
+  "notice_turn_cancel_noop": {
+    "id": "e:4383",
+    "origin_seq": 4383,
+    "rev": 4383,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "state": "noop",
+    "data": {
+      "code": "turn_cancel",
+      "reason_code": "target_ended"
+    },
+    "fallback_text": "Nothing to cancel"
+  },
+  "notice_turn_cancel_unknown": {
+    "id": "e:4382",
+    "origin_seq": 4382,
+    "rev": 4382,
+    "kind": "notice",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:19:00Z",
+    "updated_at": "2026-12-02T12:19:00Z",
+    "visibility": {
+      "all_of": [
+        "system"
+      ]
+    },
+    "state": "unknown",
+    "data": {
+      "code": "turn_cancel",
+      "reason_code": "process_exited"
+    },
+    "fallback_text": "Cancel outcome unknown"
+  },
+  "plan": {
+    "id": "p:4231",
+    "origin_seq": 4231,
+    "rev": 4260,
+    "kind": "plan",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:10:02Z",
+    "updated_at": "2026-12-02T12:12:00Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "plan_key": {
+        "role": "primary",
+        "generation": 1,
+        "turn_id": "turn-17"
+      },
+      "items": [
+        {
+          "text": "Reproduce the failure",
+          "status": "completed"
+        }
+      ]
+    },
+    "fallback_text": "Plan"
+  },
+  "plan_cleared": {
+    "id": "p:4231",
+    "origin_seq": 4231,
+    "rev": 4262,
+    "kind": "plan",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:10:02Z",
+    "updated_at": "2026-12-02T12:12:05Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "plan_key": {
+        "role": "primary",
+        "generation": 1,
+        "turn_id": "turn-17"
+      },
+      "items": []
+    },
+    "fallback_text": "Plan"
+  },
+  "plan_truncated": {
+    "id": "p:4231",
+    "origin_seq": 4231,
+    "rev": 4263,
+    "kind": "plan",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:10:02Z",
+    "updated_at": "2026-12-02T12:12:06Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "plan_key": {
+        "role": "primary",
+        "generation": 1,
+        "turn_id": "turn-17"
+      },
+      "items": [
+        {
+          "text": "Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed. Check the build of every package listed",
+          "status": "in_progress"
+        },
+        {
+          "text": "Run the race tests",
+          "status": "pending"
+        }
+      ],
+      "truncated": true
+    },
+    "fallback_text": "Plan"
+  },
+  "plan_turn_start_missing": {
+    "id": "e:3810",
+    "origin_seq": 3810,
+    "rev": 3810,
+    "kind": "plan",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-13",
+    "at": "2026-12-02T12:01:30Z",
+    "updated_at": "2026-12-02T12:01:30Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "plan_key": {
+        "role": "primary",
+        "generation": 1,
+        "turn_id": "turn-13"
+      },
+      "items": [
+        {
+          "text": "Bisect the failing commit",
+          "status": "in_progress"
+        }
+      ]
+    },
+    "fallback_text": "Plan",
+    "incomplete": {
+      "reason_code": "turn_start_missing"
+    }
+  },
+  "sandbox_message_sent": {
+    "id": "m:msg-4305",
+    "origin_seq": 4305,
+    "rev": 4305,
+    "kind": "sandbox_message",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:15:10Z",
+    "updated_at": "2026-12-02T12:15:10Z",
+    "visibility": {
+      "all_of": [
+        "peers"
+      ]
+    },
+    "state": "admitted",
+    "data": {
+      "direction": "sent",
+      "sandbox": "Indigo",
+      "message_id": "msg-4305",
+      "text": "Rebased; please re-run your checks.",
+      "admission": "admitted"
+    },
+    "fallback_text": "Message to another sandbox"
+  },
+  "thinking_shortened_in_storage": {
+    "id": "e:4232",
+    "origin_seq": 4232,
+    "rev": 4232,
+    "kind": "thinking",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:10:03Z",
+    "updated_at": "2026-12-02T12:10:03Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "data": {
+      "text": "The log points at the build step",
+      "shortened_in_storage": true
+    },
+    "fallback_text": "Thinking"
+  },
+  "tool_completed": {
+    "id": "t:4240",
+    "origin_seq": 4240,
+    "rev": 4241,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:11:00Z",
+    "updated_at": "2026-12-02T12:11:01Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "ok  \texample.com/app\t1.204s",
+      "exit_code": 0,
+      "duration_ms": 1204,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_completed_cross_turn": {
+    "id": "t:4302",
+    "origin_seq": 4302,
+    "rev": 4304,
+    "kind": "tool",
+    "role": "peer",
+    "agent": "codex",
+    "generation": 2,
+    "turn_id": "turn-5",
+    "at": "2026-12-02T12:15:20Z",
+    "updated_at": "2026-12-02T12:15:20Z",
+    "visibility": {
+      "all_of": [
+        "peer",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "shell",
+      "summary": "git diff --stat",
+      "input_preview": "{\"command\":[\"git\",\"diff\",\"--stat\"]}",
+      "output_preview": " internal/app/build.go | 4 ++--",
+      "exit_code": 0,
+      "duration_ms": 85,
+      "started_at": "2026-12-02T12:15:20Z",
+      "completed_at": "2026-12-02T12:15:20Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "cross_turn"
+    }
+  },
+  "tool_ended": {
+    "id": "t:4275",
+    "origin_seq": 4275,
+    "rev": 4340,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:16:30Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "ended",
+    "data": {
+      "name": "Read",
+      "summary": "internal/app/build.go",
+      "input_preview": "{\"file_path\":\"internal/app/build.go\"}",
+      "started_at": "2026-12-02T12:13:00Z",
+      "ended_reason": "turn_completed"
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_ended_id_reused": {
+    "id": "t:4240",
+    "origin_seq": 4240,
+    "rev": 4244,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:11:00Z",
+    "updated_at": "2026-12-02T12:11:03Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "ended",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "started_at": "2026-12-02T12:11:00Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "tool_id_reused"
+    }
+  },
+  "tool_failed": {
+    "id": "t:4240",
+    "origin_seq": 4240,
+    "rev": 4241,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:11:00Z",
+    "updated_at": "2026-12-02T12:11:01Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "failed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "--- FAIL: TestBuild (0.01s)\n    build_test.go:14: want 2, got 3",
+      "is_error": true,
+      "exit_code": 1,
+      "duration_ms": 980,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_open_output_gap": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4312,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:50Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "unknown",
+      "reason_code": "not_listed",
+      "checked_through": 4325
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "output_gap"
+    }
+  },
+  "tool_open_reconnecting": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4270,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:00Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "reconnecting",
+      "connection_lost_at": "2026-12-02T12:13:40Z",
+      "checked_through": 4318
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_open_runner_absent": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4270,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:00Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "unknown",
+      "reason_code": "runner_absent",
+      "checked_through": 4310
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_open_running": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4270,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:00Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "running",
+      "checked_through": 4310
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_open_state_ahead": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4270,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:00Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "unknown",
+      "reason_code": "state_ahead",
+      "checked_through": 4310
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_open_unknown": {
+    "id": "t:4270",
+    "origin_seq": 4270,
+    "rev": 4270,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:13:00Z",
+    "updated_at": "2026-12-02T12:13:00Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "open",
+    "data": {
+      "name": "Bash",
+      "summary": "go test -race ./...",
+      "input_preview": "{\"command\":\"go test -race ./...\"}",
+      "started_at": "2026-12-02T12:13:00Z"
+    },
+    "liveness": {
+      "state": "unknown",
+      "reason_code": "not_listed",
+      "checked_through": 4325
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_peer": {
+    "id": "t:4302",
+    "origin_seq": 4302,
+    "rev": 4304,
+    "kind": "tool",
+    "role": "peer",
+    "agent": "codex",
+    "generation": 2,
+    "turn_id": "turn-5",
+    "at": "2026-12-02T12:15:20Z",
+    "updated_at": "2026-12-02T12:15:20Z",
+    "visibility": {
+      "all_of": [
+        "peer",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "shell",
+      "summary": "git diff --stat",
+      "input_preview": "{\"command\":[\"git\",\"diff\",\"--stat\"]}",
+      "output_preview": " internal/app/build.go | 4 ++--",
+      "exit_code": 0,
+      "duration_ms": 85,
+      "started_at": "2026-12-02T12:15:20Z",
+      "completed_at": "2026-12-02T12:15:20Z"
+    },
+    "fallback_text": "Tool call"
+  },
+  "tool_result_after_result": {
+    "id": "e:4243",
+    "origin_seq": 4243,
+    "rev": 4243,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:11:02Z",
+    "updated_at": "2026-12-02T12:11:02Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "ok  \texample.com/app\t1.204s",
+      "exit_code": 0,
+      "duration_ms": 1204,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "unpaired_result"
+    }
+  },
+  "tool_result_legacy_scope": {
+    "id": "e:1200",
+    "origin_seq": 1200,
+    "rev": 1200,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "at": "2026-12-02T12:00:30Z",
+    "updated_at": "2026-12-02T12:00:30Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "ok  \texample.com/app\t1.204s",
+      "exit_code": 0,
+      "duration_ms": 1204,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "legacy_scope"
+    }
+  },
+  "tool_result_without_start": {
+    "id": "e:3805",
+    "origin_seq": 3805,
+    "rev": 3805,
+    "kind": "tool",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:01:01Z",
+    "updated_at": "2026-12-02T12:01:01Z",
+    "visibility": {
+      "all_of": [
+        "primary",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "ok  \texample.com/app\t1.204s",
+      "exit_code": 0,
+      "duration_ms": 1204,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "unpaired_result"
+    }
+  },
+  "tool_without_role": {
+    "id": "e:900",
+    "origin_seq": 900,
+    "rev": 900,
+    "kind": "tool",
+    "at": "2026-12-02T12:00:30Z",
+    "updated_at": "2026-12-02T12:00:30Z",
+    "visibility": {
+      "all_of": [
+        "system",
+        "tools"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "name": "Bash",
+      "summary": "go test ./...",
+      "input_preview": "{\"command\":\"go test ./...\"}",
+      "output_preview": "ok  \texample.com/app\t1.204s",
+      "exit_code": 0,
+      "duration_ms": 1204,
+      "started_at": "2026-12-02T12:11:00Z",
+      "completed_at": "2026-12-02T12:11:01Z"
+    },
+    "fallback_text": "Tool call",
+    "incomplete": {
+      "reason_code": "legacy_scope"
+    }
+  },
+  "turn_outcome_completed": {
+    "id": "e:4340",
+    "origin_seq": 4340,
+    "rev": 4340,
+    "kind": "turn_outcome",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-17",
+    "at": "2026-12-02T12:16:30Z",
+    "updated_at": "2026-12-02T12:16:30Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "status": "completed",
+      "duration_ms": 388000,
+      "started_at": "2026-12-02T12:10:02Z",
+      "completed_at": "2026-12-02T12:16:30Z",
+      "model": "claude-opus-5-5",
+      "effort": "high"
+    },
+    "fallback_text": "Turn done"
+  },
+  "turn_outcome_failed": {
+    "id": "e:4199",
+    "origin_seq": 4199,
+    "rev": 4199,
+    "kind": "turn_outcome",
+    "role": "peer",
+    "agent": "codex",
+    "generation": 2,
+    "turn_id": "turn-3",
+    "at": "2026-12-02T12:09:00Z",
+    "updated_at": "2026-12-02T12:09:00Z",
+    "visibility": {
+      "all_of": [
+        "peer"
+      ]
+    },
+    "state": "failed",
+    "data": {
+      "status": "failed",
+      "reason_code": "rate_limited",
+      "duration_ms": 4200,
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "output_gap": true
+    },
+    "fallback_text": "Turn failed"
+  },
+  "turn_outcome_local_command": {
+    "id": "e:4341",
+    "origin_seq": 4341,
+    "rev": 4341,
+    "kind": "turn_outcome",
+    "role": "primary",
+    "agent": "claude",
+    "generation": 1,
+    "turn_id": "turn-18",
+    "at": "2026-12-02T12:16:31Z",
+    "updated_at": "2026-12-02T12:16:31Z",
+    "visibility": {
+      "all_of": [
+        "primary"
+      ]
+    },
+    "state": "completed",
+    "data": {
+      "status": "completed",
+      "local_command_result": "Working tree clean."
+    },
+    "fallback_text": "Turn done"
+  },
+  "user_message_accepted": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4201,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:00Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "accepted",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "accepted",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_canceled": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4229,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:01Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "canceled",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "canceled",
+      "state_reason": "canceled",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_delivered": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4230,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:02Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "delivered",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "delivered",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z",
+      "sent_at": "2026-12-02T12:10:01Z",
+      "delivered_at": "2026-12-02T12:10:02Z",
+      "turn_id": "turn-17"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_failed": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4231,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:05Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "failed",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "failed",
+      "state_reason": "delivery_failed",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_requeued": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4229,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:01Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "accepted",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "accepted",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_sending": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4228,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:01Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "sending",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "sending",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z",
+      "sent_at": "2026-12-02T12:10:01Z"
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_text_composed": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4230,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:02Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "delivered",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "delivered",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z",
+      "sent_at": "2026-12-02T12:10:01Z",
+      "delivered_at": "2026-12-02T12:10:02Z",
+      "turn_id": "turn-17",
+      "incomplete": {
+        "reason_code": "text_composed"
+      }
+    },
+    "fallback_text": "Your message"
+  },
+  "user_message_text_hidden": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4230,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:02Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "delivered",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "delivered",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z",
+      "sent_at": "2026-12-02T12:10:01Z",
+      "delivered_at": "2026-12-02T12:10:02Z",
+      "turn_id": "turn-17",
+      "incomplete": {
+        "reason_code": "text_composed"
+      }
+    },
+    "fallback_text": "Message text unavailable. See the attached file."
+  },
+  "user_message_unknown": {
+    "id": "m:msg-4201",
+    "origin_seq": 4201,
+    "rev": 4231,
+    "kind": "user_message",
+    "at": "2026-12-02T12:10:00Z",
+    "updated_at": "2026-12-02T12:10:05Z",
+    "visibility": {
+      "all_of": [
+        "input"
+      ]
+    },
+    "state": "unknown",
+    "data": {
+      "id": "msg-4201",
+      "to": "primary",
+      "state": "unknown",
+      "state_reason": "process_exited",
+      "delivery": "steer",
+      "revision": 1,
+      "text": "Run the tests and fix what fails",
+      "attachments": [
+        {
+          "file": "failing.log",
+          "name": "failing.log"
+        }
+      ],
+      "accepted_at": "2026-12-02T12:10:00Z",
+      "sent_at": "2026-12-02T12:10:01Z"
+    },
+    "fallback_text": "Your message"
+  }
+}

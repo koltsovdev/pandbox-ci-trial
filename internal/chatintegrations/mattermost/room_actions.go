@@ -93,6 +93,8 @@ func (w *worker) presentClose(ctx context.Context, r *room, link Link, op termin
 			w.service.partnerPosts.Delete(link)
 		})
 		if err != nil {
+			// The watcher exits here. Retain the operation for a repeated close.
+			r.interaction = nil
 			w.say(ctx, r.id, "Pandbox could not confirm the close result. Send `close` to check again.")
 			return
 		}

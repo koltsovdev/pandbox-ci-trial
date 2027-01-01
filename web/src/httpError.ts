@@ -25,6 +25,13 @@ export class APIError extends Error {
   }
 }
 
+// Any other failure of a change is unconfirmed: it may have been saved although
+// the answer never came. Say so and read the state again. A key whose check
+// could not run is refused although its status is 503.
+export function isRefusal(reason: unknown): reason is APIError {
+  return reason instanceof APIError && (reason.status < 500 || reason.code === "openai_check_unavailable");
+}
+
 export function retryAfterMilliseconds(value: string | null, now = Date.now()) {
   if (!value) return 0;
   const seconds = Number(value);

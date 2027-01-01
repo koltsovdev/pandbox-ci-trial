@@ -1,0 +1,30 @@
+{
+  "integrations": {
+    "gitlab": {
+      "connected": false
+    },
+    "github": {
+      "connected": false
+    },
+    "openai": {
+      "connected": false
+    },
+    "claude": {
+      "state": "not_connected",
+      "can_launch": false,
+      "check_running": false,
+      "published": false,
+      "context": {
+        "auto_compact": true,
+        "threshold": 400000,
+        "percentage_base": "threshold"
+      }
+    },
+    "codex": {
+      "state": "not_connected",
+      "can_launch": false,
+      "check_running": false,
+      "sign_in_running": false
+    }
+  }
+}

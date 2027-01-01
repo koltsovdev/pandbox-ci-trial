@@ -1,3 +1,4 @@
+import type { ComponentPropsWithRef } from "react";
 import { isAgentTab, launchLabel } from "./agents";
 import type { TerminalResource } from "./api";
 import { Tooltip } from "./ui/Tooltip";
@@ -5,7 +6,7 @@ import { TerminalIcon } from "./WorkspaceIcons";
 
 export type TabPresentation = {
   label: string;
-  kind: "lifecycle" | "idle" | "working" | "needs-input" | "unknown" | "error";
+  kind: "lifecycle" | "idle" | "working" | "background" | "needs-input" | "unknown" | "error";
   model: string;
   effort: string;
   hint?: string;
@@ -94,24 +95,31 @@ export function ActivityIndicator({
   return <SessionActivityIndicator view={view} />;
 }
 
+/** The nine blocks: a snake for a turn or a tool, a belt for background work. Without a label the text beside them says it. A tooltip passes its ref and handlers. */
+export function ActivityBlocks({ kind, label, ...props }: { kind: "working" | "background"; label?: string } & Omit<ComponentPropsWithRef<"span">, "className" | "children">) {
+  return (
+    <span
+      {...props}
+      className={`activity-indicator ${kind}`}
+      role={label ? "img" : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+    >
+      {Array.from({ length: 9 }, (_, index) => (
+        <i key={index} />
+      ))}
+    </span>
+  );
+}
+
 export function SessionActivityIndicator({
   view,
 }: {
   view: Pick<TabPresentation, "label" | "kind" | "hint" | "stale">;
 }) {
   const kind = view.stale ? "unknown" : view.kind;
-  if (kind === "working") {
-    const indicator = (
-      <span
-        className="activity-indicator working"
-        role="img"
-        aria-label={view.label}
-      >
-        {Array.from({ length: 9 }, (_, index) => (
-          <i key={index} />
-        ))}
-      </span>
-    );
+  if (kind === "working" || kind === "background") {
+    const indicator = <ActivityBlocks kind={kind} label={view.label} />;
     return view.hint ? <Tooltip label={view.hint} position="right">{indicator}</Tooltip> : indicator;
   }
   if (kind === "needs-input")

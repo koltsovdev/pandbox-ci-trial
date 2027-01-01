@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/koltsovdev/pandbox/internal/credentials"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
@@ -27,6 +28,9 @@ func TestOnlyDefiniteCredentialValidationRejectionsAreMarked(t *testing.T) {
 			got := credentialVersionWriteError(tc.err)
 			if errors.Is(got, credentials.ErrWriteRejected) != tc.rejected {
 				t.Fatalf("classification = %v, want definite rejection %v", got, tc.rejected)
+			}
+			if writeoutcome.MayHaveSaved(got) == tc.rejected {
+				t.Fatalf("may have been saved = %v for %v", !tc.rejected, got)
 			}
 			if tc.rejected {
 				var serverError mongo.WriteException

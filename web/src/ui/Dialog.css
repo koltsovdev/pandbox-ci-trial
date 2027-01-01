@@ -22,6 +22,7 @@
   font-weight: bold;
   line-height: inherit;
   letter-spacing: -.035em;
+  overflow-wrap: anywhere;
 }
 .ui-legacy-dialog .mantine-Modal-close {
   display: inline-block;

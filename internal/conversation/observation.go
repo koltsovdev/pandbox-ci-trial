@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/koltsovdev/pandbox/internal/agents"
 	"github.com/koltsovdev/pandbox/internal/execution"
 )
 
@@ -39,6 +40,8 @@ const (
 	// obsControl: a Claude control response (the answer to a cancel's
 	// interrupt).
 	obsControl
+	// obsLimits: usage of the subscription the process runs on.
+	obsLimits
 	obsReasoning
 	obsPlan
 )
@@ -70,6 +73,7 @@ type observation struct {
 	rpc        *rpcMessage
 	context    *execution.ClaudeContext
 	compact    *compactObservation
+	limits     []agents.SubscriptionWindow
 	turn       *turnObservation
 	background *backgroundObservation
 	usage      *usageObservation

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -51,7 +52,7 @@ func (s *Store) SaveOutputPolicy(ctx context.Context, policy installation.Output
 	path := outputPolicyPath(policy.OwnerID)
 	result, err := s.database.Collection(InstallationsCollection).UpdateOne(ctx, bson.M{"_id": "installation", path + ".owner_id": policy.OwnerID, path + ".ledger_revision": revision}, bson.M{"$set": bson.M{path: policy}})
 	if err != nil {
-		return err
+		return &writeoutcome.UnconfirmedError{Err: err}
 	}
 	if result.MatchedCount != 1 {
 		return installation.ErrOutputPolicyConflict
