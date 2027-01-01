@@ -1,0 +1,34 @@
+{
+  "integrations": {
+    "gitlab": {
+      "connected": true
+    },
+    "github": {
+      "connected": false
+    },
+    "openai": {
+      "connected": true
+    },
+    "claude": {
+      "state": "verified",
+      "reason_code": "provider_accepted",
+      "can_launch": true,
+      "check_running": true,
+      "check_stage": "cleanup",
+      "checked_at": "2026-12-02T12:09:00Z",
+      "published": true,
+      "context": {
+        "auto_compact": true,
+        "threshold": 400000,
+        "percentage_base": "threshold"
+      }
+    },
+    "codex": {
+      "state": "connected",
+      "can_launch": true,
+      "check_running": false,
+      "checked_at": "2026-12-02T12:09:00Z",
+      "sign_in_running": true
+    }
+  }
+}

@@ -234,7 +234,8 @@ func TestAgentPostUsesTheEventsAuthorSelection(t *testing.T) {
 }
 
 func TestIdentityObservationCannotCrossWorkerReplacement(t *testing.T) {
-	service := New(Dependencies{})
+	heard := 0
+	service := New(Dependencies{SettingsChanged: func() { heard++ }})
 	config := credentials.MattermostConfig{ServerURL: "https://chat.example", BotID: "bot", BotToken: "old-token"}
 	current := &worker{service: service, config: config, ctx: t.Context()}
 	service.worker = current
@@ -244,10 +245,17 @@ func TestIdentityObservationCannotCrossWorkerReplacement(t *testing.T) {
 	if got := service.identitySupport(config); got != identitySupported {
 		t.Fatalf("first worker status = %q", got)
 	}
+	current.observeIdentity(identity, identity)
+	if heard != 1 {
+		t.Fatalf("one changed status was told %d times", heard)
+	}
 	service.worker = &worker{service: service, config: config, ctx: t.Context()}
 	current.observeIdentity(identity, post{})
 	if got := service.identitySupport(config); got != identityUnchecked {
 		t.Fatalf("replacement inherited the old worker status: %q", got)
+	}
+	if heard != 1 {
+		t.Fatal("a replaced worker told of its status")
 	}
 }
 
@@ -478,11 +486,11 @@ func TestMattermostRepairsFirstWorkingPostWhenServerStripsIdentity(t *testing.T)
 			}
 			if tc.editStatus == http.StatusForbidden {
 				var warning struct {
-					Level  string
-					Status int
+					Level      string
+					HTTPStatus int `json:"http_status"`
 				}
 				if err := json.Unmarshal(logs.Bytes(), &warning); err != nil || warning.Level != "WARN" ||
-					warning.Status != tc.editStatus || strings.Contains(logs.String(), privateDetail) {
+					warning.HTTPStatus != tc.editStatus || strings.Contains(logs.String(), privateDetail) {
 					t.Fatalf("missing or unsafe repair warning: %s", logs.String())
 				}
 			}

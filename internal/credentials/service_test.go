@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/koltsovdev/pandbox/internal/cryptoutil"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 )
 
 func TestServiceEncryptsAndBindsCredentialToOwner(t *testing.T) {
@@ -153,6 +154,59 @@ func TestNotifierPublishesOnlyCommittedCredentialMutations(t *testing.T) {
 				t.Fatal("invalid write published", err, count)
 			}
 		})
+	}
+}
+
+type failingRepo struct {
+	Repository
+	err error
+}
+
+func (r failingRepo) UpsertCredential(context.Context, Record) error { return r.err }
+func (r failingRepo) InsertCredential(context.Context, Record) (bool, error) {
+	return false, r.err
+}
+func (r failingRepo) ReplaceCredentialVersion(context.Context, Record, []byte) (bool, error) {
+	return false, r.err
+}
+func (r failingRepo) DeleteCredential(context.Context, string, string) error { return r.err }
+func (r failingRepo) DeleteCredentialVersion(context.Context, string, string, []byte) (bool, error) {
+	return false, r.err
+}
+
+// A write whose answer was lost may have been saved: whoever shows it reads
+// again. A write that was refused or never attempted is silent.
+func TestNotifierHearsOfUnconfirmedWrites(t *testing.T) {
+	vault, _ := cryptoutil.NewAEAD(make([]byte, 32))
+	for _, test := range []struct {
+		err  error
+		want int
+	}{{&writeoutcome.UnconfirmedError{Err: errors.New("the answer was lost")}, 1}, {ErrWriteRejected, 0}, {errors.New("the store is fenced"), 0}} {
+		service, _ := NewService(failingRepo{err: test.err}, vault)
+		heard := 0
+		service.SetChangeNotifier(func(string) { heard++ })
+		record := Record{ID: "gitlab:default", OwnerID: "owner", Kind: "gitlab", Name: "default"}
+		for name, write := range map[string]func() error{
+			"put": func() error {
+				_, err := service.Put(t.Context(), "owner", "gitlab", "default", []byte("token"))
+				return err
+			},
+			"create": func() error {
+				_, _, err := service.Create(t.Context(), "owner", "gitlab", "default", []byte("token"))
+				return err
+			},
+			"replace": func() error {
+				_, _, err := service.ReplaceIfCurrent(t.Context(), "owner", record, []byte("token"))
+				return err
+			},
+			"delete":            func() error { return service.Delete(t.Context(), "owner", record.ID) },
+			"delete if current": func() error { _, err := service.DeleteIfCurrent(t.Context(), "owner", record); return err },
+		} {
+			heard = 0
+			if err := write(); !errors.Is(err, test.err) || heard != test.want {
+				t.Errorf("%s: %v, heard %d times, want %d", name, err, heard, test.want)
+			}
+		}
 	}
 }
 

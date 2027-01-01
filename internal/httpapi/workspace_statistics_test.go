@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -26,6 +27,9 @@ type statisticsStreamSource struct {
 func (s *statisticsStreamSource) Saved() <-chan struct{} { return s.saved }
 func (*statisticsStreamSource) DiskVersion(context.Context) ([2]time.Time, error) {
 	return [2]time.Time{}, nil
+}
+func (*statisticsStreamSource) Readings(context.Context, string) (resources.Readings, error) {
+	return resources.Readings{}, nil
 }
 func (s *statisticsStreamSource) Statistics(ctx context.Context, owner, sandbox string, period resources.Range) (resources.Statistics, error) {
 	s.calls.Add(1)
@@ -56,6 +60,58 @@ func (*statisticsAuth) ServiceTokenByHash(context.Context, string) (auth.Service
 	return auth.ServiceToken{ID: "read", Scopes: []string{"sessions:read"}}, nil
 }
 func (*statisticsAuth) TouchServiceToken(context.Context, string, time.Time) error { return nil }
+
+// A live stream can discover a change before the next poll. The browser
+// must receive it then, since the poll will see an unchanged version.
+func TestLiveReadingsWakeWorkspaceStatistics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		manager, err := workspace.NewManager(ctx, workspaceStreamSource{}, workspace.DefaultConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Close()
+		sub, err := manager.Subscribe(ctx, auth.OwnerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Close()
+
+		disk := &liveSource{}
+		feed := newStatisticsFeed(ctx, &statisticsStreamSource{}, disk)
+		latest := newLatestReadings(ctx, feed, nil)
+		frames, leave := latest.watch()
+		<-frames
+		leave()
+
+		browser := newWorkspaceStatistics(ctx, feed, sub, auth.OwnerID)
+		browser.control(statisticsControl{Type: "statistics.subscribe", RequestID: 1, Range: "1h"})
+		wantVersion := func(want uint64) {
+			t.Helper()
+			for {
+				frame, err := sub.NextFrame(ctx)
+				if err != nil {
+					t.Fatalf("waiting for storage version %d before the next poll: %v", want, err)
+				}
+				if frame.Type == "statistics.snapshot" {
+					if frame.StatisticsStorageVersion != want {
+						t.Fatalf("storage version = %d, want %d", frame.StatisticsStorageVersion, want)
+					}
+					browser.writtenStorage.Store(want)
+					return
+				}
+			}
+		}
+		wantVersion(1)
+		disk.mu.Lock()
+		disk.version.Requested++
+		disk.mu.Unlock()
+		_, leave = latest.watch()
+		defer leave()
+		wantVersion(2)
+	})
+}
 
 func TestWorkspaceStatisticsCookieNegotiationRangesAndRevocation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)

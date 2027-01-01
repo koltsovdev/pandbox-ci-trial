@@ -1,8 +1,9 @@
 import { Button } from "./ui/Button";
 import { Field } from "./ui/Field";
 import { Input } from "./ui/Input";
-import { useState, type ReactNode } from "react";
-import { api, APIError, type RepositorySource } from "./api";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, type RepositorySource } from "./api";
+import { isRefusal } from "./httpError";
 import { repositorySourceName } from "./features/new-sandbox/RepositorySource";
 import { isAuthInterruption } from "./features/auth/authOutcome";
 import { ServiceConnection } from "./features/integrations/ServiceConnection";
@@ -24,10 +25,9 @@ type Props = Source & {
   disconnectFailure?: (reason: unknown) => string;
 };
 
-// A network failure does not tell whether the deletion reached Pandbox.
 function uncertainDisconnect(name: string) {
   return (reason: unknown) =>
-    reason instanceof APIError && reason.message
+    isRefusal(reason) && reason.message
       ? `${name} was not disconnected: ${reason.message}`
       : `Could not confirm that ${name} was disconnected. Check the status and try again.`;
 }
@@ -43,8 +43,14 @@ export function TokenConnection(props: Props) {
   const [token, setToken] = useState("");
   const [operation, setOperation] = useState<"connect" | "disconnect" | null>(null);
   const busy = operation !== null;
-  const [fault, setFault] = useState<{ operation: NonNullable<typeof operation>; text: string } | null>(null);
-  const error = fault?.operation === "disconnect" && !connected ? "" : fault?.text ?? "";
+  const [fault, setFault] = useState<{ operation: NonNullable<typeof operation>; refused: boolean; text: string } | null>(null);
+  // The status read afterwards settles an unconfirmed change. It says nothing
+  // about a refused one: another tab may have changed the connection.
+  const unsettled = fault !== null && (fault.operation === "connect") !== connected;
+  const error = fault && (fault.refused || unsettled) ? fault.text : "";
+  // Settled once is settled for good: a later change must not bring it back.
+  useEffect(() => { if (fault && !fault.refused && !unsettled) setFault(null); }, [fault, unsettled]);
+  useEffect(() => { if (connected) setToken(""); }, [connected]);
   const [note, setNote] = useState("");
   const run = async (kind: NonNullable<typeof operation>, action: () => Promise<string | void>, failure: (reason: unknown) => string) => {
     setOperation(kind);
@@ -55,23 +61,24 @@ export function TokenConnection(props: Props) {
       await onChanged();
     } catch (reason) {
       if (isAuthInterruption(reason)) return;
-      if (kind === "disconnect") await onChanged().catch(() => {});
-      setFault({ operation: kind, text: failure(reason) });
+      if (kind === "disconnect" || !isRefusal(reason)) await onChanged().catch(() => {});
+      setFault({ operation: kind, refused: isRefusal(reason), text: failure(reason) });
     } finally {
       setOperation(null);
     }
   };
   const connectFailure =
     props.connectFailure ??
-    ((reason: unknown) => (reason instanceof APIError ? reason.message : `${name} could not verify this token`));
+    ((reason: unknown) => isRefusal(reason) ? reason.message
+      : `Could not confirm that the ${name} token was saved. Check the status and try again.`);
   const label = operation === "connect" ? "Checking…"
     : operation === "disconnect" ? "Disconnecting…"
-    : connected ? error ? "Disconnect unconfirmed" : note.startsWith("Saved.") ? "Key saved" : "Connected"
-    : error ? /rejected/i.test(error) ? source === "openai" ? "Key rejected" : "Token rejected" : "Could not connect"
+    : connected ? unsettled ? "Disconnect unconfirmed" : note.startsWith("Saved.") ? "Key saved" : "Connected"
+    : unsettled ? /rejected/i.test(error) ? source === "openai" ? "Key rejected" : "Token rejected" : "Could not connect"
     : "Not connected";
   return (
     <ServiceConnection provider={source} status={label} action={connected ? "Manage" : "Connect"} canEditIcon={connected} busy={busy}
-      tone={busy ? "pending" : error ? "alert" : label === "Connected" ? "connected" : "neutral"}
+      tone={busy ? "pending" : unsettled ? "alert" : label === "Connected" ? "connected" : "neutral"}
       savedCredential={connected ? {
         disconnecting: operation === "disconnect",
         onDisconnect: () => void run("disconnect", () => api.disconnectIntegration(source),
@@ -96,7 +103,6 @@ export function TokenConnection(props: Props) {
               required
               disabled={busy}
               autoComplete="off"
-              spellCheck={false}
               value={token}
               onChange={(event) => setToken(event.target.value)}
             />

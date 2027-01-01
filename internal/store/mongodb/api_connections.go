@@ -7,6 +7,7 @@ import (
 
 	"github.com/koltsovdev/pandbox/internal/apiconnections"
 	"github.com/koltsovdev/pandbox/internal/environment"
+	"github.com/koltsovdev/pandbox/internal/writeoutcome"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -19,7 +20,10 @@ func (s *Store) CreateAPIConnection(ctx context.Context, c apiconnections.Connec
 		return err
 	}
 	_, err := s.database.Collection(APIConnectionsCollection).InsertOne(ctx, c)
-	return err
+	if err != nil {
+		return &writeoutcome.UnconfirmedError{Err: err}
+	}
+	return nil
 }
 func (s *Store) APIConnection(ctx context.Context, id string) (apiconnections.Connection, error) {
 	var c apiconnections.Connection
@@ -44,20 +48,26 @@ func (s *Store) UpdateAPIConnectionCAS(ctx context.Context, c apiconnections.Con
 		return err
 	}
 	result, err := s.database.Collection(APIConnectionsCollection).ReplaceOne(ctx, bson.M{"_id": c.ID, "revision": revision}, c)
-	if err == nil && result.MatchedCount == 0 {
+	if err != nil {
+		return &writeoutcome.UnconfirmedError{Err: err}
+	}
+	if result.MatchedCount == 0 {
 		return apiconnections.ErrConflict
 	}
-	return err
+	return nil
 }
 func (s *Store) DeleteAPIConnectionCAS(ctx context.Context, id string, revision int64) error {
 	if err := s.checkMutation(); err != nil {
 		return err
 	}
 	result, err := s.database.Collection(APIConnectionsCollection).DeleteOne(ctx, bson.M{"_id": id, "revision": revision})
-	if err == nil && result.DeletedCount == 0 {
+	if err != nil {
+		return &writeoutcome.UnconfirmedError{Err: err}
+	}
+	if result.DeletedCount == 0 {
 		return apiconnections.ErrConflict
 	}
-	return err
+	return nil
 }
 
 // Assignments have their own CAS, including Default, and never touch definition,
@@ -82,9 +92,12 @@ func (s *Store) UpdateProfileAPIConnectionsCAS(ctx context.Context, owner, id st
 	var profile environment.Profile
 	err := s.profileCollection().FindOneAndUpdate(ctx, filter, bson.M{"$set": bson.M{"api_connection_ids": ids, "api_connections_updated_at": time.Now().UTC()}, "$inc": bson.M{"api_connections_revision": 1}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&profile)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		err = environment.ErrProfileConflict
+		return environment.Profile{}, environment.ErrProfileConflict
 	}
-	return profile, err
+	if err != nil {
+		return environment.Profile{}, &writeoutcome.UnconfirmedError{Err: err}
+	}
+	return profile, nil
 }
 func apiConnectionValidator() bson.M {
 	return jsonSchema([]string{"name", "base_url", "documentation", "token_ciphertext", "revision", "created_at", "updated_at"}, bson.M{

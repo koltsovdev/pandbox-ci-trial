@@ -31,6 +31,7 @@ type roomSettingsFixture struct {
 	ownerMember   atomic.Bool
 	botMember     atomic.Bool
 	memberError   atomic.Bool
+	accessReads   atomic.Int32
 	link          roomSettingsLinks
 	snapshot      conversation.Conversation
 	configs       []conversation.RecentConfiguration
@@ -39,6 +40,7 @@ type roomSettingsFixture struct {
 	repoError     error
 	repoErrors    map[string]error
 	historyErr    error
+	channelInput  post
 	repoGets      atomic.Int32
 	repoPages     map[int]repositories.Page
 	repoList      [][2]int
@@ -78,16 +80,26 @@ func (l *roomSettingsLinks) MattermostLink(ctx context.Context, instance, channe
 }
 
 func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Request) {
+	if req.Method == http.MethodGet && (req.URL.Path == "/api/v4/channels/channel" || strings.Contains(req.URL.Path, "/members/")) {
+		f.accessReads.Add(1)
+	}
 	reply := json.NewEncoder(out)
+	if f.channelInput.ID != "" && req.URL.Path == "/api/v4/posts/"+f.channelInput.ID && req.Method == http.MethodGet {
+		_ = reply.Encode(f.channelInput)
+		return
+	}
 	switch req.URL.Path {
 	case "/api/v4/channels/channel", "/api/v4/channels/other-channel":
 		_ = reply.Encode(channel{ID: strings.TrimPrefix(req.URL.Path, "/api/v4/channels/"), Type: "P"})
 	case "/api/v4/channels/channel/posts":
-		posts := channelPostList{}
-		if req.URL.Query().Get("after") == "" {
+		posts := channelPostList{Order: []string{}, Posts: map[string]post{}}
+		if req.URL.Query().Get("after") == "" && req.URL.Query().Get("before") == "" {
 			boundary := post{ID: "creation-boundary", ChannelID: "channel", UserID: "new-bot", CreateAt: 10}
 			posts.Order = []string{boundary.ID}
 			posts.Posts = map[string]post{boundary.ID: boundary}
+		} else if req.URL.Query().Get("after") == "creation-boundary" && f.channelInput.ID != "" {
+			posts.Order = []string{f.channelInput.ID}
+			posts.Posts[f.channelInput.ID] = f.channelInput
 		}
 		_ = reply.Encode(posts)
 	case "/api/v4/channels/channel/members/new-bot", "/api/v4/channels/other-channel/members/new-bot":
@@ -124,7 +136,8 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 			f.displayCard(p.Message, groups)
 		}
 		f.mu.Unlock()
-		_ = reply.Encode(post{ID: id})
+		p.ID, p.UserID = id, "new-bot"
+		_ = reply.Encode(p)
 	default:
 		id, controls := strings.CutPrefix(req.URL.Path, "/api/v4/posts/")
 		if controls && strings.HasPrefix(id, "controls-") && req.Method == http.MethodGet {
@@ -152,7 +165,7 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 			Message string
 			Props   struct{ Attachments []attachment }
 		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || len(body.Props.Attachments) == 0 {
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 			out.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -190,6 +203,10 @@ func (f *roomSettingsFixture) ServeHTTP(out http.ResponseWriter, req *http.Reque
 
 func (f *roomSettingsFixture) displayCard(message string, groups []attachment) {
 	f.groups = groups
+	if len(groups) == 0 {
+		f.card = attachment{Text: message}
+		return
+	}
 	f.card = groups[0]
 	if message != controlPostText {
 		f.card.Text = message
@@ -302,10 +319,15 @@ func (f *roomSettingsFixture) ChangeMessenger(_ context.Context, owner, id strin
 
 func newRoomSettingsFixture(t *testing.T, linked bool) (*roomSettingsFixture, *worker, *room) {
 	t.Helper()
+	return roomSettingsWithServer(t, httptest.NewServer, linked)
+}
+
+func roomSettingsWithServer(t *testing.T, serve func(http.Handler) *httptest.Server, linked bool) (*roomSettingsFixture, *worker, *room) {
+	t.Helper()
 	f := &roomSettingsFixture{}
 	f.ownerMember.Store(true)
 	f.botMember.Store(true)
-	server := httptest.NewServer(f)
+	server := serve(f)
 	t.Cleanup(server.Close)
 	vault, err := cryptoutil.NewAEAD(bytes.Repeat([]byte{1}, 32))
 	if err != nil {
@@ -326,7 +348,7 @@ func newRoomSettingsFixture(t *testing.T, linked bool) (*roomSettingsFixture, *w
 			return status, nil
 		},
 	})
-	w := connectMembershipTestWorker(t, s, server.URL)
+	w := connectMembershipTestServer(t, s, server)
 	w.config.PublicURL = server.URL
 	if err := s.save(t.Context(), w.owner, w.config); err != nil {
 		t.Fatal(err)
@@ -372,6 +394,20 @@ func roomButton(t *testing.T, w *worker, r *room, label string) ActionRequest {
 
 func pressRoomButton(t *testing.T, w *worker, r *room, label string) ActionResponse {
 	t.Helper()
+	response := submitRoomButton(t, w, r, label)
+	// The action owns the room lock until it has published its next view.
+	// Wizard observers can outlive the action.
+	r.mu.Lock()
+	wizardOpen := r.wizard != nil
+	r.mu.Unlock()
+	if !wizardOpen {
+		w.tasks.Wait()
+	}
+	return response
+}
+
+func submitRoomButton(t *testing.T, w *worker, r *room, label string) ActionResponse {
+	t.Helper()
 	action := roomButton(t, w, r, label)
 	response, err := w.service.Action(action)
 	if err != nil || response.EphemeralText != "" {
@@ -386,14 +422,6 @@ func pressRoomButton(t *testing.T, w *worker, r *room, label string) ActionRespo
 		checkPendingActionUpdate(t, response, action, label, message)
 		fixture.applyActionUpdate(action.PostID, response.Update)
 	}
-	// The action owns the room lock until it has published its next view.
-	// Wizard observers can outlive the action.
-	r.mu.Lock()
-	wizardOpen := r.wizard != nil
-	r.mu.Unlock()
-	if !wizardOpen {
-		w.tasks.Wait()
-	}
 	return response
 }
 
@@ -401,7 +429,7 @@ func (f *roomSettingsFixture) seedRecent(t *testing.T) conversation.RecentConfig
 	t.Helper()
 	now := time.Now()
 	r := environment.Resolution{
-		ResolvedAt: now, ValidUntil: now.Add(time.Hour), Platform: "linux/arm64", BuildContract: "contract", BuildInputDigest: "lock",
+		ResolvedAt: now, ValidUntil: now.Add(time.Hour), Platform: "linux/arm64", BuildContract: environment.LegacyWorkspaceBuildContract, BuildInputDigest: "lock",
 		LocalImage: artifact.LocalImage{EngineID: "engine", ImageID: "sha256:" + strings.Repeat("a", 64), Platform: "linux/arm64"},
 		Tools:      []environment.Tool{{ID: "codex", Version: "1", SourceIdentity: "npm:codex@1"}, {ID: "claude", Version: "1", SourceIdentity: "npm:claude@1"}},
 	}
@@ -559,11 +587,18 @@ func TestSelectionRefusalReadsCurrentChoice(t *testing.T) {
 		{"participant_work_pending", "cannot yet confirm"},
 		{"unknown_code", "did not confirm the change"},
 	} {
-		t.Run(test.code, func(t *testing.T) {
-			f, w, r := newRoomSettingsFixture(t, true)
+		t.Run(test.code, withVirtualTime(func(t *testing.T) {
+			f, w, r := roomSettingsWithServer(t, pipeServer, true)
 			postRoomCommand(w, r, "model", "peer-root", "/MoDeL")
-			pressRoomButton(t, w, r, "Codex · GPT-6.2 Sol")
-			pressRoomButton(t, w, r, "Extra High")
+			// An action can hold the room mutex across retries. Wait on
+			// its task so synctest can advance the retry timer.
+			press := func(label string) {
+				t.Helper()
+				submitRoomButton(t, w, r, label)
+				w.tasks.Wait()
+			}
+			press("Codex · GPT-6.2 Sol")
+			press("Extra High")
 			var got conversation.SelectionChangeRequest
 			attempts := 0
 			f.selectModel = func(request conversation.SelectionChangeRequest) (conversation.SelectionChangeResult, error) {
@@ -576,7 +611,7 @@ func TestSelectionRefusalReadsCurrentChoice(t *testing.T) {
 				f.snapshot.Participants[1].Spec.Effort = "medium"
 				return conversation.SelectionChangeResult{}, &conversation.SelectionChangeRefusal{Code: test.code, Message: "V1 refused this change"}
 			}
-			pressRoomButton(t, w, r, "Confirm")
+			press("Confirm")
 			want := conversation.SelectionChangeRequest{OwnerID: "owner", ConversationID: "linked-room", Role: conversation.Peer,
 				Model: "gpt-6.2-sol", Effort: "xhigh", Expected: conversation.ModelEffort{Model: "gpt-6.1-sol", Effort: "low"}}
 			wantAttempts := 1
@@ -591,7 +626,7 @@ func TestSelectionRefusalReadsCurrentChoice(t *testing.T) {
 			if !strings.Contains(f.currentCard().Text, "GPT-6.2 Astra · Medium") {
 				t.Fatalf("typed retry did not read current choice: %q", f.currentCard().Text)
 			}
-		})
+		}))
 	}
 }
 

@@ -23,7 +23,10 @@ type sessionConversationRead struct {
 	err    error
 }
 
-type sessionModeRead struct{ superseded bool }
+type sessionModeRead struct {
+	superseded bool
+	ids        []string // scoped read only, for recovery if a superseding load fails
+}
 
 func (m *Manager) readConversationBatch(ctx context.Context, source SessionConversationSource, ownerID string, ids []string) sessionConversationRead {
 	readCtx, cancel := context.WithTimeout(ctx, sessionConversationTimeout)
@@ -65,13 +68,16 @@ func applySessionConversations(snapshot *Snapshot, previous Snapshot, pending <-
 		// from the owner's filtered list.
 		read.values = make(map[string]SessionConversation, len(previous.Sessions))
 		for _, old := range previous.Sessions {
-			value := SessionConversation{Mode: old.SessionMode, Integration: old.SessionIntegration}
+			value := SessionConversation{Mode: old.SessionMode, Integration: old.SessionIntegration, AsksQuestions: old.AsksQuestions,
+				OpenQuestions: old.OpenQuestions, ServiceControlled: old.ServiceControlled,
+				UnreadConversationID: old.unreadConversationID, Unread: old.Unread, FirstUnreadSeq: old.FirstUnreadSeq, UnreadUnknown: old.unreadUnknown}
 			if old.LastActivityAt != nil {
 				value.ActivityAt = *old.LastActivityAt
 			}
 			read.values[old.ID] = value
 		}
 	}
+	keepUnread(snapshot, previous)
 	applySessionModes(snapshot, read)
 }
 
@@ -95,8 +101,16 @@ func applySessionConversation(value *Session, read sessionConversationRead) {
 			return
 		}
 	}
-	value.LastActivityAt = nil
 	metadata, found := read.values[value.ID]
+	value.ServiceControlled = metadata.ServiceControlled
+	value.LastActivityAt, value.AsksQuestions, value.OpenQuestions = nil, metadata.AsksQuestions, metadata.OpenQuestions
+	if value.unreadUnknown = metadata.UnreadUnknown; !value.unreadUnknown {
+		value.unreadConversationID = metadata.UnreadConversationID
+		value.Unread, value.FirstUnreadSeq = metadata.Unread, metadata.FirstUnreadSeq
+	} else if id := metadata.UnreadConversationID; id != "" && id != value.unreadConversationID {
+		value.unreadConversationID = id
+		value.Unread, value.FirstUnreadSeq = 0, 0
+	}
 	if found {
 		value.SessionMode = metadata.Mode
 		value.SessionIntegration = metadata.Integration
@@ -105,12 +119,19 @@ func applySessionConversation(value *Session, read sessionConversationRead) {
 		}
 	} else if read.err == nil {
 		// Standalone headless sandboxes can exist without a conversation.
+		value.ServiceControlled = value.creationOrigin == session.CreationOriginAPI
 		value.SessionMode = SessionModeSolo
 		value.SessionIntegration = chatintegrations.IntegrationAPI
 	}
+	// The link lookup uses API for an unlinked conversation. Only the frozen
+	// creation origin can confirm that an unlinked sandbox was created by API.
+	if value.SessionIntegration == chatintegrations.IntegrationAPI && value.creationOrigin != session.CreationOriginAPI {
+		value.SessionIntegration = chatintegrations.IntegrationNone
+	}
 	if read.err == nil {
 		if metadata.Work != nil {
-			value.ConversationActivity = &ConversationActivity{Working: &metadata.Work.Working}
+			working := metadata.Work.Working || metadata.Work.TurnRunning
+			value.ConversationActivity = &ConversationActivity{Working: &working, Background: metadata.Work.BackgroundOnly, Uncertain: metadata.Work.Uncertain}
 		}
 		if observation := value.executionObservation; observation != nil {
 			stopping := observation.State == "stopping" || observation.State == "termination_unconfirmed"
@@ -133,6 +154,15 @@ func (m *Manager) refreshSessionSummariesLocked(ownerID string, owner *ownerProj
 	if !ok {
 		return
 	}
+	if len(owner.clients) == 0 || owner.load != nil {
+		// The load, the first subscription's or a later one, may have read
+		// these sandboxes before they changed, and may bring some of them to
+		// the list for the first time.
+		for sessionID := range changed {
+			m.requeueSessionSummaryLocked(owner, sessionID)
+		}
+		return
+	}
 	var ids []string
 	for sessionID := range changed {
 		if snapshotHasConversationSession(owner.snapshot, sessionID) {
@@ -142,7 +172,7 @@ func (m *Manager) refreshSessionSummariesLocked(ownerID string, owner *ownerProj
 	if len(ids) == 0 {
 		return
 	}
-	if owner.load != nil || owner.sessionModeRead != nil || owner.summaryRead != nil {
+	if owner.sessionModeRead != nil || owner.summaryRead != nil {
 		for _, sessionID := range ids {
 			m.requeueSessionSummaryLocked(owner, sessionID)
 		}
@@ -165,12 +195,26 @@ func (m *Manager) requeueSessionSummaryLocked(owner *ownerProjection, sessionID 
 // A full load started after this read reads at least as recent metadata and
 // supersedes it, including when the batch finishes later.
 func (m *Manager) startSessionSummaryLocked(ownerID string, owner *ownerProjection, source SessionConversationSource, ids []string) {
-	operation := &sessionModeRead{}
+	operation := &sessionModeRead{ids: ids}
 	owner.summaryRead = operation
 	m.loads.Add(1)
 	go func() {
 		defer m.loads.Done()
 		read := m.readConversationBatch(m.ctx, source, ownerID, ids)
+		// Retry this batch once. A list signal has already gone out and
+		// there may be no further activity before the next full refresh.
+		if read.err != nil {
+			select {
+			case <-m.ctx.Done():
+			case <-time.After(m.cfg.CoalesceEvery):
+				m.mu.Lock()
+				retry := !operation.superseded && m.owners[ownerID] == owner && len(owner.clients) > 0
+				m.mu.Unlock()
+				if retry {
+					read = m.readConversationBatch(m.ctx, source, ownerID, ids)
+				}
+			}
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if owner.summaryRead == operation {

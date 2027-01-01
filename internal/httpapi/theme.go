@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/koltsovdev/pandbox/internal/installation"
+	"github.com/koltsovdev/pandbox/internal/mobileview"
 )
 
 type ThemeSettingsStore interface {
@@ -16,10 +17,11 @@ type ThemeSettingsStore interface {
 type themeAPI struct {
 	store   ThemeSettingsStore
 	auth    authAPI
+	changed func(owner string)
 	setting ownerSetting[installation.ThemeSettings]
 }
 
-func (api themeAPI) register(mux *http.ServeMux) {
+func (api themeAPI) register(mux routes) {
 	api.setting = ownerSetting[installation.ThemeSettings]{
 		path:            "/v1/settings/theme",
 		title:           "Theme settings",
@@ -28,8 +30,10 @@ func (api themeAPI) register(mux *http.ServeMux) {
 		conflictMessage: "Theme changed in another session.",
 		load:            api.store.LoadTheme,
 		describe:        func(saved installation.ThemeSettings) string { return string(saved.Theme) },
+		device:          func(saved installation.ThemeSettings) any { return mobileview.FromTheme(saved) },
+		changed:         api.changed,
 	}
-	api.setting.register(mux, api.auth, api.update, api.setting.respond)
+	api.setting.register(mux, api.auth, api.update)
 }
 
 func (api themeAPI) update(w http.ResponseWriter, r *http.Request, owner string) {
@@ -38,7 +42,7 @@ func (api themeAPI) update(w http.ResponseWriter, r *http.Request, owner string)
 		Theme            *installation.Theme            `json:"theme"`
 		SandboxNameStyle *installation.SandboxNameStyle `json:"sandbox_name_style"`
 	}
-	if !decodeJSON(w, r, &input) {
+	if !api.auth.decodeChange(w, r, &input) {
 		return
 	}
 	if input.Revision == nil || *input.Revision < 0 || input.Theme == nil {
@@ -58,6 +62,7 @@ func (api themeAPI) update(w http.ResponseWriter, r *http.Request, owner string)
 		}
 	}
 	settings, err := api.store.SaveTheme(r.Context(), owner, *input.Revision, *input.Theme, style)
+	api.setting.notify(owner, err)
 	if errors.Is(err, installation.ErrThemeConflict) {
 		api.setting.conflict(w, r, owner)
 		return

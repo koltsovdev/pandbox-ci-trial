@@ -1,0 +1,982 @@
+{
+  "schema": 1,
+  "floor": 4500,
+  "through": 4540,
+  "range": {
+    "from_seq": 4501,
+    "through_seq": 4540
+  },
+  "items": [
+    {
+      "id": "m:choice",
+      "origin_seq": 4501,
+      "rev": 4501,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:01Z",
+      "updated_at": "2026-12-02T12:20:01Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "choice",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 What should clients see when they hit the limit? → 2. Slow the answers down",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:01Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "What should clients see when they hit the limit?"
+        },
+        "decision": {
+          "type": "choice",
+          "choice": 2,
+          "choice_label": "Slow the answers down"
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:choice-comment",
+      "origin_seq": 4502,
+      "rev": 4502,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:02Z",
+      "updated_at": "2026-12-02T12:20:02Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "choice-comment",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 What should clients see when they hit the limit? → 2. Slow the answers down. Start with new clients.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:02Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "What should clients see when they hit the limit?"
+        },
+        "decision": {
+          "type": "choice",
+          "choice": 2,
+          "choice_label": "Slow the answers down",
+          "comment": "Start with new clients."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:yes",
+      "origin_seq": 4503,
+      "rev": 4503,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:03Z",
+      "updated_at": "2026-12-02T12:20:03Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "yes",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 Keep the CSV export? → yes",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:03Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "Keep the CSV export?"
+        },
+        "decision": {
+          "type": "yes"
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:no-comment",
+      "origin_seq": 4504,
+      "rev": 4504,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:04Z",
+      "updated_at": "2026-12-02T12:20:04Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "no-comment",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 Keep the CSV export? → no. Not this week.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:04Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "Keep the CSV export?"
+        },
+        "decision": {
+          "type": "no",
+          "comment": "Not this week."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:own",
+      "origin_seq": 4505,
+      "rev": 4505,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:05Z",
+      "updated_at": "2026-12-02T12:20:05Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "own",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 What should clients see when they hit the limit? → Ask the clients first.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:05Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "What should clients see when they hit the limit?"
+        },
+        "decision": {
+          "type": "own",
+          "comment": "Ask the clients first."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:own-yes-no",
+      "origin_seq": 4506,
+      "rev": 4506,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:06Z",
+      "updated_at": "2026-12-02T12:20:06Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "own-yes-no",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 Keep the CSV export? → Only for admins.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:06Z",
+        "question_number": 1,
+        "card": {
+          "kind": "question",
+          "text": "Keep the CSV export?"
+        },
+        "decision": {
+          "type": "own",
+          "comment": "Only for admins."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:merge-delete",
+      "origin_seq": 4507,
+      "rev": 4507,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:07Z",
+      "updated_at": "2026-12-02T12:20:07Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "merge-delete",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 MR !4 → merged into main, source branch deletion requested. Thanks!\nThe result of the pipeline of main arrives later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:07Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "decision": {
+          "type": "merge",
+          "comment": "Thanks!",
+          "target_branch": "main",
+          "source_branch": "delete"
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:merge-keep",
+      "origin_seq": 4508,
+      "rev": 4508,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:08Z",
+      "updated_at": "2026-12-02T12:20:08Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "merge-keep",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 MR !4 → merged into main, source branch kept.\nThe result of the pipeline of main arrives later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:08Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "decision": {
+          "type": "merge",
+          "target_branch": "main",
+          "source_branch": "keep"
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:close",
+      "origin_seq": 4509,
+      "rev": 4509,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:09Z",
+      "updated_at": "2026-12-02T12:20:09Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "close",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 MR !4 → closed without merging. Not needed.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:09Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "decision": {
+          "type": "close",
+          "comment": "Not needed."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:return",
+      "origin_seq": 4510,
+      "rev": 4510,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:10Z",
+      "updated_at": "2026-12-02T12:20:10Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "return",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 MR !4 → returned to you: Check the tests.\nIt is still open. After the changes call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:10Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "decision": {
+          "type": "return",
+          "comment": "Check the tests."
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:return-earlier-commit",
+      "origin_seq": 4511,
+      "rev": 4511,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:11Z",
+      "updated_at": "2026-12-02T12:20:11Z",
+      "visibility": {
+        "all_of": [
+          "input"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "return-earlier-commit",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Answer from the Questions page:\n#1 MR !4 → returned to you: The comment was about commit head. A newer commit new-head has since appeared. Check the tests.\nIt is still open. After the changes call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:11Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "decision": {
+          "type": "return",
+          "comment": "Check the tests.",
+          "earlier_commit": true
+        }
+      },
+      "fallback_text": "Your response to card #1"
+    },
+    {
+      "id": "m:merged",
+      "origin_seq": 4512,
+      "rev": 4512,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:12Z",
+      "updated_at": "2026-12-02T12:20:12Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "merged",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → merged into main on GitLab.\nThe result of the pipeline of main arrives later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:12Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "merged",
+          "target_branch": "main"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:merged-github",
+      "origin_seq": 4513,
+      "rev": 4513,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:13Z",
+      "updated_at": "2026-12-02T12:20:13Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "merged-github",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 PR team/api#4 → merged into main on GitHub.\nResults of checks on the merged commit arrive later. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:13Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "github",
+          "reference": 4,
+          "url": "https://github.com/team/api/pull/4"
+        },
+        "update": {
+          "type": "merged",
+          "target_branch": "main"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:closed",
+      "origin_seq": 4514,
+      "rev": 4514,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:14Z",
+      "updated_at": "2026-12-02T12:20:14Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "closed",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → closed without merging on GitLab.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:14Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "closed"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:pipeline-success",
+      "origin_seq": 4515,
+      "rev": 4515,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:15Z",
+      "updated_at": "2026-12-02T12:20:15Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "pipeline-success",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → after the merge, the pipeline of main #324 passed after 26 min. Failed optional jobs: lint. https://gitlab.example/p/324",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:15Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "pipeline",
+          "target_branch": "main",
+          "status": "success",
+          "optional_failed_count": 1,
+          "url": "https://gitlab.example/p/324"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:pipeline-failed",
+      "origin_seq": 4516,
+      "rev": 4516,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:16Z",
+      "updated_at": "2026-12-02T12:20:16Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "pipeline-failed",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → after the merge, the pipeline of main #324 failed after 26 min. Failed jobs: deploy:v1. https://gitlab.example/p/324\nIf it is retried within a day, its new result arrives too. Do not poll.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:16Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "pipeline",
+          "target_branch": "main",
+          "status": "failed",
+          "failed_jobs": [
+            "deploy:v1"
+          ],
+          "failed_jobs_count": 1,
+          "url": "https://gitlab.example/p/324"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:no-pipeline",
+      "origin_seq": 4517,
+      "rev": 4517,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:17Z",
+      "updated_at": "2026-12-02T12:20:17Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "no-pipeline",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → no pipeline of main appeared within 3 minutes of the merge. Nothing more will be reported.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:17Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "no_pipeline",
+          "target_branch": "main"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:failed-many",
+      "origin_seq": 4518,
+      "rev": 4518,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:18Z",
+      "updated_at": "2026-12-02T12:20:18Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "failed-many",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → its pipeline #324 failed after 26 min. Failed jobs: unit 1, unit 2, unit 3, unit 4, unit 5, unit 6, unit 7, unit 8. Failed optional jobs: lint, docs. https://gitlab.example/p/324\nIt does not wait for the user any more. Fix it, push and call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:18Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "failed",
+          "status": "failed",
+          "failed_jobs": [
+            "unit 1",
+            "unit 2",
+            "unit 3"
+          ],
+          "failed_jobs_count": 8,
+          "optional_failed_count": 2,
+          "failed_jobs_more": true,
+          "url": "https://gitlab.example/p/324"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:failed-github",
+      "origin_seq": 4519,
+      "rev": 4519,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:19Z",
+      "updated_at": "2026-12-02T12:20:19Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "failed-github",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 PR team/api#4 → its checks failed after 26 min. Failed jobs: unit. https://github.com/team/api/pull/4/checks\nIt does not wait for the user any more. Fix it, push and call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:19Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "github",
+          "reference": 4,
+          "url": "https://github.com/team/api/pull/4"
+        },
+        "update": {
+          "type": "failed",
+          "status": "failed",
+          "failed_jobs": [
+            "unit"
+          ],
+          "failed_jobs_count": 1,
+          "url": "https://github.com/team/api/pull/4/checks"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:canceled",
+      "origin_seq": 4520,
+      "rev": 4520,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:20Z",
+      "updated_at": "2026-12-02T12:20:20Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "canceled",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → its pipeline #324 was canceled after 26 min. https://gitlab.example/p/324\nIt does not wait for the user any more. Fix it, push and call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:20Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "failed",
+          "status": "canceled",
+          "url": "https://gitlab.example/p/324"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:draft",
+      "origin_seq": 4521,
+      "rev": 4521,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:21Z",
+      "updated_at": "2026-12-02T12:20:21Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "draft",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → it is a draft. Mark it as ready and call request_merge again.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:21Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "draft"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:stopped-token-cannot-read",
+      "origin_seq": 4522,
+      "rev": 4522,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:22Z",
+      "updated_at": "2026-12-02T12:20:22Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "stopped-token-cannot-read",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 PR team/api#4 → The connected GitHub token cannot read this pull request or its checks. Tell the user that a classic token with the repo scope can.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:22Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "host": "github",
+          "reference": 4,
+          "url": "https://github.com/team/api/pull/4"
+        },
+        "update": {
+          "type": "stopped_watching",
+          "reason_code": "token_cannot_read"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:stopped-not-connected",
+      "origin_seq": 4523,
+      "rev": 4523,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:23Z",
+      "updated_at": "2026-12-02T12:20:23Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "stopped-not-connected",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → GitLab is not connected to Pandbox or rejects its token. Pandbox stopped watching it.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:23Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "stopped_watching",
+          "reason_code": "not_connected"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:stopped-not-found",
+      "origin_seq": 4524,
+      "rev": 4524,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:24Z",
+      "updated_at": "2026-12-02T12:20:24Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "stopped-not-found",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → Pandbox cannot read it in GitLab and stopped watching it. Check the link and what the connected token can see.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:24Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "stopped_watching",
+          "reason_code": "not_found"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:stopped-read-failed",
+      "origin_seq": 4525,
+      "rev": 4525,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:25Z",
+      "updated_at": "2026-12-02T12:20:25Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "stopped-read-failed",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → Pandbox stopped watching it after 30 failed attempts to read it in GitLab. Tell the user, or call request_merge again later.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:25Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "stopped_watching",
+          "reason_code": "read_failed"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    },
+    {
+      "id": "m:stopped-decision-unknown",
+      "origin_seq": 4526,
+      "rev": 4526,
+      "kind": "user_message",
+      "at": "2026-12-02T12:20:26Z",
+      "updated_at": "2026-12-02T12:20:26Z",
+      "visibility": {
+        "all_of": [
+          "system"
+        ]
+      },
+      "state": "accepted",
+      "data": {
+        "id": "stopped-decision-unknown",
+        "to": "primary",
+        "state": "accepted",
+        "delivery": "steer",
+        "revision": 1,
+        "text": "Update from Pandbox, not from the user:\n#1 MR !4 → Pandbox lost access to GitLab and stopped watching this merge request. The outcome of the decision is unknown.",
+        "attachments": [],
+        "accepted_at": "2026-12-02T12:20:26Z",
+        "question_number": 1,
+        "card": {
+          "kind": "merge_request",
+          "text": "Retry once",
+          "host": "gitlab",
+          "reference": 4,
+          "url": "https://gitlab.example/4"
+        },
+        "update": {
+          "type": "stopped_watching",
+          "reason_code": "decision_unknown"
+        }
+      },
+      "fallback_text": "Pandbox update for merge request #1"
+    }
+  ],
+  "changes": "f1.cDF8Y2hhbmdlc3w0NTQw"
+}

@@ -1,0 +1,12 @@
+{
+  "type": "resource.upsert",
+  "sequence": 17,
+  "kind": "agent_connection",
+  "id": "codex",
+  "data": {
+    "state": "unavailable",
+    "reason_code": "verification_stale",
+    "can_launch": false,
+    "check_running": false
+  }
+}
